@@ -267,13 +267,19 @@ class Models:
             if row["status"] != "completed":
                 reserved[row["call"]] = max(reserved.get(row["call"], 0), amount)
             latest[row["call"]] = row
+        rate_limited = {
+            call for call, row in latest.items()
+            if row["status"] == "rate_limited_cost_reserved"
+            and row.get("endpoint") == "/embeddings" and row.get("http_status") == 429
+        }
         for call, row in latest.items():
-            if row["status"] == "reviewed_failure_cost_reserved":
+            if row["status"] == "reviewed_failure_cost_reserved" or call in rate_limited:
                 row["charged_or_estimated_usd"] = max(row["charged_or_estimated_usd"], reserved[call])
         self.calls = max(latest, default=0)
         self.cost = sum(row["charged_or_estimated_usd"] for row in latest.values())
         self.failed = self.failed or any(
             row["status"] != "completed"
+            and row["call"] not in rate_limited
             and not (row["status"] == "pending_cost_unknown" and row["call"] in self.active_calls)
             and not (row["status"] == "reviewed_failure_cost_reserved" and row.get("operator_review"))
             for row in latest.values()
@@ -338,6 +344,16 @@ class Models:
         return amount + prices["request"] + .000001
 
     async def request(self, kind, endpoint, payload):
+        if kind == "embedding" and self.authorize and self.config.get("external_provider") == "openrouter":
+            for backoff in (5, 10):
+                output, delay = await self._request_once(kind, endpoint, payload, backoff)
+                if delay is None:
+                    return output
+                await asyncio.sleep(delay)
+        output, _ = await self._request_once(kind, endpoint, payload)
+        return output
+
+    async def _request_once(self, kind, endpoint, payload, backoff=None):
         if self.authorize:
             try:
                 self.authorize()
@@ -375,7 +391,7 @@ class Models:
                         # Provider messages and arbitrary metadata can echo private source text.
                         for field, allowed in {
                             "error_type": {"rate_limit_exceeded", "provider_overloaded", "provider_unavailable", "timeout", "server", "unmapped"},
-                            "limit_source": {"openrouter_credits", "openrouter_key_limit", "openrouter_in_flight_budget", "openrouter_guardrail_budget", "openrouter_workspace_budget"},
+                            "limit_source": {"openrouter_credits", "openrouter_key_limit", "openrouter_in_flight_budget", "openrouter_guardrail_budget", "openrouter_workspace_budget", "upstream_provider_shared_pool"},
                             "reason": {"in_flight_budget_exhausted", "weight_exceeds_budget"},
                         }.items():
                             value = metadata.get(field)
@@ -385,6 +401,11 @@ class Models:
                             diagnostics["provider_code_present"] = True
                     if diagnostics:
                         receipt["failure_metadata"] = diagnostics
+                    if response.status_code == 429 and backoff is not None:
+                        delay = max(backoff, diagnostics.get("retry-after", 0))
+                        if delay <= 30:
+                            receipt["status"] = "rate_limited_cost_reserved"
+                            return None, delay
                 response.raise_for_status()
                 result = response.json()
                 usage = result.get("usage", {})
@@ -409,7 +430,7 @@ class Models:
                     if output.shape != (len(payload["input"]), self.config["dimensions"]) or not np.isfinite(output).all() or np.any(np.linalg.norm(output, axis=1) == 0):
                         raise ValueError("Invalid internal embedding dimensions or values")
                 receipt["status"] = "completed"
-                return output
+                return output, None
         except asyncio.CancelledError:
             self.failed = True
             receipt["status"] = "cancelled_cost_unknown"

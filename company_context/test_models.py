@@ -152,3 +152,78 @@ def test_malformed_error_diagnostics_do_not_mask_failure_or_leak(monkeypatch, tm
     else:
         assert "failure_metadata" not in row
     assert "private" not in provider.receipts.read_text()
+
+
+@pytest.mark.parametrize(
+    "statuses, retry_after, budget, expected_waits, expected_outcomes",
+    [
+        ([429, 200], "7", .05, [7], ["rate_limited_cost_reserved", "completed"]),
+        ([429, 429, 429], None, .08, [5, 10], ["rate_limited_cost_reserved", "rate_limited_cost_reserved", "failed_cost_unknown"]),
+        ([429], "31", .05, [], ["failed_cost_unknown"]),
+        ([429], None, .03, [5], ["rate_limited_cost_reserved"]),
+    ],
+)
+def test_ingestion_embedding_429_uses_bounded_paid_retries(
+    monkeypatch, tmp_path, statuses, retry_after, budget, expected_waits, expected_outcomes
+):
+    requests, waits, authorizations = [], [], []
+
+    async def post(self, url, **kwargs):
+        requests.append(kwargs["json"]["input"])
+        status = statuses[len(requests) - 1]
+        headers = {"Retry-After": retry_after} if retry_after else {}
+        return httpx.Response(
+            status, request=httpx.Request("POST", url), headers=headers,
+            json={"data": [{"index": 1, "embedding": [0, 1]}, {"index": 0, "embedding": [1, 0]}], "usage": {"cost": .001}},
+        )
+
+    async def sleep(delay):
+        waits.append(delay)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    provider = Models(
+        config(), receipts=tmp_path / "receipts", budget=budget,
+        authorize=lambda: authorizations.append(True),
+    )
+    inputs = ["first source", "second source"]
+    if statuses[-1] == 200:
+        assert asyncio.run(provider.embed(inputs)).tolist() == [[1., 0.], [0., 1.]]
+    else:
+        with pytest.raises(RuntimeError):
+            asyncio.run(provider.embed(inputs))
+    receipts = [json.loads(line) for line in provider.receipts.read_text().splitlines()]
+    assert requests == [inputs] * len(statuses)
+    expected_authorizations = len(statuses) + (budget == .03)
+    assert len(authorizations) == expected_authorizations
+    assert waits == expected_waits
+    assert [row["status"] for row in receipts[1::2]] == expected_outcomes
+    assert [row["call"] for row in receipts[1::2]] == list(range(1, len(statuses) + 1))
+    restored = Models(config(), receipts=provider.receipts)
+    expected_cost = sum(.001 if status == 200 else .02 for status in statuses)
+    assert restored.cost == pytest.approx(expected_cost)
+    assert restored.failed == (expected_outcomes[-1] == "failed_cost_unknown")
+
+
+def test_embedding_429_retry_rechecks_source_access(monkeypatch, tmp_path):
+    authorized, requests = True, []
+
+    def authorize():
+        if not authorized:
+            raise PermissionError
+
+    async def post(self, url, **kwargs):
+        requests.append(kwargs["json"]["input"])
+        return httpx.Response(429, request=httpx.Request("POST", url))
+
+    async def sleep(delay):
+        nonlocal authorized
+        authorized = False
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    provider = Models(config(), receipts=tmp_path / "receipts", authorize=authorize)
+    with pytest.raises(RuntimeError, match="Source access changed"):
+        asyncio.run(provider.embed(["authorized before backoff"]))
+    assert requests == [["authorized before backoff"]]
+    assert provider.saw_access_denial
