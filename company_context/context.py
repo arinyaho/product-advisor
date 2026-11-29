@@ -226,6 +226,13 @@ class Models:
         self.config = config
         for field in ("chat_url", "embedding_url"):
             validate_model_url(config[field], config.get("external_provider"))
+        self.embedding_fallback_url = config.get("embedding_fallback_url")
+        if self.embedding_fallback_url is not None:
+            if not isinstance(self.embedding_fallback_url, str) or urlsplit(self.embedding_fallback_url).hostname not in ("127.0.0.1", "::1"):
+                raise ValueError("The embedding fallback must use a loopback address")
+            self.embedding_fallback_url = validate_model_url(self.embedding_fallback_url)
+            if config.get("external_provider") != "openrouter" or config["embedding_url"].rstrip("/") != "https://openrouter.ai/api/v1":
+                raise ValueError("The embedding fallback requires OpenRouter as its primary endpoint")
         if not all(isinstance(config.get(k), str) and config[k].strip() for k in ("chat_model", "embedding_model")):
             raise ValueError("Explicit internal chat and embedding model names are required")
         if type(config.get("dimensions")) is not int or not 1 <= config["dimensions"] <= 16384:
@@ -349,15 +356,16 @@ class Models:
     async def request(self, kind, endpoint, payload):
         if kind == "embedding" and self.authorize and self.config.get("external_provider") == "openrouter":
             await asyncio.sleep(1)
-            for backoff in INDEX_EMBEDDING_BACKOFF:
-                output, delay = await self._request_once(kind, endpoint, payload, backoff)
+            for attempt, backoff in enumerate(INDEX_EMBEDDING_BACKOFF):
+                fallback = self.embedding_fallback_url if attempt == 0 else None
+                output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback)
                 if delay is None:
                     return output
                 await asyncio.sleep(delay)
         output, _ = await self._request_once(kind, endpoint, payload)
         return output
 
-    async def _request_once(self, kind, endpoint, payload, backoff=None):
+    def authorize_dispatch(self):
         if self.authorize:
             try:
                 self.authorize()
@@ -366,6 +374,18 @@ class Models:
                 self.access_denied = True
                 self.saw_access_denial = True
                 raise RuntimeError("Source access changed; model dispatch stopped") from None
+
+    def embedding_array(self, result, inputs):
+        rows = sorted(result["data"], key=lambda row: row["index"])
+        if [row["index"] for row in rows] != list(range(len(inputs))):
+            raise ValueError("Embedding response did not preserve input identities")
+        output = np.asarray([row["embedding"] for row in rows], dtype=np.float32)
+        if output.shape != (len(inputs), self.config["dimensions"]) or not np.isfinite(output).all() or np.any(np.linalg.norm(output, axis=1) == 0):
+            raise ValueError("Invalid internal embedding dimensions or values")
+        return output
+
+    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None):
+        self.authorize_dispatch()
         reserve = self.price_reservation(kind, payload)
         base = validate_model_url(self.config[kind + "_url"], self.config.get("external_provider"))
         headers = {}
@@ -405,6 +425,17 @@ class Models:
                             diagnostics["provider_code_present"] = True
                     if diagnostics:
                         receipt["failure_metadata"] = diagnostics
+                    if response.status_code == 429 and fallback:
+                        self.authorize_dispatch()
+                        try:
+                            local = await client.post(fallback + endpoint, json={"model": payload["model"], "input": payload["input"]}, timeout=30)
+                            local.raise_for_status()
+                            output = self.embedding_array(local.json(), payload["input"])
+                        except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
+                            receipt["local_fallback"] = type(error).__name__
+                        else:
+                            receipt.update(status="rate_limited_cost_reserved", local_fallback="completed")
+                            return output, None
                     if response.status_code == 429 and backoff is not None:
                         delay = max(backoff, diagnostics.get("retry-after", 0))
                         if delay <= INDEX_EMBEDDING_BACKOFF[-1]:
@@ -427,12 +458,7 @@ class Models:
                         failure = "Internal extraction was empty or truncated"
                         raise ValueError(failure)
                 else:
-                    rows = sorted(result["data"], key=lambda row: row["index"])
-                    if [row["index"] for row in rows] != list(range(len(payload["input"]))):
-                        raise ValueError("Embedding response did not preserve input identities")
-                    output = np.asarray([row["embedding"] for row in rows], dtype=np.float32)
-                    if output.shape != (len(payload["input"]), self.config["dimensions"]) or not np.isfinite(output).all() or np.any(np.linalg.norm(output, axis=1) == 0):
-                        raise ValueError("Invalid internal embedding dimensions or values")
+                    output = self.embedding_array(result, payload["input"])
                 receipt["status"] = "completed"
                 return output, None
         except asyncio.CancelledError:

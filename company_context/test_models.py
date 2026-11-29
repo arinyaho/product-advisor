@@ -228,3 +228,55 @@ def test_embedding_429_retry_rechecks_source_access(monkeypatch, tmp_path):
         asyncio.run(provider.embed(["authorized before backoff"]))
     assert requests == [["authorized before backoff"]]
     assert provider.saw_access_denial
+
+
+@pytest.mark.parametrize("local_status", [200, 503])
+def test_embedding_429_uses_local_fallback_without_cloud_credentials(
+    monkeypatch, tmp_path, local_status
+):
+    value = {**config(), "embedding_fallback_url": "http://127.0.0.1:8772/v1"}
+    key = tmp_path / "fake-key"
+    key.write_text("synthetic-test-value")
+    value["embedding_key_file"] = str(key)
+    requests, access_checks, waits = [], [], []
+    inputs = ["second source", "first source"]
+    response = {"data": [{"index": 1, "embedding": [1, 0]}, {"index": 0, "embedding": [0, 1]}]}
+
+    async def post(self, url, **kwargs):
+        requests.append((url, kwargs.get("headers", {}), kwargs["json"]))
+        request = httpx.Request("POST", url)
+        if len(requests) == 1:
+            headers = {"Retry-After": "300"} if local_status == 200 else {}
+            return httpx.Response(429, request=request, headers=headers)
+        if url.startswith("http://127.0.0.1:"):
+            return httpx.Response(local_status, request=request, json=response)
+        return httpx.Response(200, request=request, json=response)
+
+    async def sleep(delay):
+        waits.append(delay)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    receipts = tmp_path / "receipts"
+    provider = Models(value, receipts=receipts, authorize=lambda: access_checks.append(True))
+    assert asyncio.run(provider.embed(inputs)).tolist() == [[0., 1.], [1., 0.]]
+    remote = "https://openrouter.ai/api/v1/embeddings"
+    paths = [remote, "http://127.0.0.1:8772/v1/embeddings"]
+    if local_status == 503:
+        paths.append(remote)
+    assert [request[0] for request in requests] == paths
+    assert requests[0][1] == {"Authorization": "Bearer synthetic-test-value"}
+    assert requests[1][1] == {}
+    assert requests[1][2] == {"model": "synthetic", "input": inputs}
+    assert len(access_checks) == len(paths)
+    assert waits == ([1] if local_status == 200 else [1, 30])
+    rows = [json.loads(line) for line in receipts.read_text().splitlines()]
+    assert rows[1]["status"] == "rate_limited_cost_reserved"
+    assert rows[1]["local_fallback"] == ("completed" if local_status == 200 else "HTTPStatusError")
+    assert rows[1]["charged_or_estimated_usd"] == .02
+    assert not Models(value, receipts=receipts).failed
+
+
+def test_embedding_fallback_requires_loopback():
+    with pytest.raises(ValueError, match="loopback"):
+        Models({**config(), "embedding_fallback_url": "http://10.0.0.8:8772/v1"})
