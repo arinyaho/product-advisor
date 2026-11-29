@@ -203,18 +203,23 @@ async def restart_and_accept(args, corpus):
 
 async def restore_previous(args, previous):
     root = args.state_dir
+    current = root / "current"
+    restored = False
     try:
         if previous:
             ready = json.loads((previous / "ready.json").read_text())
-            corpus = Corpus(json.loads((previous / "snapshot.json").read_text()), ready.get("pipeline_documents", []))
+            corpus = Corpus(json.loads((previous / "snapshot.json").read_text()), set(ready.get("pipeline_documents", [])))
             if corpus.version == ready["snapshot"] and availability(corpus, root / "access.json", root / "sync.json") == "ready":
-                publish(previous, root / "current")
+                publish(previous, current)
                 await restart_and_accept(args, corpus)
-                return
-    except BaseException:
-        subprocess.run(["systemctl", "--user", "stop", args.service], check=False)
-        raise
-    subprocess.run(["systemctl", "--user", "stop", args.service], check=False)
+                restored = True
+    finally:
+        if not restored:
+            try:
+                if current.is_symlink():
+                    current.unlink(missing_ok=True)
+            finally:
+                subprocess.run(["systemctl", "--user", "stop", args.service], check=False)
 
 
 async def publish_snapshot(args, snapshot, state, previous, refresh, updates):

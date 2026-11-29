@@ -139,7 +139,7 @@ def test_complete_capture_builds_then_publishes_and_accepts_exact_mcp_source(tmp
     assert restarted == [["systemctl", "--user", "restart", "synthetic.service"]]
 
 
-@pytest.mark.parametrize("outcome", ["delayed_start", "rollback", "revoked", "failed_state_write", "rotated_token"])
+@pytest.mark.parametrize("outcome", ["delayed_start", "rollback", "revoked", "failed_state_write", "rotated_token", "failed_block_write"])
 def test_publish_waits_for_startup_and_rolls_back_failed_activation(tmp_path, monkeypatch, outcome):
     from company_context import sync
     from company_context.context import Corpus, build
@@ -169,6 +169,8 @@ def test_publish_waits_for_startup_and_rolls_back_failed_activation(tmp_path, mo
     def write_state(path, state):
         if outcome == "failed_state_write" and state.get("phase") == "published":
             raise OSError("Synthetic publication state write failed")
+        if outcome == "failed_block_write" and state.get("phase") == "build_failed":
+            raise OSError("Synthetic failed-state write failed")
         write_json(path, state)
     monkeypatch.setattr(sync, "write_json", write_state)
     actions, waits = [], []
@@ -187,8 +189,8 @@ def test_publish_waits_for_startup_and_rolls_back_failed_activation(tmp_path, mo
         active = new if current.resolve() == candidate else old
         if client.headers.get("Authorization") != "Bearer " + token.read_text():
             raise httpx.HTTPStatusError("Stale token", request=httpx.Request("POST", str(client.base_url)), response=httpx.Response(401))
-        if active is new and outcome in ("rollback", "revoked", "rotated_token"):
-            if outcome == "revoked":
+        if active is new and outcome in ("rollback", "revoked", "rotated_token", "failed_block_write"):
+            if outcome in ("revoked", "failed_block_write"):
                 access(tmp_path / "access.json", ids=[])
             return {"snapshot": new.version, "availability": "blocked"}
         if active is new and outcome == "delayed_start" and len(waits) < 35:
@@ -200,19 +202,23 @@ def test_publish_waits_for_startup_and_rolls_back_failed_activation(tmp_path, mo
     monkeypatch.setattr("company_context.evaluate.rpc", rpc)
     task = sync.publish_snapshot(args, new.snapshot, {"published_snapshot": old.version}, previous, lambda: None, {})
     if outcome != "delayed_start":
-        error = OSError if outcome == "failed_state_write" else ValueError
-        message = "publication state write failed" if outcome == "failed_state_write" else "MCP reports a different or unavailable snapshot"
+        errors = {
+            "failed_state_write": (OSError, "publication state write failed"),
+            "failed_block_write": (OSError, "failed-state write failed"),
+        }
+        error, message = errors.get(outcome, (ValueError, "MCP reports a different or unavailable snapshot"))
         with pytest.raises(error, match=message):
             asyncio.run(task)
-        if outcome != "revoked":
+        if outcome not in ("revoked", "failed_block_write"):
             assert current.resolve() == previous
             assert actions == [("restart", candidate), ("restart", previous)]
         else:
-            assert current.resolve() == candidate
-            assert actions == [("restart", candidate), ("stop", candidate)]
+            assert not current.is_symlink()
+            assert actions == [("restart", candidate), ("stop", current)]
         state = json.loads((tmp_path / "sync.json").read_text())
         assert state["published_snapshot"] == old.version
-        assert new.version in state["blocked_snapshots"]
+        if outcome != "failed_block_write":
+            assert new.version in state["blocked_snapshots"]
     else:
         asyncio.run(task)
         assert current.resolve() == candidate
