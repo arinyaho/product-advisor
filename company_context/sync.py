@@ -177,7 +177,13 @@ def publish(directory, current):
     os.replace(temporary, current)
 
 
-async def restart_and_accept(args, corpus, headers):
+def mcp_headers(token_file):
+    from company_context.server import token_from_file
+
+    return {"Authorization": "Bearer " + token_from_file(token_file), "Accept": "application/json, text/event-stream"}
+
+
+async def restart_and_accept(args, corpus):
     import httpx
 
     subprocess.run(["systemctl", "--user", "restart", args.service], check=True)
@@ -185,7 +191,7 @@ async def restart_and_accept(args, corpus, headers):
     deadline = loop.time() + 120
     while True:
         try:
-            with httpx.Client(base_url=f"http://127.0.0.1:{args.port}/mcp", headers=headers, timeout=10, trust_env=False) as client:
+            with httpx.Client(base_url=f"http://127.0.0.1:{args.port}/mcp", headers=mcp_headers(args.mcp_token_file), timeout=10, trust_env=False) as client:
                 accept_mcp(client, corpus)
             return
         except httpx.TransportError:
@@ -195,7 +201,7 @@ async def restart_and_accept(args, corpus, headers):
             await asyncio.sleep(min(1, remaining))
 
 
-async def restore_previous(args, previous, headers):
+async def restore_previous(args, previous):
     root = args.state_dir
     try:
         if previous:
@@ -203,7 +209,7 @@ async def restore_previous(args, previous, headers):
             corpus = Corpus(json.loads((previous / "snapshot.json").read_text()), ready.get("pipeline_documents", []))
             if corpus.version == ready["snapshot"] and availability(corpus, root / "access.json", root / "sync.json") == "ready":
                 publish(previous, root / "current")
-                await restart_and_accept(args, corpus, headers)
+                await restart_and_accept(args, corpus)
                 return
     except BaseException:
         subprocess.run(["systemctl", "--user", "stop", args.service], check=False)
@@ -265,9 +271,8 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
         else:
             await build(snapshot, candidate, models, base)
         verified, rag = await open_index(candidate, models)
-        from company_context.server import create_app, token_from_file
+        from company_context.server import create_app
         from starlette.testclient import TestClient
-        headers = {"Authorization": "Bearer " + token_from_file(args.mcp_token_file), "Accept": "application/json, text/event-stream"}
         try:
             refresh()
             if any("provider_scope" in r for r in corpus.records.values()):
@@ -276,13 +281,13 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
                 refresh_document_access(root, settings, [snapshot])
             require_access(verified, root / "access.json")
             # Exercise the candidate's authenticated MCP before changing the served pointer.
-            with TestClient(create_app(verified, rag, args.mcp_token_file, root / "access.json"), base_url="http://testserver/mcp", headers=headers) as client:
+            with TestClient(create_app(verified, rag, args.mcp_token_file, root / "access.json"), base_url="http://testserver/mcp", headers=mcp_headers(args.mcp_token_file)) as client:
                 accept_mcp(client, verified)
         finally:
             await close_engine(rag)
         publish(candidate, current)
         switched = True
-        await restart_and_accept(args, corpus, headers)
+        await restart_and_accept(args, corpus)
         published = dict(state, phase="published", published_snapshot=corpus.version,
                          managed_document_resources=managed_resources(state, previous_snapshot, snapshot),
                          last_collected_at=snapshot["collection"]["completed_at"], model_calls=models.calls,
@@ -300,7 +305,7 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
             write_json(state_path, state)
         finally:
             if switched:
-                await restore_previous(args, previous, headers)
+                await restore_previous(args, previous)
         raise
 
 

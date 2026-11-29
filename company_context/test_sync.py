@@ -139,7 +139,7 @@ def test_complete_capture_builds_then_publishes_and_accepts_exact_mcp_source(tmp
     assert restarted == [["systemctl", "--user", "restart", "synthetic.service"]]
 
 
-@pytest.mark.parametrize("outcome", ["delayed_start", "rollback", "revoked", "failed_state_write"])
+@pytest.mark.parametrize("outcome", ["delayed_start", "rollback", "revoked", "failed_state_write", "rotated_token"])
 def test_publish_waits_for_startup_and_rolls_back_failed_activation(tmp_path, monkeypatch, outcome):
     from company_context import sync
     from company_context.context import Corpus, build
@@ -176,6 +176,8 @@ def test_publish_waits_for_startup_and_rolls_back_failed_activation(tmp_path, mo
         waits.append(seconds)
     def run(command, **kwargs):
         actions.append((command[2], current.resolve()))
+        if outcome == "rotated_token" and actions[-1] == ("restart", previous):
+            token.write_text("rotated-synthetic-test-token-123456789")
         monkeypatch.setattr(sync.asyncio, "sleep", sleep)
     monkeypatch.setattr(sync.subprocess, "run", run)
 
@@ -183,7 +185,9 @@ def test_publish_waits_for_startup_and_rolls_back_failed_activation(tmp_path, mo
         if isinstance(client, TestClient):
             return actual_rpc(client, method, params)
         active = new if current.resolve() == candidate else old
-        if active is new and outcome in ("rollback", "revoked"):
+        if client.headers.get("Authorization") != "Bearer " + token.read_text():
+            raise httpx.HTTPStatusError("Stale token", request=httpx.Request("POST", str(client.base_url)), response=httpx.Response(401))
+        if active is new and outcome in ("rollback", "revoked", "rotated_token"):
             if outcome == "revoked":
                 access(tmp_path / "access.json", ids=[])
             return {"snapshot": new.version, "availability": "blocked"}
