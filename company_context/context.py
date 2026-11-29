@@ -491,13 +491,15 @@ class Models:
                     )
                     for field, allowed in (("finish_reason", CHAT_FINISH_REASONS), ("native_finish_reason", CHAT_NATIVE_FINISH_REASONS)):
                         value = choice.get(field)
+                        if isinstance(value, str):
+                            value = value.lower()
                         receipt[field] = value if isinstance(value, str) and value in allowed else ("other" if value is not None else None)
                     generation = result.get("id")
                     if isinstance(generation, str) and re.fullmatch(r"gen-[A-Za-z0-9_-]{8,96}", generation):
                         receipt["generation_id"] = generation
                     if (
                         receipt["finish_reason"] != "stop" or not receipt["has_content"] or receipt["refusal_present"]
-                        or receipt["native_finish_reason"] not in (*CHAT_NATIVE_STOPS, "other")
+                        or receipt["native_finish_reason"] not in CHAT_NATIVE_STOPS
                     ):
                         failure = "Internal extraction was empty or truncated"
                         if response.status_code == 200 and backoff is not None and retryable_chat_reply(receipt):
@@ -577,12 +579,13 @@ def index_config(models, corpus=None):
 
 def validate_checkpoint(corpus, models, checkpoint, parallelism):
     prior = json.loads((checkpoint / "snapshot.json").read_text())
-    if corpus.snapshot != {**prior, "collection": {**prior.get("collection", {}), "resumed_from": digest(prior)}}:
+    expected = {**prior, "collection": {**prior.get("collection", {}), "resumed_from": digest(prior)}}
+    if corpus.version != digest(expected):
         raise ValueError("The recovery snapshot differs from the checkpoint")
     if parallelism <= 1 or (checkpoint / "ready.json").exists():
         raise ValueError("Recovery requires an unfinished parallel checkpoint")
     config_path = checkpoint / "checkpoint-config.json"
-    if not config_path.is_file() or json.loads(config_path.read_text()) != index_config(models, corpus):
+    if not config_path.is_file() or digest(json.loads(config_path.read_text())) != digest(index_config(models, corpus)):
         raise ValueError("The checkpoint index configuration is missing or differs from the reviewed configuration")
     index = (checkpoint / "index").resolve()
     workspace = index / ("company-" + digest(str(index))[:20])

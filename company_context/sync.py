@@ -210,11 +210,11 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
     candidate = root / "releases" / corpus.version[:24]
     parallelism = getattr(args, "index_parallelism", 1)
     if resume:
-        if review["config"] != index_config(models, corpus):
+        validate_checkpoint(corpus, models, resume, parallelism)
+        if digest(review["config"]) != digest(index_config(models, corpus)):
             raise ValueError("Recovery requires the reviewed index configuration")
         if candidate.exists() or candidate.is_symlink():
             raise ValueError("The recovery candidate path already exists")
-        validate_checkpoint(corpus, models, resume, parallelism)
         state.pop("resume_candidate")
     state.update(phase="building", candidate=str(candidate), sources=len(corpus.records), chunks=len(corpus.chunks))
     write_json(state_path, state)
@@ -300,12 +300,19 @@ async def synchronize(args):
         state = json.loads(state_path.read_text()) if state_path.exists() else {}
         if state.get("phase") in ("building", "build_failed"):
             raise ValueError("An unfinished paid build requires operator review; no automatic replay")
+        resuming = bool(state.get("resume_candidate"))
+        if resuming and parallelism <= 1:
+            raise ValueError("Recovery requires an unfinished parallel checkpoint")
         current = root / "current"
         previous = current.resolve() if current.is_symlink() else None
         previous_snapshot = json.loads((previous / "snapshot.json").read_text()) if previous else None
         bootstrap = args.bootstrap_database
         if state.get("slack_batch_database"):
             database = Path(state["slack_batch_database"])
+        elif resuming:
+            if not state.get("pending_database") or not Path(state["pending_database"]).is_file():
+                raise ValueError("Recovery requires the completed capture for the reviewed checkpoint")
+            database = Path(state["pending_database"])
         elif not state.get("last_database") and not state.get("pending_database") and bootstrap:
             state.update(phase="initial_collection", initial_database=str(bootstrap))
             write_json(state_path, state)
@@ -368,13 +375,14 @@ async def synchronize(args):
         # Check ACL again after the potentially long capture, before any model request.
         access = refresh_access(api, root / "access.json")
         with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
-            if state.get("slack_batch_database"):
+            if state.get("slack_batch_database") or resuming:
                 captured_channels = {row[0] for row in db.execute("SELECT id FROM channels")}
                 captured_at = timestamp(capture_epoch(dict(db.execute("SELECT key,value FROM metadata"))))
                 observed_revocations = {channel for channel, revoked_at in access.get("revoked_channels", {}).items() if timestamp(revoked_at) >= captured_at}
                 excluded = set(state.get("slack_batch_excluded_channels", [])) | (captured_channels - set(access["channel_ids"])) | (captured_channels & observed_revocations)
-                state["slack_batch_excluded_channels"] = sorted(excluded)
-                write_json(state_path, state)
+                if state.get("slack_batch_database"):
+                    state["slack_batch_excluded_channels"] = sorted(excluded)
+                    write_json(state_path, state)
                 snapshot = export_snapshot(db, previous_snapshot, allowed_channels=set(access["channel_ids"]) - excluded)
             else:
                 snapshot = export_snapshot(db, previous_snapshot)

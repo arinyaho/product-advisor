@@ -301,7 +301,7 @@ def test_authorized_chat_retries_only_transient_incomplete_responses(
         calls.append(kwargs["json"]["messages"])
         choice = {"finish_reason": finish, "message": {"content": content, "refusal": refusal}}
         if len(calls) == 2:
-            choice = {"finish_reason": "stop", "message": {"content": "complete graph"}}
+            choice = {"finish_reason": "stop", "native_finish_reason": "STOP", "message": {"content": "complete graph"}}
         return httpx.Response(200, request=httpx.Request("POST", url), json={
             "choices": [choice], "usage": {"cost": .001, "completion_tokens": 4},
         })
@@ -415,6 +415,8 @@ def test_serving_embedding_has_no_ingestion_delay_or_cloud_retries(
     {"finish_reason": "stop"},
     {"finish_reason": "stop", "message": {"content": [{"type": "refusal", "refusal": "private refusal"}]}},
     {"finish_reason": "stop", "native_finish_reason": "overloaded_error", "message": {"content": "private partial"}},
+    {"finish_reason": "stop", "native_finish_reason": "MAX_TOKENS", "message": {"content": "private partial"}},
+    {"finish_reason": "stop", "native_finish_reason": {"code": "overloaded_error"}, "message": {"content": "private partial"}},
 ])
 def test_ambiguous_stop_or_refusal_never_succeeds_or_retries(monkeypatch, tmp_path, choice):
     calls = []

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from starlette.testclient import TestClient
 
-from company_context.context import build, close_engine, digest, engine, open_index, search
+from company_context.context import Corpus, build, close_engine, digest, engine, open_index, search
 from company_context.server import create_app
 from company_context.test_context import corpus, record
 
@@ -254,6 +254,7 @@ def test_index_resume_preserves_completed_documents_and_publishes_exact_membersh
     async def run():
         models = InterruptedModels()
         expected = corpus([record("completed", text="Preserve this completed document."), record("retry", text="Retry this unique document.")])
+        expected = Corpus({**expected.snapshot, "collection": {"indexed_sources": 1}})
         previous = None
         if mixed_checkpoint:
             previous = tmp_path / "serial"
@@ -273,6 +274,9 @@ def test_index_resume_preserves_completed_documents_and_publishes_exact_membersh
             await build(changed.snapshot, tmp_path / "changed", models, parallelism=2, resume=checkpoint)
         candidate = tmp_path / "candidate"
         resumed_snapshot = {**expected.snapshot, "collection": {**expected.snapshot.get("collection", {}), "resumed_from": expected.version}}
+        different_metadata = {**resumed_snapshot, "collection": {**resumed_snapshot["collection"], "indexed_sources": True}}
+        with pytest.raises(ValueError, match="snapshot differs"):
+            await build(different_metadata, tmp_path / "wrong-metadata", models, parallelism=2, resume=checkpoint)
         other_models = SyntheticModels()
         other_models.config = {**models.config, "embedding_model": "different-model-same-dimensions"}
         with pytest.raises(ValueError, match="checkpoint index configuration"):
