@@ -280,3 +280,77 @@ def test_embedding_429_uses_local_fallback_without_cloud_credentials(
 def test_embedding_fallback_requires_loopback():
     with pytest.raises(ValueError, match="loopback"):
         Models({**config(), "embedding_fallback_url": "http://10.0.0.8:8772/v1"})
+
+
+@pytest.mark.parametrize(
+    "finish, content, refusal, retry",
+    [
+        ("error", "private partial response", None, True),
+        ("stop", "  ", None, True),
+        ("length", "private partial response", None, False),
+        ("content_filter", "", None, False),
+        ("stop", "", "private refusal", False),
+    ],
+)
+def test_authorized_chat_retries_only_transient_incomplete_responses(
+    monkeypatch, tmp_path, finish, content, refusal, retry
+):
+    calls, waits, authorizations = [], [], []
+
+    async def post(self, url, **kwargs):
+        calls.append(kwargs["json"]["messages"])
+        choice = {"finish_reason": finish, "message": {"content": content, "refusal": refusal}}
+        if len(calls) == 2:
+            choice = {"finish_reason": "stop", "message": {"content": "complete graph"}}
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [choice], "usage": {"cost": .001, "completion_tokens": 4},
+        })
+
+    async def sleep(delay):
+        waits.append(delay)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    ledger = tmp_path / "receipts"
+    model = Models(config(), receipts=ledger, budget=.21, authorize=lambda: authorizations.append(True))
+    if retry:
+        assert asyncio.run(model.extract("exact synthetic query")) == "complete graph"
+    else:
+        with pytest.raises(RuntimeError, match="empty or truncated"):
+            asyncio.run(model.extract("exact synthetic query"))
+    expected = [{"role": "user", "content": "exact synthetic query"}]
+    assert calls == [expected] * (2 if retry else 1)
+    assert len(authorizations) == len(calls)
+    assert waits == ([5] if retry else [])
+    rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert rows[1]["finish_reason"] == finish
+    assert rows[1]["has_content"] == bool(content.strip())
+    assert rows[1]["refusal_present"] == bool(refusal)
+    assert "private" not in ledger.read_text()
+    assert rows[1]["status"] == ("chat_retry_cost_reserved" if retry else "invalid_response")
+    restored = Models(config(), receipts=ledger)
+    assert restored.failed is not retry
+    assert restored.cost == pytest.approx(.101 if retry else .001)
+
+
+def test_chat_retry_rechecks_budget_and_stops_after_one_retry(monkeypatch, tmp_path):
+    calls = []
+
+    async def post(self, url, **kwargs):
+        calls.append(kwargs["json"]["messages"])
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [{"finish_reason": "error", "message": {"content": "partial"}}],
+            "usage": {"cost": .001},
+        })
+
+    async def sleep(delay):
+        assert delay == 5
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    for budget, after in ((.15, 1), (.21, 2)):
+        calls.clear()
+        model = Models(config(), budget=budget, receipts=tmp_path / str(budget), authorize=lambda: None)
+        with pytest.raises(RuntimeError):
+            asyncio.run(model.extract("same initial request"))
+        assert calls == [[{"role": "user", "content": "same initial request"}]] * after

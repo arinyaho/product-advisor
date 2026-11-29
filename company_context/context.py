@@ -28,6 +28,11 @@ import numpy as np
 ENGINE_VERSION = "1.5.7"
 MODEL_TIMEOUT_SECONDS = 180
 INDEX_EMBEDDING_BACKOFF = (30, 60, 120, 240)
+CHAT_FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call", "error", "refusal"}
+CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
+    "end_turn", "max_tokens", "stop_sequence", "tool_use", "safety",
+    "internal_server_error", "server_error", "overloaded_error",
+}
 CHUNK_CHARACTERS = 1600
 JIRA_TENANT = re.compile(r"[a-z0-9-]+\.atlassian\.net")
 JIRA_PROJECT = re.compile(r"[A-Z][A-Z0-9_]{0,29}")
@@ -221,6 +226,15 @@ def validate_model_url(url, external_provider=None):
     return url.rstrip("/")
 
 
+def retryable_chat_reply(receipt):
+    if receipt.get("refusal_present") is not False:
+        return False
+    reason, native = receipt.get("finish_reason"), receipt.get("native_finish_reason")
+    if reason == "error":
+        return native in (None, "error", "internal_server_error", "server_error", "overloaded_error")
+    return reason == "stop" and receipt.get("has_content") is False and native in (None, "stop", "end_turn", "stop_sequence")
+
+
 class Models:
     def __init__(self, config, max_calls=200, receipts=None, budget=5.0, authorize=None):
         self.config = config
@@ -277,19 +291,24 @@ class Models:
             if row["status"] != "completed":
                 reserved[row["call"]] = max(reserved.get(row["call"], 0), amount)
             latest[row["call"]] = row
-        rate_limited = {
+        reserved_retries = {
             call for call, row in latest.items()
-            if row["status"] == "rate_limited_cost_reserved"
-            and row.get("endpoint") == "/embeddings" and row.get("http_status") == 429
+            if (
+                row["status"] == "rate_limited_cost_reserved"
+                and row.get("endpoint") == "/embeddings" and row.get("http_status") == 429
+            ) or (
+                row["status"] == "chat_retry_cost_reserved" and row.get("endpoint") == "/chat/completions"
+                and row.get("http_status") == 200 and retryable_chat_reply(row)
+            )
         }
         for call, row in latest.items():
-            if row["status"] == "reviewed_failure_cost_reserved" or call in rate_limited:
+            if row["status"] == "reviewed_failure_cost_reserved" or call in reserved_retries:
                 row["charged_or_estimated_usd"] = max(row["charged_or_estimated_usd"], reserved[call])
         self.calls = max(latest, default=0)
         self.cost = sum(row["charged_or_estimated_usd"] for row in latest.values())
         self.failed = self.failed or any(
             row["status"] != "completed"
-            and row["call"] not in rate_limited
+            and row["call"] not in reserved_retries
             and not (row["status"] == "pending_cost_unknown" and row["call"] in self.active_calls)
             and not (row["status"] == "reviewed_failure_cost_reserved" and row.get("operator_review"))
             for row in latest.values()
@@ -354,10 +373,14 @@ class Models:
         return amount + prices["request"] + .000001
 
     async def request(self, kind, endpoint, payload):
-        if kind == "embedding" and self.authorize and self.config.get("external_provider") == "openrouter":
-            await asyncio.sleep(1)
-            for attempt, backoff in enumerate(INDEX_EMBEDDING_BACKOFF):
-                fallback = self.embedding_fallback_url if attempt == 0 else None
+        if self.authorize and self.config.get("external_provider") == "openrouter":
+            if kind == "embedding":
+                await asyncio.sleep(1)
+                backoffs = INDEX_EMBEDDING_BACKOFF
+            else:
+                backoffs = (5,)
+            for attempt, backoff in enumerate(backoffs):
+                fallback = self.embedding_fallback_url if kind == "embedding" and attempt == 0 else None
                 output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback)
                 if delay is None:
                     return output
@@ -452,10 +475,28 @@ class Models:
                 if self.config.get("cost_ceiling", {}).get(kind) and cost > reserve:
                     raise ValueError("Provider billed above the reserved price ceiling")
                 if kind == "chat":
-                    choice = result["choices"][0]
-                    output = choice["message"]["content"]
-                    if choice.get("finish_reason") != "stop" or not isinstance(output, str) or not output.strip():
+                    choices = result.get("choices")
+                    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+                    message = choice.get("message")
+                    message = message if isinstance(message, dict) else {}
+                    output = message.get("content")
+                    receipt["has_content"] = isinstance(output, str) and bool(output.strip())
+                    receipt["refusal_present"] = bool(message.get("refusal"))
+                    for field, allowed in (("finish_reason", CHAT_FINISH_REASONS), ("native_finish_reason", CHAT_NATIVE_FINISH_REASONS)):
+                        value = choice.get(field)
+                        receipt[field] = value if isinstance(value, str) and value in allowed else ("other" if value is not None else None)
+                    generation = result.get("id")
+                    if isinstance(generation, str) and re.fullmatch(r"gen-[A-Za-z0-9_-]{8,96}", generation):
+                        receipt["generation_id"] = generation
+                    if (
+                        receipt["finish_reason"] != "stop" or not receipt["has_content"] or receipt["refusal_present"]
+                        or receipt["native_finish_reason"] in ("refusal", "safety", "content_filter", "max_tokens", "length")
+                    ):
                         failure = "Internal extraction was empty or truncated"
+                        if response.status_code == 200 and backoff is not None and retryable_chat_reply(receipt):
+                            self.cost += reserve - cost
+                            receipt.update(status="chat_retry_cost_reserved", charged_or_estimated_usd=reserve)
+                            return None, backoff
                         raise ValueError(failure)
                 else:
                     output = self.embedding_array(result, payload["input"])
