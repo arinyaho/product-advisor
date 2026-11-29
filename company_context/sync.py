@@ -283,11 +283,16 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
         publish(candidate, current)
         switched = True
         await restart_and_accept(args, corpus, headers)
-        state["managed_document_resources"] = managed_resources(state, previous_snapshot, snapshot)
-        state.update(phase="published", published_snapshot=corpus.version, last_collected_at=snapshot["collection"]["completed_at"], model_calls=models.calls, charged_or_estimated_usd=models.cost, **updates)
+        published = dict(state, phase="published", published_snapshot=corpus.version,
+                         managed_document_resources=managed_resources(state, previous_snapshot, snapshot),
+                         last_collected_at=snapshot["collection"]["completed_at"], model_calls=models.calls,
+                         charged_or_estimated_usd=models.cost, **updates)
         if "last_database" in updates:
-            state.pop("pending_database", None); state.pop("pending_until", None)
-        write_json(state_path, state)
+            published.pop("pending_database", None)
+            published.pop("pending_until", None)
+        write_json(state_path, published)
+        state.clear()
+        state.update(published)
     except BaseException:
         state["phase"] = "build_failed"
         state["blocked_snapshots"] = sorted(set(state.get("blocked_snapshots", [])) | {corpus.version})

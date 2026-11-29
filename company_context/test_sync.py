@@ -139,7 +139,7 @@ def test_complete_capture_builds_then_publishes_and_accepts_exact_mcp_source(tmp
     assert restarted == [["systemctl", "--user", "restart", "synthetic.service"]]
 
 
-@pytest.mark.parametrize("outcome", ["delayed_start", "rollback", "revoked"])
+@pytest.mark.parametrize("outcome", ["delayed_start", "rollback", "revoked", "failed_state_write"])
 def test_publish_waits_for_startup_and_rolls_back_failed_activation(tmp_path, monkeypatch, outcome):
     from company_context import sync
     from company_context.context import Corpus, build
@@ -165,6 +165,12 @@ def test_publish_waits_for_startup_and_rolls_back_failed_activation(tmp_path, mo
     models = SyntheticModels()
     models.cost = 0
     monkeypatch.setattr(sync, "Models", lambda *a, **kw: models)
+    write_json = sync.write_json
+    def write_state(path, state):
+        if outcome == "failed_state_write" and state.get("phase") == "published":
+            raise OSError("Synthetic publication state write failed")
+        write_json(path, state)
+    monkeypatch.setattr(sync, "write_json", write_state)
     actions, waits = [], []
     async def sleep(seconds):
         waits.append(seconds)
@@ -177,11 +183,11 @@ def test_publish_waits_for_startup_and_rolls_back_failed_activation(tmp_path, mo
         if isinstance(client, TestClient):
             return actual_rpc(client, method, params)
         active = new if current.resolve() == candidate else old
-        if active is new and outcome != "delayed_start":
+        if active is new and outcome in ("rollback", "revoked"):
             if outcome == "revoked":
                 access(tmp_path / "access.json", ids=[])
             return {"snapshot": new.version, "availability": "blocked"}
-        if active is new and len(waits) < 35:
+        if active is new and outcome == "delayed_start" and len(waits) < 35:
             raise httpx.ConnectError("Synthetic server is still starting")
         if params["name"] == "company_index_status":
             return {"snapshot": active.version, "availability": "ready"}
@@ -190,9 +196,11 @@ def test_publish_waits_for_startup_and_rolls_back_failed_activation(tmp_path, mo
     monkeypatch.setattr("company_context.evaluate.rpc", rpc)
     task = sync.publish_snapshot(args, new.snapshot, {"published_snapshot": old.version}, previous, lambda: None, {})
     if outcome != "delayed_start":
-        with pytest.raises(ValueError, match="MCP reports a different or unavailable snapshot"):
+        error = OSError if outcome == "failed_state_write" else ValueError
+        message = "publication state write failed" if outcome == "failed_state_write" else "MCP reports a different or unavailable snapshot"
+        with pytest.raises(error, match=message):
             asyncio.run(task)
-        if outcome == "rollback":
+        if outcome != "revoked":
             assert current.resolve() == previous
             assert actions == [("restart", candidate), ("restart", previous)]
         else:
