@@ -13,9 +13,9 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from company_context import sync
+from company_context import document_sync, sync
 from company_context.collect_slack import collect, collect_channel, open_store, save_messages
-from company_context.context import Corpus, Models, build, close_engine, digest, engine, verify_chunks
+from company_context.context import Corpus, Models, build, close_engine, digest, engine, index_config, verify_chunks
 from company_context.test_collect_slack import API, channel
 from company_context.test_context import record
 from company_context.test_models import config
@@ -320,6 +320,108 @@ def test_replacement_never_dispatches_reconstruction_from_withdrawn_graph(tmp_pa
         assert ready["source_count"] == 0
         assert models.calls == 0
     asyncio.run(run())
+
+
+def test_mismatched_recovery_snapshot_preserves_operator_approval(tmp_path, monkeypatch):
+    models = SyntheticModels()
+    models.cost = 0
+    monkeypatch.setattr(sync, "Models", lambda *a, **kw: models)
+    monkeypatch.setattr(sync, "require_access", lambda *a: None)
+    snapshot = {"principal": "reader", "records": [record("old")], "collection": {}}
+    version = digest(snapshot)
+    checkpoint = tmp_path / "releases" / version[:24]
+    checkpoint.mkdir(parents=True)
+    sync.write_json(checkpoint / "snapshot.json", snapshot)
+    approval = {"path": str(checkpoint), "snapshot": version, "config": index_config(models, Corpus(snapshot))}
+    state = {"phase": "build_failed", "candidate": str(checkpoint), "blocked_snapshots": [version],
+             "reviewed_builds": [{"candidate": str(checkpoint)}], "resume_candidate": approval}
+    sync.write_json(tmp_path / "sync.json", state)
+    original_state = (tmp_path / "sync.json").read_bytes()
+    config_path = tmp_path / "models.json"
+    sync.write_json(config_path, models.config)
+    args = SimpleNamespace(state_dir=tmp_path, config=config_path, max_model_calls=5, budget_usd=1, index_parallelism=2)
+    changed = {**snapshot, "records": [record("other")]}
+    with pytest.raises(ValueError, match="snapshot"):
+        asyncio.run(sync.publish_snapshot(args, changed, state, None, None, {}))
+    assert (tmp_path / "sync.json").read_bytes() == original_state
+    assert state["resume_candidate"] == approval
+    assert set((tmp_path / "releases").iterdir()) == {checkpoint}
+    assert not (tmp_path / "sync-model-receipts.jsonl").exists()
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_sync_resumes_from_the_completed_capture(tmp_path, monkeypatch, revoked):
+    class InterruptedModels(SyntheticModels):
+        interrupt = True
+        failed = False
+        cost = 0
+
+        async def extract(self, *args, **kwargs):
+            if self.interrupt:
+                self.failed = True
+                raise RuntimeError("Synthetic extraction interrupted")
+            return await super().extract(*args, **kwargs)
+
+    args = setup_sync(tmp_path, monkeypatch, messages=[{"ts": "15", "user": "U2", "text": "Recover the pilot review."}])
+    monkeypatch.setattr(document_sync, "Slack", lambda _: SyncAPI())
+    sync.write_json(tmp_path / "document-sources.json", {
+        "index_parallelism": 2, "budget_usd": 1, "providers": {}, "principal": "slack:T1:U1",
+        "slack_token_file": str(args.token_file), "model_config": str(args.config),
+        "mcp_token_file": str(args.mcp_token_file), "service": args.service,
+    })
+    models = InterruptedModels()
+    monkeypatch.setattr(sync, "Models", lambda *a, **kw: models)
+    restarted = []
+    monkeypatch.setattr(sync.subprocess, "run", lambda command, **kw: restarted.append(command))
+    from company_context.evaluate import rpc
+    from starlette.testclient import TestClient
+
+    def deployed_rpc(client, method, params):
+        if isinstance(client, TestClient):
+            return rpc(client, method, params)
+        corpus = Corpus(json.loads((tmp_path / "current" / "snapshot.json").read_text()))
+        if params["name"] == "company_index_status":
+            return {"snapshot": corpus.version, "availability": "ready"}
+        return corpus.read(params["arguments"]["chunk_id"])
+
+    monkeypatch.setattr("company_context.evaluate.rpc", deployed_rpc)
+    with pytest.raises(ValueError, match="Model processing failed"):
+        asyncio.run(sync.synchronize(args))
+    state_path = tmp_path / "sync.json"
+    state = json.loads(state_path.read_text())
+    checkpoint = Path(state["candidate"])
+    snapshot = json.loads((checkpoint / "snapshot.json").read_text())
+    version = digest(snapshot)
+    capture_path = Path(state["pending_database"])
+    original_capture = capture_path.read_bytes()
+    state.update(phase="reviewed", reviewed_builds=[{"candidate": str(checkpoint)}],
+                 resume_candidate={"path": str(checkpoint), "snapshot": version, "config": index_config(models, Corpus(snapshot))})
+    sync.write_json(state_path, state)
+    models.interrupt = models.failed = False
+    if revoked:
+        class RevokedAPI(SyncAPI):
+            def get(self, method, **params):
+                return {"channels": []} if method == "conversations.list" else super().get(method, **params)
+
+        monkeypatch.setattr(sync, "Slack", lambda _: RevokedAPI())
+        monkeypatch.setattr(document_sync, "Slack", lambda _: RevokedAPI())
+        previous_calls = models.calls
+        with pytest.raises(ValueError, match="snapshot differs"):
+            asyncio.run(sync.synchronize(args))
+        after = json.loads(state_path.read_text())
+        assert after["resume_candidate"] == state["resume_candidate"]
+        assert after["pending_database"] == str(capture_path)
+        assert models.calls == previous_calls and restarted == []
+        assert not (tmp_path / "current").exists()
+        assert capture_path.read_bytes() == original_capture
+        return
+    asyncio.run(sync.synchronize(args))
+    assert json.loads(state_path.read_text())["phase"] == "published"
+    published = json.loads((tmp_path / "current" / "snapshot.json").read_text())
+    assert published == {**snapshot, "collection": {**snapshot["collection"], "resumed_from": version}}
+    assert {row["source_id"] for row in published["records"]} == {"slack:T1:C001:timeline:15"}
+    assert capture_path.read_bytes() == original_capture
+    assert restarted == [["systemctl", "--user", "restart", args.service]]
 
 
 @pytest.mark.parametrize("url", ["https://app.slack.com/client/T1/G002", "https://workspace.slack.com./client/T1/D002"])

@@ -14,9 +14,11 @@ from pathlib import Path
 import socket
 import shutil
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 from lightrag import LightRAG, QueryParam
+from lightrag.kg.shared_storage import commit_manual_retry_request, get_namespace_data, get_namespace_lock, get_pipeline_ingress
 from lightrag.prompt import PROMPTS
 from lightrag.utils import EmbeddingFunc, sanitize_text_for_encoding
 from lightrag.utils_pipeline import make_custom_chunk_id
@@ -25,6 +27,13 @@ import numpy as np
 
 ENGINE_VERSION = "1.5.7"
 MODEL_TIMEOUT_SECONDS = 180
+INDEX_EMBEDDING_BACKOFF = (30, 60, 120, 240)
+CHAT_FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call", "error", "refusal"}
+CHAT_NATIVE_STOPS = (None, "stop", "end_turn", "stop_sequence")
+CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
+    "end_turn", "max_tokens", "stop_sequence", "tool_use", "safety",
+    "internal_server_error", "server_error", "overloaded_error",
+}
 CHUNK_CHARACTERS = 1600
 JIRA_TENANT = re.compile(r"[a-z0-9-]+\.atlassian\.net")
 JIRA_PROJECT = re.compile(r"[A-Z][A-Z0-9_]{0,29}")
@@ -218,11 +227,28 @@ def validate_model_url(url, external_provider=None):
     return url.rstrip("/")
 
 
+def retryable_chat_reply(receipt):
+    if receipt.get("refusal_present") is not False:
+        return False
+    reason, native = receipt.get("finish_reason"), receipt.get("native_finish_reason")
+    if reason == "error":
+        return native in (None, "error", "internal_server_error", "server_error", "overloaded_error")
+    return (reason == "stop" and receipt.get("content_is_text", True) is True
+            and receipt.get("has_content") is False and native in CHAT_NATIVE_STOPS)
+
+
 class Models:
-    def __init__(self, config, max_calls=200, receipts=None, budget=5.0, authorize=None):
+    def __init__(self, config, max_calls=200, receipts=None, budget=5.0, authorize=None, *, ingestion=False):
         self.config = config
         for field in ("chat_url", "embedding_url"):
             validate_model_url(config[field], config.get("external_provider"))
+        self.embedding_fallback_url = config.get("embedding_fallback_url")
+        if self.embedding_fallback_url is not None:
+            if not isinstance(self.embedding_fallback_url, str) or urlsplit(self.embedding_fallback_url).hostname not in ("127.0.0.1", "::1"):
+                raise ValueError("The embedding fallback must use a loopback address")
+            self.embedding_fallback_url = validate_model_url(self.embedding_fallback_url)
+            if config.get("external_provider") != "openrouter" or config["embedding_url"].rstrip("/") != "https://openrouter.ai/api/v1":
+                raise ValueError("The embedding fallback requires OpenRouter as its primary endpoint")
         if not all(isinstance(config.get(k), str) and config[k].strip() for k in ("chat_model", "embedding_model")):
             raise ValueError("Explicit internal chat and embedding model names are required")
         if type(config.get("dimensions")) is not int or not 1 <= config["dimensions"] <= 16384:
@@ -232,6 +258,7 @@ class Models:
             self.price_reservation("embedding", {"model": config["embedding_model"], "input": [""]})
         self.calls, self.max_calls, self.failed = 0, max_calls, False
         self.authorize = authorize
+        self.ingestion = ingestion
         self.access_denied = False
         self.saw_access_denial = False
         self.cost, self.budget = 0.0, budget
@@ -267,13 +294,24 @@ class Models:
             if row["status"] != "completed":
                 reserved[row["call"]] = max(reserved.get(row["call"], 0), amount)
             latest[row["call"]] = row
+        reserved_retries = {
+            call for call, row in latest.items()
+            if (
+                row["status"] == "rate_limited_cost_reserved"
+                and row.get("endpoint") == "/embeddings" and row.get("http_status") == 429
+            ) or (
+                row["status"] == "chat_retry_cost_reserved" and row.get("endpoint") == "/chat/completions"
+                and row.get("http_status") == 200 and retryable_chat_reply(row)
+            )
+        }
         for call, row in latest.items():
-            if row["status"] == "reviewed_failure_cost_reserved":
+            if row["status"] == "reviewed_failure_cost_reserved" or call in reserved_retries:
                 row["charged_or_estimated_usd"] = max(row["charged_or_estimated_usd"], reserved[call])
         self.calls = max(latest, default=0)
         self.cost = sum(row["charged_or_estimated_usd"] for row in latest.values())
         self.failed = self.failed or any(
             row["status"] != "completed"
+            and row["call"] not in reserved_retries
             and not (row["status"] == "pending_cost_unknown" and row["call"] in self.active_calls)
             and not (row["status"] == "reviewed_failure_cost_reserved" and row.get("operator_review"))
             for row in latest.values()
@@ -338,6 +376,23 @@ class Models:
         return amount + prices["request"] + .000001
 
     async def request(self, kind, endpoint, payload):
+        fallback = self.embedding_fallback_url if kind == "embedding" and self.authorize else None
+        if self.ingestion and self.authorize and self.config.get("external_provider") == "openrouter":
+            if kind == "embedding":
+                await asyncio.sleep(1)
+                backoffs = INDEX_EMBEDDING_BACKOFF
+            else:
+                backoffs = (5,)
+            for backoff in backoffs:
+                output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback)
+                if delay is None:
+                    return output
+                fallback = None
+                await asyncio.sleep(delay)
+        output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback)
+        return output
+
+    def authorize_dispatch(self):
         if self.authorize:
             try:
                 self.authorize()
@@ -346,6 +401,18 @@ class Models:
                 self.access_denied = True
                 self.saw_access_denial = True
                 raise RuntimeError("Source access changed; model dispatch stopped") from None
+
+    def embedding_array(self, result, inputs):
+        rows = sorted(result["data"], key=lambda row: row["index"])
+        if [row["index"] for row in rows] != list(range(len(inputs))):
+            raise ValueError("Embedding response did not preserve input identities")
+        output = np.asarray([row["embedding"] for row in rows], dtype=np.float32)
+        if output.shape != (len(inputs), self.config["dimensions"]) or not np.isfinite(output).all() or np.any(np.linalg.norm(output, axis=1) == 0):
+            raise ValueError("Invalid internal embedding dimensions or values")
+        return output
+
+    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None):
+        self.authorize_dispatch()
         reserve = self.price_reservation(kind, payload)
         base = validate_model_url(self.config[kind + "_url"], self.config.get("external_provider"))
         headers = {}
@@ -375,7 +442,7 @@ class Models:
                         # Provider messages and arbitrary metadata can echo private source text.
                         for field, allowed in {
                             "error_type": {"rate_limit_exceeded", "provider_overloaded", "provider_unavailable", "timeout", "server", "unmapped"},
-                            "limit_source": {"openrouter_credits", "openrouter_key_limit", "openrouter_in_flight_budget", "openrouter_guardrail_budget", "openrouter_workspace_budget"},
+                            "limit_source": {"openrouter_credits", "openrouter_key_limit", "openrouter_in_flight_budget", "openrouter_guardrail_budget", "openrouter_workspace_budget", "upstream_provider_shared_pool"},
                             "reason": {"in_flight_budget_exhausted", "weight_exceeds_budget"},
                         }.items():
                             value = metadata.get(field)
@@ -385,6 +452,22 @@ class Models:
                             diagnostics["provider_code_present"] = True
                     if diagnostics:
                         receipt["failure_metadata"] = diagnostics
+                    if response.status_code == 429 and fallback:
+                        self.authorize_dispatch()
+                        try:
+                            local = await client.post(fallback + endpoint, json={"model": payload["model"], "input": payload["input"]}, timeout=30)
+                            local.raise_for_status()
+                            output = self.embedding_array(local.json(), payload["input"])
+                        except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
+                            receipt["local_fallback"] = type(error).__name__
+                        else:
+                            receipt.update(status="rate_limited_cost_reserved", local_fallback="completed")
+                            return output, None
+                    if kind == "embedding" and response.status_code == 429 and backoff is not None:
+                        delay = max(backoff, diagnostics.get("retry-after", 0))
+                        if delay <= INDEX_EMBEDDING_BACKOFF[-1]:
+                            receipt["status"] = "rate_limited_cost_reserved"
+                            return None, delay
                 response.raise_for_status()
                 result = response.json()
                 usage = result.get("usage", {})
@@ -396,20 +479,38 @@ class Models:
                 if self.config.get("cost_ceiling", {}).get(kind) and cost > reserve:
                     raise ValueError("Provider billed above the reserved price ceiling")
                 if kind == "chat":
-                    choice = result["choices"][0]
-                    output = choice["message"]["content"]
-                    if choice.get("finish_reason") != "stop" or not isinstance(output, str) or not output.strip():
+                    choices = result.get("choices")
+                    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+                    message = choice.get("message")
+                    message = message if isinstance(message, dict) else {}
+                    output = message.get("content")
+                    receipt["content_is_text"] = isinstance(output, str)
+                    receipt["has_content"] = receipt["content_is_text"] and bool(output.strip())
+                    receipt["refusal_present"] = bool(message.get("refusal")) or (
+                        isinstance(output, list) and any(isinstance(part, dict) and part.get("type") == "refusal" for part in output)
+                    )
+                    for field, allowed in (("finish_reason", CHAT_FINISH_REASONS), ("native_finish_reason", CHAT_NATIVE_FINISH_REASONS)):
+                        value = choice.get(field)
+                        if isinstance(value, str):
+                            value = value.lower()
+                        receipt[field] = value if isinstance(value, str) and value in allowed else ("other" if value is not None else None)
+                    generation = result.get("id")
+                    if isinstance(generation, str) and re.fullmatch(r"gen-[A-Za-z0-9_-]{8,96}", generation):
+                        receipt["generation_id"] = generation
+                    if (
+                        receipt["finish_reason"] != "stop" or not receipt["has_content"] or receipt["refusal_present"]
+                        or receipt["native_finish_reason"] not in CHAT_NATIVE_STOPS
+                    ):
                         failure = "Internal extraction was empty or truncated"
+                        if response.status_code == 200 and backoff is not None and retryable_chat_reply(receipt):
+                            self.cost += reserve - cost
+                            receipt.update(status="chat_retry_cost_reserved", charged_or_estimated_usd=reserve)
+                            return None, backoff
                         raise ValueError(failure)
                 else:
-                    rows = sorted(result["data"], key=lambda row: row["index"])
-                    if [row["index"] for row in rows] != list(range(len(payload["input"]))):
-                        raise ValueError("Embedding response did not preserve input identities")
-                    output = np.asarray([row["embedding"] for row in rows], dtype=np.float32)
-                    if output.shape != (len(payload["input"]), self.config["dimensions"]) or not np.isfinite(output).all() or np.any(np.linalg.norm(output, axis=1) == 0):
-                        raise ValueError("Invalid internal embedding dimensions or values")
+                    output = self.embedding_array(result, payload["input"])
                 receipt["status"] = "completed"
-                return output
+                return output, None
         except asyncio.CancelledError:
             self.failed = True
             receipt["status"] = "cancelled_cost_unknown"
@@ -435,6 +536,13 @@ class Models:
 
 
 def engine(directory, models, *, building=False, workspace=None, parallelism=1, **options):
+    paced_embedding = (building and getattr(models, "ingestion", False) and getattr(models, "authorize", None)
+                       and models.config.get("external_provider") == "openrouter")
+    embedding_timeout = MODEL_TIMEOUT_SECONDS
+    if paced_embedding:
+        retries = len(INDEX_EMBEDDING_BACKOFF)
+        embedding_timeout = 1 + MODEL_TIMEOUT_SECONDS * (retries + 1) + INDEX_EMBEDDING_BACKOFF[-1] * retries
+
     async def embed(texts):
         return await models.embed(texts)
 
@@ -447,9 +555,9 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
         working_dir=str(directory), workspace=workspace or "company-" + digest(str(Path(directory).resolve()))[:20],
         embedding_func=EmbeddingFunc(embedding_dim=models.config["dimensions"], max_token_size=8192, model_name=models.config["embedding_model"], func=embed),
         llm_model_func=extract, llm_model_name=models.config["chat_model"],
-        llm_model_max_async=parallelism, embedding_func_max_async=parallelism, max_parallel_insert=parallelism,
+        llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else parallelism, max_parallel_insert=parallelism,
         **options,
-        default_embedding_timeout=MODEL_TIMEOUT_SECONDS,
+        default_embedding_timeout=embedding_timeout,
         enable_llm_cache=building, enable_llm_cache_for_entity_extract=building,
     )
 
@@ -469,14 +577,51 @@ def index_config(models, corpus=None):
     return config
 
 
-async def build(snapshot, directory, models, previous=None, *, parallelism=1):
+def validate_checkpoint(corpus, models, checkpoint, parallelism):
+    prior = json.loads((checkpoint / "snapshot.json").read_text())
+    expected = {**prior, "collection": {**prior.get("collection", {}), "resumed_from": digest(prior)}}
+    if corpus.version != digest(expected):
+        raise ValueError("The recovery snapshot differs from the checkpoint")
+    if parallelism <= 1 or (checkpoint / "ready.json").exists():
+        raise ValueError("Recovery requires an unfinished parallel checkpoint")
+    config_path = checkpoint / "checkpoint-config.json"
+    if not config_path.is_file() or digest(json.loads(config_path.read_text())) != digest(index_config(models, corpus)):
+        raise ValueError("The checkpoint index configuration is missing or differs from the reviewed configuration")
+    index = (checkpoint / "index").resolve()
+    workspace = index / ("company-" + digest(str(index))[:20])
+    statuses = json.loads((workspace / "kv_store_doc_status.json").read_text())
+    documents = json.loads((workspace / "kv_store_full_docs.json").read_text())
+    records = {identity: corpus.records[source] for source, identity in corpus.document_ids.items()}
+    if set(statuses) != set(records) or set(documents) != set(records):
+        raise ValueError("Checkpoint document identities differ from the recovery snapshot")
+    pipeline_documents = set()
+    for identity, row in documents.items():
+        if row.get("parse_format") == "raw" and row.get("process_options") == "C" and row.get("content") == identity:
+            pipeline_documents.add(identity)
+        elif (row.get("parse_format") is not None or statuses[identity]["status"] != "processed"
+              or row.get("content") != sanitize_text_for_encoding(records[identity]["text"])):
+            raise ValueError("Checkpoint document identities differ from the recovery snapshot")
+    indexed = Corpus(corpus.snapshot, pipeline_documents)
+    for identity, row in statuses.items():
+        if row["status"] == "processed" and sorted(row["chunks_list"]) != sorted(indexed.native_document_chunks[identity]):
+            raise ValueError("Checkpoint processed document chunk membership differs")
+    return workspace, pipeline_documents
+
+
+async def build(snapshot, directory, models, previous=None, *, parallelism=1, resume=None):
     corpus = Corpus(snapshot)
     directory = Path(directory)
+    pipeline_documents = set()
+    if resume:
+        if previous:
+            raise ValueError("Recovery requires an unfinished parallel checkpoint")
+        saved_workspace, pipeline_documents = validate_checkpoint(corpus, models, Path(resume), parallelism)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     (directory / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False))
+    if parallelism > 1:
+        (directory / "checkpoint-config.json").write_text(json.dumps(index_config(models, corpus)))
     workspace = "company-" + digest(str((directory / "index").resolve()))[:20]
     old = None
-    pipeline_documents = set()
     if previous:
         previous = Path(previous)
         prior = json.loads((previous / "snapshot.json").read_text())
@@ -491,6 +636,9 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1):
             (directory / "index" / ready.get("workspace", "company-context")).rename(directory / "index" / workspace)
     pending = [source_id for source_id in corpus.records
                if not old or old.document_ids.get(source_id) != corpus.document_ids[source_id]]
+    if resume:
+        pending = [source_id for source_id in pending if corpus.document_ids[source_id] in pipeline_documents]
+        shutil.copytree(saved_workspace, directory / "index" / workspace)
     options = {}
     if parallelism > 1 and pending:
         by_provider = {}
@@ -526,7 +674,16 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1):
             # The pipeline deduplicates inputs by text. Use unique IDs as dispatch
             # keys so identical source bodies keep separate provenance.
             identities = list(sources)
-            await rag.apipeline_enqueue_documents(identities, ids=identities, process_options="C")
+            if resume:
+                refusal = await commit_manual_retry_request(
+                    await get_namespace_data("pipeline_status", workspace=workspace),
+                    get_namespace_lock("pipeline_status", workspace=workspace),
+                    await get_pipeline_ingress(workspace), uuid4().hex, {},
+                )
+                if refusal is not None:
+                    raise ValueError("LightRAG refused recovery of the copied checkpoint")
+            else:
+                await rag.apipeline_enqueue_documents(identities, ids=identities, process_options="C")
             processing = asyncio.create_task(rag.apipeline_process_enqueue_documents())
             try:
                 while True:

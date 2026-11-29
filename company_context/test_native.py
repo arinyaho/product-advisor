@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from starlette.testclient import TestClient
 
-from company_context.context import build, close_engine, engine, open_index, search
+from company_context.context import Corpus, build, close_engine, digest, engine, open_index, search
 from company_context.server import create_app
 from company_context.test_context import corpus, record
 
@@ -172,6 +172,27 @@ def test_embedding_worker_allows_response_within_model_request_timeout(monkeypat
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("building, expected_workers", [(True, 1), (False, 4)])
+def test_embedding_pacing_only_serializes_openrouter_ingestion(tmp_path, building, expected_workers):
+    class AuthorizedModels(SyntheticModels):
+        config = {**SyntheticModels.config, "external_provider": "openrouter"}
+        ingestion = True
+
+        def authorize(self):
+            pass
+
+    async def run():
+        rag = engine(tmp_path, AuthorizedModels(), building=building, parallelism=4)
+        try:
+            assert rag.embedding_func_max_async == expected_workers
+            assert rag.llm_model_max_async == 4
+            assert rag.default_embedding_timeout > 600 if building else rag.default_embedding_timeout == 180
+        finally:
+            await close_engine(rag)
+
+    asyncio.run(run())
+
+
 def test_parallel_build_extends_legacy_index_and_overlaps_extraction(tmp_path):
     class ConcurrentModels(SyntheticModels):
         active = peak = 0
@@ -207,6 +228,69 @@ def test_parallel_build_extends_legacy_index_and_overlaps_extraction(tmp_path):
                 result = await search(reopened, rag, "Pilot evaluation", mode, 20)
                 assert result["retrieval"]["actual_mode"] == mode
                 assert {row["source_id"] for row in result["results"]} == set(expected.records)
+        finally:
+            await close_engine(rag)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mixed_checkpoint", [False, True])
+def test_index_resume_preserves_completed_documents_and_publishes_exact_membership(tmp_path, mixed_checkpoint):
+    class InterruptedModels(SyntheticModels):
+        interrupted = True
+        failed = False
+        extracted = set()
+
+        async def extract(self, prompt, *args, **kwargs):
+            if "Retry this unique document" in prompt:
+                self.extracted.add("retry")
+                if self.interrupted:
+                    self.failed = True
+                    raise RuntimeError("Synthetic rate limit")
+            if "Preserve this completed document" in prompt:
+                self.extracted.add("completed")
+            return await super().extract(prompt, *args, **kwargs)
+
+    async def run():
+        models = InterruptedModels()
+        expected = corpus([record("completed", text="Preserve this completed document."), record("retry", text="Retry this unique document.")])
+        expected = Corpus({**expected.snapshot, "collection": {"indexed_sources": 1}})
+        previous = None
+        if mixed_checkpoint:
+            previous = tmp_path / "serial"
+            await build(corpus([expected.records["completed"]]).snapshot, previous, models)
+        checkpoint = tmp_path / "checkpoint"
+        with pytest.raises(ValueError, match="Model processing failed"):
+            await build(expected.snapshot, checkpoint, models, previous, parallelism=2)
+        workspace = "company-" + digest(str((checkpoint / "index").resolve()))[:20]
+        status_path = checkpoint / "index" / workspace / "kv_store_doc_status.json"
+        original_status = status_path.read_bytes()
+        states = json.loads(original_status)
+        assert {key for key, value in states.items() if value["status"] == "processed"} == {expected.document_ids["completed"]}
+        models.interrupted = models.failed = False
+        models.extracted.clear()
+        changed = corpus([record("completed", text="Changed evidence."), record("retry", text="Retry this unique document.")])
+        with pytest.raises(ValueError, match="snapshot"):
+            await build(changed.snapshot, tmp_path / "changed", models, parallelism=2, resume=checkpoint)
+        candidate = tmp_path / "candidate"
+        resumed_snapshot = {**expected.snapshot, "collection": {**expected.snapshot.get("collection", {}), "resumed_from": expected.version}}
+        different_metadata = {**resumed_snapshot, "collection": {**resumed_snapshot["collection"], "indexed_sources": True}}
+        with pytest.raises(ValueError, match="snapshot differs"):
+            await build(different_metadata, tmp_path / "wrong-metadata", models, parallelism=2, resume=checkpoint)
+        other_models = SyntheticModels()
+        other_models.config = {**models.config, "embedding_model": "different-model-same-dimensions"}
+        with pytest.raises(ValueError, match="checkpoint index configuration"):
+            await build(resumed_snapshot, tmp_path / "wrong-model", other_models, parallelism=2, resume=checkpoint)
+        assert not (tmp_path / "wrong-model").exists()
+        await build(resumed_snapshot, candidate, models, parallelism=2, resume=checkpoint)
+        assert models.extracted == {"retry"}
+        assert status_path.read_bytes() == original_status
+        assert not (checkpoint / "ready.json").exists()
+        reopened, rag = await open_index(candidate, models)
+        try:
+            assert reopened.records == expected.records
+            result = await search(reopened, rag, "Pilot evaluation", "mix", 20)
+            assert {row["source_id"] for row in result["results"]} == {"completed", "retry"}
         finally:
             await close_engine(rag)
 

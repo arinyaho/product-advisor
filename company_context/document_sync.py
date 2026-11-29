@@ -58,6 +58,9 @@ async def _synchronize(root, settings, slack_batch):
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
     if state.get("phase") in ("building", "build_failed"):
         raise ValueError("An unfinished paid build requires operator review; no automatic replay")
+    resuming = bool(state.get("resume_candidate"))
+    if resuming and not slack_batch:
+        raise ValueError("Recovery requires the reviewed Slack batch")
     verified_collection = reported_coverage(old, digest(old), state_path)
     snapshot = {"principal": settings["principal"], "records": list(old["records"]), "collection": dict(verified_collection) if isinstance(verified_collection, dict) else {}}
     slack_updates = {}
@@ -173,7 +176,7 @@ async def _synchronize(root, settings, slack_batch):
     collection.update(kind="company_capture", managed_sources=coverage)
     if "completed_at" not in collection or (not slack_batch and "slack_capture_started_at" not in collection):
         collection["completed_at"] = datetime.now(timezone.utc).isoformat()
-    if snapshot["principal"] == old["principal"] and sorted(snapshot["records"], key=lambda r: r["source_id"]) == sorted(old["records"], key=lambda r: r["source_id"]):
+    if not resuming and snapshot["principal"] == old["principal"] and sorted(snapshot["records"], key=lambda r: r["source_id"]) == sorted(old["records"], key=lambda r: r["source_id"]):
         state.update(document_imports=imports, next_document_provider=next_provider, coverage_snapshot=digest(old), verified_collection=snapshot["collection"], **slack_updates)
         if slack_updates:
             state.update(phase="unchanged", last_collected_at=snapshot["collection"]["completed_at"])
