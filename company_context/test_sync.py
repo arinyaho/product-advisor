@@ -5,6 +5,7 @@ import json
 import asyncio
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from starlette.testclient import TestClient
 
@@ -136,3 +137,72 @@ def test_complete_capture_builds_then_publishes_and_accepts_exact_mcp_source(tmp
     assert {r["source_id"] for r in published["records"]} == {"slack:T1:C001:timeline:12"}
     assert accepted == ["company_index_status", "get_company_source"]
     assert restarted == [["systemctl", "--user", "restart", "synthetic.service"]]
+
+
+@pytest.mark.parametrize("outcome", ["delayed_start", "rollback", "revoked"])
+def test_publish_waits_for_startup_and_rolls_back_failed_activation(tmp_path, monkeypatch, outcome):
+    from company_context import sync
+    from company_context.context import Corpus, build
+    from company_context.evaluate import rpc as actual_rpc
+    from company_context.test_native import SyntheticModels
+
+    old = corpus([record("original")])
+    new = Corpus({**old.snapshot, "records": [*old.records.values(), record("added", text="A new source.")],
+                  "collection": {"completed_at": "2026-11-26T00:00:00+00:00"}})
+    previous = tmp_path / "releases" / old.version[:24]
+    candidate = tmp_path / "releases" / new.version[:24]
+    current = tmp_path / "current"
+    asyncio.run(build(old.snapshot, previous, SyntheticModels()))
+    publish(previous, current)
+    access(tmp_path / "access.json")
+    config = tmp_path / "config.json"
+    config.write_text("{}")
+    token = tmp_path / "token"
+    token.write_text("synthetic-not-a-secret-token-123456789")
+    token.chmod(0o600)
+    args = SimpleNamespace(state_dir=tmp_path, config=config, max_model_calls=100, budget_usd=1,
+                           mcp_token_file=token, service="synthetic.service", port=8766)
+    models = SyntheticModels()
+    models.cost = 0
+    monkeypatch.setattr(sync, "Models", lambda *a, **kw: models)
+    actions, waits = [], []
+    async def sleep(seconds):
+        waits.append(seconds)
+    def run(command, **kwargs):
+        actions.append((command[2], current.resolve()))
+        monkeypatch.setattr(sync.asyncio, "sleep", sleep)
+    monkeypatch.setattr(sync.subprocess, "run", run)
+
+    def rpc(client, method, params):
+        if isinstance(client, TestClient):
+            return actual_rpc(client, method, params)
+        active = new if current.resolve() == candidate else old
+        if active is new and outcome != "delayed_start":
+            if outcome == "revoked":
+                access(tmp_path / "access.json", ids=[])
+            return {"snapshot": new.version, "availability": "blocked"}
+        if active is new and len(waits) < 35:
+            raise httpx.ConnectError("Synthetic server is still starting")
+        if params["name"] == "company_index_status":
+            return {"snapshot": active.version, "availability": "ready"}
+        return active.read(params["arguments"]["chunk_id"])
+
+    monkeypatch.setattr("company_context.evaluate.rpc", rpc)
+    task = sync.publish_snapshot(args, new.snapshot, {"published_snapshot": old.version}, previous, lambda: None, {})
+    if outcome != "delayed_start":
+        with pytest.raises(ValueError, match="MCP reports a different or unavailable snapshot"):
+            asyncio.run(task)
+        if outcome == "rollback":
+            assert current.resolve() == previous
+            assert actions == [("restart", candidate), ("restart", previous)]
+        else:
+            assert current.resolve() == candidate
+            assert actions == [("restart", candidate), ("stop", candidate)]
+        state = json.loads((tmp_path / "sync.json").read_text())
+        assert state["published_snapshot"] == old.version
+        assert new.version in state["blocked_snapshots"]
+    else:
+        asyncio.run(task)
+        assert current.resolve() == candidate
+        assert actions == [("restart", candidate)]
+        assert len(waits) == 35

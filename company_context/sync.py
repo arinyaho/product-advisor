@@ -177,6 +177,40 @@ def publish(directory, current):
     os.replace(temporary, current)
 
 
+async def restart_and_accept(args, corpus, headers):
+    import httpx
+
+    subprocess.run(["systemctl", "--user", "restart", args.service], check=True)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 120
+    while True:
+        try:
+            with httpx.Client(base_url=f"http://127.0.0.1:{args.port}/mcp", headers=headers, timeout=10, trust_env=False) as client:
+                accept_mcp(client, corpus)
+            return
+        except httpx.TransportError:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise
+            await asyncio.sleep(min(1, remaining))
+
+
+async def restore_previous(args, previous, headers):
+    root = args.state_dir
+    try:
+        if previous:
+            ready = json.loads((previous / "ready.json").read_text())
+            corpus = Corpus(json.loads((previous / "snapshot.json").read_text()), ready.get("pipeline_documents", []))
+            if corpus.version == ready["snapshot"] and availability(corpus, root / "access.json", root / "sync.json") == "ready":
+                publish(previous, root / "current")
+                await restart_and_accept(args, corpus, headers)
+                return
+    except BaseException:
+        subprocess.run(["systemctl", "--user", "stop", args.service], check=False)
+        raise
+    subprocess.run(["systemctl", "--user", "stop", args.service], check=False)
+
+
 async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
     root = args.state_dir
     state_path = root / "sync.json"
@@ -248,18 +282,7 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
             await close_engine(rag)
         publish(candidate, current)
         switched = True
-        subprocess.run(["systemctl", "--user", "restart", args.service], check=True)
-        # A running process alone is not acceptance: require an authenticated MCP status call.
-        import httpx
-        for attempt in range(30):
-            try:
-                with httpx.Client(base_url=f"http://127.0.0.1:{args.port}/mcp", headers=headers, timeout=10, trust_env=False) as client:
-                    accept_mcp(client, corpus)
-                break
-            except httpx.TransportError:
-                if attempt == 29:
-                    raise
-                await asyncio.sleep(1)
+        await restart_and_accept(args, corpus, headers)
         state["managed_document_resources"] = managed_resources(state, previous_snapshot, snapshot)
         state.update(phase="published", published_snapshot=corpus.version, last_collected_at=snapshot["collection"]["completed_at"], model_calls=models.calls, charged_or_estimated_usd=models.cost, **updates)
         if "last_database" in updates:
@@ -268,9 +291,11 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
     except BaseException:
         state["phase"] = "build_failed"
         state["blocked_snapshots"] = sorted(set(state.get("blocked_snapshots", [])) | {corpus.version})
-        write_json(state_path, state)
-        if switched:
-            subprocess.run(["systemctl", "--user", "stop", args.service], check=False)
+        try:
+            write_json(state_path, state)
+        finally:
+            if switched:
+                await restore_previous(args, previous, headers)
         raise
 
 
