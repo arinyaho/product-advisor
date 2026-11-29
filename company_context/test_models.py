@@ -354,3 +354,24 @@ def test_chat_retry_rechecks_budget_and_stops_after_one_retry(monkeypatch, tmp_p
         with pytest.raises(RuntimeError):
             asyncio.run(model.extract("same initial request"))
         assert calls == [[{"role": "user", "content": "same initial request"}]] * after
+
+
+def test_chat_http_429_does_not_enter_embedding_retry(monkeypatch, tmp_path):
+    async def post(self, url, **kwargs):
+        return httpx.Response(429, request=httpx.Request("POST", url))
+
+    waits = []
+
+    async def sleep(delay):
+        waits.append(delay)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    ledger = tmp_path / "receipts"
+    provider = Models(config(), receipts=ledger, authorize=lambda: None)
+    with pytest.raises(RuntimeError, match="Configured model request failed"):
+        asyncio.run(provider.extract("synthetic"))
+    assert waits == []
+    rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert [row["status"] for row in rows] == ["pending_cost_unknown", "failed_cost_unknown"]
+    assert rows[-1]["endpoint"] == "/chat/completions" and rows[-1]["http_status"] == 429

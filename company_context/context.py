@@ -459,7 +459,7 @@ class Models:
                         else:
                             receipt.update(status="rate_limited_cost_reserved", local_fallback="completed")
                             return output, None
-                    if response.status_code == 429 and backoff is not None:
+                    if kind == "embedding" and response.status_code == 429 and backoff is not None:
                         delay = max(backoff, diagnostics.get("retry-after", 0))
                         if delay <= INDEX_EMBEDDING_BACKOFF[-1]:
                             receipt["status"] = "rate_limited_cost_reserved"
