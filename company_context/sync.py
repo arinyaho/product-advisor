@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 from company_context.collect_slack import Slack, collect, inventory, open_store
-from company_context.context import Corpus, Models, build, close_engine, open_index, slack_channel_id, digest, index_config, timestamp
+from company_context.context import Corpus, Models, build, close_engine, open_index, slack_channel_id, digest, index_config, timestamp, validate_checkpoint
 from company_context.slack_snapshot import capture_epoch, export_snapshot
 
 
@@ -186,14 +186,36 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
         replaced = changed_or_removed(previous_snapshot, snapshot)
         if withdrawn is None or not set(withdrawn) <= replaced:
             raise ValueError("Candidate carries withdrawn evidence; reconcile the affected sources first")
+    resume = None
+    if review := state.get("resume_candidate"):
+        resume = Path(review["path"]).resolve()
+        version = review["snapshot"]
+        if (
+            resume.parent != (root / "releases").resolve()
+            or resume != Path(state["candidate"]).resolve()
+            or resume.name != version[:24]
+            or version not in state.get("blocked_snapshots", [])
+            or not any(row["candidate"] == str(resume) for row in state.get("reviewed_builds", []))
+        ):
+            raise ValueError("Recovery requires the explicitly reviewed failed release")
+        snapshot = {**snapshot, "collection": {**snapshot["collection"], "resumed_from": version}}
     corpus = Corpus(snapshot)
     current = root / "current"
     require_access(corpus, root / "access.json")
     config = json.loads(args.config.read_text())
     config["require_price_ceiling"] = True
     # One ledger spans all synchronization builds; a new generation does not reset spending.
-    models = Models(config, args.max_model_calls, root / "sync-model-receipts.jsonl", args.budget_usd, authorize=lambda: require_access(corpus, root / "access.json"))
+    models = Models(config, args.max_model_calls, root / "sync-model-receipts.jsonl", args.budget_usd,
+                    authorize=lambda: require_access(corpus, root / "access.json"), ingestion=True)
     candidate = root / "releases" / corpus.version[:24]
+    parallelism = getattr(args, "index_parallelism", 1)
+    if resume:
+        validate_checkpoint(corpus, models, resume, parallelism)
+        if digest(review["config"]) != digest(index_config(models, corpus)):
+            raise ValueError("Recovery requires the reviewed index configuration")
+        if candidate.exists() or candidate.is_symlink():
+            raise ValueError("The recovery candidate path already exists")
+        state.pop("resume_candidate")
     state.update(phase="building", candidate=str(candidate), sources=len(corpus.records), chunks=len(corpus.chunks))
     write_json(state_path, state)
     switched = False
@@ -202,8 +224,9 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
         base = previous if previous_snapshot and previous_snapshot.get("collection", {}).get("kind") in ("slack_channel_capture", "company_capture") else None
         if base and json.loads((base / "ready.json").read_text())["config"] != index_config(models, corpus):
             base = None
-        parallelism = getattr(args, "index_parallelism", 1)
-        if parallelism > 1:
+        if resume:
+            await build(snapshot, candidate, models, parallelism=parallelism, resume=resume)
+        elif parallelism > 1:
             await build(snapshot, candidate, models, base, parallelism=parallelism)
         else:
             await build(snapshot, candidate, models, base)
@@ -277,12 +300,19 @@ async def synchronize(args):
         state = json.loads(state_path.read_text()) if state_path.exists() else {}
         if state.get("phase") in ("building", "build_failed"):
             raise ValueError("An unfinished paid build requires operator review; no automatic replay")
+        resuming = bool(state.get("resume_candidate"))
+        if resuming and parallelism <= 1:
+            raise ValueError("Recovery requires an unfinished parallel checkpoint")
         current = root / "current"
         previous = current.resolve() if current.is_symlink() else None
         previous_snapshot = json.loads((previous / "snapshot.json").read_text()) if previous else None
         bootstrap = args.bootstrap_database
         if state.get("slack_batch_database"):
             database = Path(state["slack_batch_database"])
+        elif resuming:
+            if not state.get("pending_database") or not Path(state["pending_database"]).is_file():
+                raise ValueError("Recovery requires the completed capture for the reviewed checkpoint")
+            database = Path(state["pending_database"])
         elif not state.get("last_database") and not state.get("pending_database") and bootstrap:
             state.update(phase="initial_collection", initial_database=str(bootstrap))
             write_json(state_path, state)
@@ -345,13 +375,14 @@ async def synchronize(args):
         # Check ACL again after the potentially long capture, before any model request.
         access = refresh_access(api, root / "access.json")
         with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
-            if state.get("slack_batch_database"):
+            if state.get("slack_batch_database") or resuming:
                 captured_channels = {row[0] for row in db.execute("SELECT id FROM channels")}
                 captured_at = timestamp(capture_epoch(dict(db.execute("SELECT key,value FROM metadata"))))
                 observed_revocations = {channel for channel, revoked_at in access.get("revoked_channels", {}).items() if timestamp(revoked_at) >= captured_at}
                 excluded = set(state.get("slack_batch_excluded_channels", [])) | (captured_channels - set(access["channel_ids"])) | (captured_channels & observed_revocations)
-                state["slack_batch_excluded_channels"] = sorted(excluded)
-                write_json(state_path, state)
+                if state.get("slack_batch_database"):
+                    state["slack_batch_excluded_channels"] = sorted(excluded)
+                    write_json(state_path, state)
                 snapshot = export_snapshot(db, previous_snapshot, allowed_channels=set(access["channel_ids"]) - excluded)
             else:
                 snapshot = export_snapshot(db, previous_snapshot)
