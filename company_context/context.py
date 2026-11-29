@@ -14,9 +14,11 @@ from pathlib import Path
 import socket
 import shutil
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 from lightrag import LightRAG, QueryParam
+from lightrag.kg.shared_storage import commit_manual_retry_request, get_namespace_data, get_namespace_lock, get_pipeline_ingress
 from lightrag.prompt import PROMPTS
 from lightrag.utils import EmbeddingFunc, sanitize_text_for_encoding
 from lightrag.utils_pipeline import make_custom_chunk_id
@@ -25,6 +27,7 @@ import numpy as np
 
 ENGINE_VERSION = "1.5.7"
 MODEL_TIMEOUT_SECONDS = 180
+INDEX_EMBEDDING_BACKOFF = (30, 60, 120, 240)
 CHUNK_CHARACTERS = 1600
 JIRA_TENANT = re.compile(r"[a-z0-9-]+\.atlassian\.net")
 JIRA_PROJECT = re.compile(r"[A-Z][A-Z0-9_]{0,29}")
@@ -345,7 +348,8 @@ class Models:
 
     async def request(self, kind, endpoint, payload):
         if kind == "embedding" and self.authorize and self.config.get("external_provider") == "openrouter":
-            for backoff in (5, 10):
+            await asyncio.sleep(1)
+            for backoff in INDEX_EMBEDDING_BACKOFF:
                 output, delay = await self._request_once(kind, endpoint, payload, backoff)
                 if delay is None:
                     return output
@@ -403,7 +407,7 @@ class Models:
                         receipt["failure_metadata"] = diagnostics
                     if response.status_code == 429 and backoff is not None:
                         delay = max(backoff, diagnostics.get("retry-after", 0))
-                        if delay <= 30:
+                        if delay <= INDEX_EMBEDDING_BACKOFF[-1]:
                             receipt["status"] = "rate_limited_cost_reserved"
                             return None, delay
                 response.raise_for_status()
@@ -456,6 +460,12 @@ class Models:
 
 
 def engine(directory, models, *, building=False, workspace=None, parallelism=1, **options):
+    paced_embedding = building and getattr(models, "authorize", None) and models.config.get("external_provider") == "openrouter"
+    embedding_timeout = MODEL_TIMEOUT_SECONDS
+    if paced_embedding:
+        retries = len(INDEX_EMBEDDING_BACKOFF)
+        embedding_timeout = 1 + MODEL_TIMEOUT_SECONDS * (retries + 1) + INDEX_EMBEDDING_BACKOFF[-1] * retries
+
     async def embed(texts):
         return await models.embed(texts)
 
@@ -468,9 +478,9 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
         working_dir=str(directory), workspace=workspace or "company-" + digest(str(Path(directory).resolve()))[:20],
         embedding_func=EmbeddingFunc(embedding_dim=models.config["dimensions"], max_token_size=8192, model_name=models.config["embedding_model"], func=embed),
         llm_model_func=extract, llm_model_name=models.config["chat_model"],
-        llm_model_max_async=parallelism, embedding_func_max_async=parallelism, max_parallel_insert=parallelism,
+        llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else parallelism, max_parallel_insert=parallelism,
         **options,
-        default_embedding_timeout=MODEL_TIMEOUT_SECONDS,
+        default_embedding_timeout=embedding_timeout,
         enable_llm_cache=building, enable_llm_cache_for_entity_extract=building,
     )
 
@@ -490,9 +500,16 @@ def index_config(models, corpus=None):
     return config
 
 
-async def build(snapshot, directory, models, previous=None, *, parallelism=1):
+async def build(snapshot, directory, models, previous=None, *, parallelism=1, resume=None):
     corpus = Corpus(snapshot)
     directory = Path(directory)
+    if resume:
+        resume = Path(resume)
+        prior = json.loads((resume / "snapshot.json").read_text())
+        if snapshot != {**prior, "collection": {**prior.get("collection", {}), "resumed_from": digest(prior)}}:
+            raise ValueError("The recovery snapshot differs from the checkpoint")
+        if previous or parallelism <= 1 or (resume / "ready.json").exists():
+            raise ValueError("Recovery requires an unfinished parallel checkpoint")
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     (directory / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False))
     workspace = "company-" + digest(str((directory / "index").resolve()))[:20]
@@ -538,6 +555,19 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1):
         options["chunking_func"] = chunking
     if pipeline_documents:
         corpus = Corpus(snapshot, pipeline_documents)
+    if resume:
+        resume_index = (resume / "index").resolve()
+        saved_workspace = resume_index / ("company-" + digest(str(resume_index))[:20])
+        statuses = json.loads((saved_workspace / "kv_store_doc_status.json").read_text())
+        documents = json.loads((saved_workspace / "kv_store_full_docs.json").read_text())
+        if set(statuses) != pipeline_documents or set(documents) != pipeline_documents or any(
+            row.get("parse_format") != "raw" or row.get("content") != identity for identity, row in documents.items()
+        ):
+            raise ValueError("Checkpoint document identities differ from the recovery snapshot")
+        for identity, row in statuses.items():
+            if row["status"] == "processed" and sorted(row["chunks_list"]) != sorted(corpus.native_document_chunks[identity]):
+                raise ValueError("Checkpoint processed document chunk membership differs")
+        shutil.copytree(saved_workspace, directory / "index" / workspace)
     rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism, **options)
     await rag.initialize_storages()
     try:
@@ -547,7 +577,16 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1):
             # The pipeline deduplicates inputs by text. Use unique IDs as dispatch
             # keys so identical source bodies keep separate provenance.
             identities = list(sources)
-            await rag.apipeline_enqueue_documents(identities, ids=identities, process_options="C")
+            if resume:
+                refusal = await commit_manual_retry_request(
+                    await get_namespace_data("pipeline_status", workspace=workspace),
+                    get_namespace_lock("pipeline_status", workspace=workspace),
+                    await get_pipeline_ingress(workspace), uuid4().hex, {},
+                )
+                if refusal is not None:
+                    raise ValueError("LightRAG refused recovery of the copied checkpoint")
+            else:
+                await rag.apipeline_enqueue_documents(identities, ids=identities, process_options="C")
             processing = asyncio.create_task(rag.apipeline_process_enqueue_documents())
             try:
                 while True:

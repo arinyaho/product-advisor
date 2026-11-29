@@ -186,6 +186,19 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
         replaced = changed_or_removed(previous_snapshot, snapshot)
         if withdrawn is None or not set(withdrawn) <= replaced:
             raise ValueError("Candidate carries withdrawn evidence; reconcile the affected sources first")
+    resume = None
+    if review := state.get("resume_candidate"):
+        resume = Path(review["path"]).resolve()
+        version = review["snapshot"]
+        if (
+            resume.parent != (root / "releases").resolve()
+            or resume != Path(state["candidate"]).resolve()
+            or resume.name != version[:24]
+            or version not in state.get("blocked_snapshots", [])
+            or not any(row["candidate"] == str(resume) for row in state.get("reviewed_builds", []))
+        ):
+            raise ValueError("Recovery requires the explicitly reviewed failed release")
+        snapshot = {**snapshot, "collection": {**snapshot["collection"], "resumed_from": version}}
     corpus = Corpus(snapshot)
     current = root / "current"
     require_access(corpus, root / "access.json")
@@ -193,6 +206,9 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
     config["require_price_ceiling"] = True
     # One ledger spans all synchronization builds; a new generation does not reset spending.
     models = Models(config, args.max_model_calls, root / "sync-model-receipts.jsonl", args.budget_usd, authorize=lambda: require_access(corpus, root / "access.json"))
+    if resume and review["config"] != index_config(models, corpus):
+        raise ValueError("Recovery requires the reviewed index configuration")
+    state.pop("resume_candidate", None)
     candidate = root / "releases" / corpus.version[:24]
     state.update(phase="building", candidate=str(candidate), sources=len(corpus.records), chunks=len(corpus.chunks))
     write_json(state_path, state)
@@ -203,7 +219,9 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
         if base and json.loads((base / "ready.json").read_text())["config"] != index_config(models, corpus):
             base = None
         parallelism = getattr(args, "index_parallelism", 1)
-        if parallelism > 1:
+        if resume:
+            await build(snapshot, candidate, models, parallelism=parallelism, resume=resume)
+        elif parallelism > 1:
             await build(snapshot, candidate, models, base, parallelism=parallelism)
         else:
             await build(snapshot, candidate, models, base)

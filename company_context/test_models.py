@@ -157,10 +157,10 @@ def test_malformed_error_diagnostics_do_not_mask_failure_or_leak(monkeypatch, tm
 @pytest.mark.parametrize(
     "statuses, retry_after, budget, expected_waits, expected_outcomes",
     [
-        ([429, 200], "7", .05, [7], ["rate_limited_cost_reserved", "completed"]),
-        ([429, 429, 429], None, .08, [5, 10], ["rate_limited_cost_reserved", "rate_limited_cost_reserved", "failed_cost_unknown"]),
-        ([429], "31", .05, [], ["failed_cost_unknown"]),
-        ([429], None, .03, [5], ["rate_limited_cost_reserved"]),
+        ([429, 200], "45", .05, [1, 45], ["rate_limited_cost_reserved", "completed"]),
+        ([429] * 5, None, .12, [1, 30, 60, 120, 240], ["rate_limited_cost_reserved"] * 4 + ["failed_cost_unknown"]),
+        ([429], "241", .05, [1], ["failed_cost_unknown"]),
+        ([429], None, .03, [1, 30], ["rate_limited_cost_reserved"]),
     ],
 )
 def test_ingestion_embedding_429_uses_bounded_paid_retries(
@@ -218,7 +218,8 @@ def test_embedding_429_retry_rechecks_source_access(monkeypatch, tmp_path):
 
     async def sleep(delay):
         nonlocal authorized
-        authorized = False
+        if delay >= 30:
+            authorized = False
 
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     monkeypatch.setattr(asyncio, "sleep", sleep)
