@@ -153,8 +153,12 @@ def test_failed_acceptance_blocks_candidate_and_stops_service(tmp_path, monkeypa
     monkeypatch.setattr(evaluate, "rpc", failed)
     with pytest.raises(RuntimeError, match="acceptance failure"):
         asyncio.run(sync.synchronize(args))
-    candidate = Corpus(json.loads((tmp_path / "current/snapshot.json").read_text()))
-    assert sync.availability(candidate, tmp_path / "access.json", tmp_path / "sync.json") != "ready"
+    state_path = tmp_path / "sync.json"
+    state = json.loads(state_path.read_text())
+    candidate = Corpus(json.loads((Path(state["candidate"]) / "snapshot.json").read_text()))
+    assert candidate.version in state["blocked_snapshots"]
+    assert sync.availability(candidate, tmp_path / "access.json", state_path) == "blocked_known_source_change"
+    assert not (tmp_path / "current").is_symlink()
     assert ["systemctl", "--user", "stop", "synthetic.service"] in commands
 
 
