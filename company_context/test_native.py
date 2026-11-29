@@ -176,6 +176,7 @@ def test_embedding_worker_allows_response_within_model_request_timeout(monkeypat
 def test_embedding_pacing_only_serializes_openrouter_ingestion(tmp_path, building, expected_workers):
     class AuthorizedModels(SyntheticModels):
         config = {**SyntheticModels.config, "external_provider": "openrouter"}
+        ingestion = True
 
         def authorize(self):
             pass
@@ -233,7 +234,8 @@ def test_parallel_build_extends_legacy_index_and_overlaps_extraction(tmp_path):
     asyncio.run(run())
 
 
-def test_index_resume_preserves_completed_documents_and_publishes_exact_membership(tmp_path):
+@pytest.mark.parametrize("mixed_checkpoint", [False, True])
+def test_index_resume_preserves_completed_documents_and_publishes_exact_membership(tmp_path, mixed_checkpoint):
     class InterruptedModels(SyntheticModels):
         interrupted = True
         failed = False
@@ -252,9 +254,13 @@ def test_index_resume_preserves_completed_documents_and_publishes_exact_membersh
     async def run():
         models = InterruptedModels()
         expected = corpus([record("completed", text="Preserve this completed document."), record("retry", text="Retry this unique document.")])
+        previous = None
+        if mixed_checkpoint:
+            previous = tmp_path / "serial"
+            await build(corpus([expected.records["completed"]]).snapshot, previous, models)
         checkpoint = tmp_path / "checkpoint"
         with pytest.raises(ValueError, match="Model processing failed"):
-            await build(expected.snapshot, checkpoint, models, parallelism=2)
+            await build(expected.snapshot, checkpoint, models, previous, parallelism=2)
         workspace = "company-" + digest(str((checkpoint / "index").resolve()))[:20]
         status_path = checkpoint / "index" / workspace / "kv_store_doc_status.json"
         original_status = status_path.read_bytes()
@@ -267,6 +273,11 @@ def test_index_resume_preserves_completed_documents_and_publishes_exact_membersh
             await build(changed.snapshot, tmp_path / "changed", models, parallelism=2, resume=checkpoint)
         candidate = tmp_path / "candidate"
         resumed_snapshot = {**expected.snapshot, "collection": {**expected.snapshot.get("collection", {}), "resumed_from": expected.version}}
+        other_models = SyntheticModels()
+        other_models.config = {**models.config, "embedding_model": "different-model-same-dimensions"}
+        with pytest.raises(ValueError, match="checkpoint index configuration"):
+            await build(resumed_snapshot, tmp_path / "wrong-model", other_models, parallelism=2, resume=checkpoint)
+        assert not (tmp_path / "wrong-model").exists()
         await build(resumed_snapshot, candidate, models, parallelism=2, resume=checkpoint)
         assert models.extracted == {"retry"}
         assert status_path.read_bytes() == original_status

@@ -29,6 +29,7 @@ ENGINE_VERSION = "1.5.7"
 MODEL_TIMEOUT_SECONDS = 180
 INDEX_EMBEDDING_BACKOFF = (30, 60, 120, 240)
 CHAT_FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call", "error", "refusal"}
+CHAT_NATIVE_STOPS = (None, "stop", "end_turn", "stop_sequence")
 CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
     "end_turn", "max_tokens", "stop_sequence", "tool_use", "safety",
     "internal_server_error", "server_error", "overloaded_error",
@@ -232,11 +233,12 @@ def retryable_chat_reply(receipt):
     reason, native = receipt.get("finish_reason"), receipt.get("native_finish_reason")
     if reason == "error":
         return native in (None, "error", "internal_server_error", "server_error", "overloaded_error")
-    return reason == "stop" and receipt.get("has_content") is False and native in (None, "stop", "end_turn", "stop_sequence")
+    return (reason == "stop" and receipt.get("content_is_text", True) is True
+            and receipt.get("has_content") is False and native in CHAT_NATIVE_STOPS)
 
 
 class Models:
-    def __init__(self, config, max_calls=200, receipts=None, budget=5.0, authorize=None):
+    def __init__(self, config, max_calls=200, receipts=None, budget=5.0, authorize=None, *, ingestion=False):
         self.config = config
         for field in ("chat_url", "embedding_url"):
             validate_model_url(config[field], config.get("external_provider"))
@@ -256,6 +258,7 @@ class Models:
             self.price_reservation("embedding", {"model": config["embedding_model"], "input": [""]})
         self.calls, self.max_calls, self.failed = 0, max_calls, False
         self.authorize = authorize
+        self.ingestion = ingestion
         self.access_denied = False
         self.saw_access_denial = False
         self.cost, self.budget = 0.0, budget
@@ -373,19 +376,20 @@ class Models:
         return amount + prices["request"] + .000001
 
     async def request(self, kind, endpoint, payload):
-        if self.authorize and self.config.get("external_provider") == "openrouter":
+        fallback = self.embedding_fallback_url if kind == "embedding" and self.authorize else None
+        if self.ingestion and self.authorize and self.config.get("external_provider") == "openrouter":
             if kind == "embedding":
                 await asyncio.sleep(1)
                 backoffs = INDEX_EMBEDDING_BACKOFF
             else:
                 backoffs = (5,)
-            for attempt, backoff in enumerate(backoffs):
-                fallback = self.embedding_fallback_url if kind == "embedding" and attempt == 0 else None
+            for backoff in backoffs:
                 output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback)
                 if delay is None:
                     return output
+                fallback = None
                 await asyncio.sleep(delay)
-        output, _ = await self._request_once(kind, endpoint, payload)
+        output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback)
         return output
 
     def authorize_dispatch(self):
@@ -480,8 +484,11 @@ class Models:
                     message = choice.get("message")
                     message = message if isinstance(message, dict) else {}
                     output = message.get("content")
-                    receipt["has_content"] = isinstance(output, str) and bool(output.strip())
-                    receipt["refusal_present"] = bool(message.get("refusal"))
+                    receipt["content_is_text"] = isinstance(output, str)
+                    receipt["has_content"] = receipt["content_is_text"] and bool(output.strip())
+                    receipt["refusal_present"] = bool(message.get("refusal")) or (
+                        isinstance(output, list) and any(isinstance(part, dict) and part.get("type") == "refusal" for part in output)
+                    )
                     for field, allowed in (("finish_reason", CHAT_FINISH_REASONS), ("native_finish_reason", CHAT_NATIVE_FINISH_REASONS)):
                         value = choice.get(field)
                         receipt[field] = value if isinstance(value, str) and value in allowed else ("other" if value is not None else None)
@@ -490,7 +497,7 @@ class Models:
                         receipt["generation_id"] = generation
                     if (
                         receipt["finish_reason"] != "stop" or not receipt["has_content"] or receipt["refusal_present"]
-                        or receipt["native_finish_reason"] in ("refusal", "safety", "content_filter", "max_tokens", "length")
+                        or receipt["native_finish_reason"] not in (*CHAT_NATIVE_STOPS, "other")
                     ):
                         failure = "Internal extraction was empty or truncated"
                         if response.status_code == 200 and backoff is not None and retryable_chat_reply(receipt):
@@ -527,7 +534,8 @@ class Models:
 
 
 def engine(directory, models, *, building=False, workspace=None, parallelism=1, **options):
-    paced_embedding = building and getattr(models, "authorize", None) and models.config.get("external_provider") == "openrouter"
+    paced_embedding = (building and getattr(models, "ingestion", False) and getattr(models, "authorize", None)
+                       and models.config.get("external_provider") == "openrouter")
     embedding_timeout = MODEL_TIMEOUT_SECONDS
     if paced_embedding:
         retries = len(INDEX_EMBEDDING_BACKOFF)
@@ -567,21 +575,50 @@ def index_config(models, corpus=None):
     return config
 
 
+def validate_checkpoint(corpus, models, checkpoint, parallelism):
+    prior = json.loads((checkpoint / "snapshot.json").read_text())
+    if corpus.snapshot != {**prior, "collection": {**prior.get("collection", {}), "resumed_from": digest(prior)}}:
+        raise ValueError("The recovery snapshot differs from the checkpoint")
+    if parallelism <= 1 or (checkpoint / "ready.json").exists():
+        raise ValueError("Recovery requires an unfinished parallel checkpoint")
+    config_path = checkpoint / "checkpoint-config.json"
+    if not config_path.is_file() or json.loads(config_path.read_text()) != index_config(models, corpus):
+        raise ValueError("The checkpoint index configuration is missing or differs from the reviewed configuration")
+    index = (checkpoint / "index").resolve()
+    workspace = index / ("company-" + digest(str(index))[:20])
+    statuses = json.loads((workspace / "kv_store_doc_status.json").read_text())
+    documents = json.loads((workspace / "kv_store_full_docs.json").read_text())
+    records = {identity: corpus.records[source] for source, identity in corpus.document_ids.items()}
+    if set(statuses) != set(records) or set(documents) != set(records):
+        raise ValueError("Checkpoint document identities differ from the recovery snapshot")
+    pipeline_documents = set()
+    for identity, row in documents.items():
+        if row.get("parse_format") == "raw" and row.get("process_options") == "C" and row.get("content") == identity:
+            pipeline_documents.add(identity)
+        elif (row.get("parse_format") is not None or statuses[identity]["status"] != "processed"
+              or row.get("content") != sanitize_text_for_encoding(records[identity]["text"])):
+            raise ValueError("Checkpoint document identities differ from the recovery snapshot")
+    indexed = Corpus(corpus.snapshot, pipeline_documents)
+    for identity, row in statuses.items():
+        if row["status"] == "processed" and sorted(row["chunks_list"]) != sorted(indexed.native_document_chunks[identity]):
+            raise ValueError("Checkpoint processed document chunk membership differs")
+    return workspace, pipeline_documents
+
+
 async def build(snapshot, directory, models, previous=None, *, parallelism=1, resume=None):
     corpus = Corpus(snapshot)
     directory = Path(directory)
+    pipeline_documents = set()
     if resume:
-        resume = Path(resume)
-        prior = json.loads((resume / "snapshot.json").read_text())
-        if snapshot != {**prior, "collection": {**prior.get("collection", {}), "resumed_from": digest(prior)}}:
-            raise ValueError("The recovery snapshot differs from the checkpoint")
-        if previous or parallelism <= 1 or (resume / "ready.json").exists():
+        if previous:
             raise ValueError("Recovery requires an unfinished parallel checkpoint")
+        saved_workspace, pipeline_documents = validate_checkpoint(corpus, models, Path(resume), parallelism)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     (directory / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False))
+    if parallelism > 1:
+        (directory / "checkpoint-config.json").write_text(json.dumps(index_config(models, corpus)))
     workspace = "company-" + digest(str((directory / "index").resolve()))[:20]
     old = None
-    pipeline_documents = set()
     if previous:
         previous = Path(previous)
         prior = json.loads((previous / "snapshot.json").read_text())
@@ -596,6 +633,9 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
             (directory / "index" / ready.get("workspace", "company-context")).rename(directory / "index" / workspace)
     pending = [source_id for source_id in corpus.records
                if not old or old.document_ids.get(source_id) != corpus.document_ids[source_id]]
+    if resume:
+        pending = [source_id for source_id in pending if corpus.document_ids[source_id] in pipeline_documents]
+        shutil.copytree(saved_workspace, directory / "index" / workspace)
     options = {}
     if parallelism > 1 and pending:
         by_provider = {}
@@ -622,19 +662,6 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         options["chunking_func"] = chunking
     if pipeline_documents:
         corpus = Corpus(snapshot, pipeline_documents)
-    if resume:
-        resume_index = (resume / "index").resolve()
-        saved_workspace = resume_index / ("company-" + digest(str(resume_index))[:20])
-        statuses = json.loads((saved_workspace / "kv_store_doc_status.json").read_text())
-        documents = json.loads((saved_workspace / "kv_store_full_docs.json").read_text())
-        if set(statuses) != pipeline_documents or set(documents) != pipeline_documents or any(
-            row.get("parse_format") != "raw" or row.get("content") != identity for identity, row in documents.items()
-        ):
-            raise ValueError("Checkpoint document identities differ from the recovery snapshot")
-        for identity, row in statuses.items():
-            if row["status"] == "processed" and sorted(row["chunks_list"]) != sorted(corpus.native_document_chunks[identity]):
-                raise ValueError("Checkpoint processed document chunk membership differs")
-        shutil.copytree(saved_workspace, directory / "index" / workspace)
     rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism, **options)
     await rag.initialize_storages()
     try:

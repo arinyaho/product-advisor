@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 from company_context.collect_slack import Slack, collect, inventory, open_store
-from company_context.context import Corpus, Models, build, close_engine, open_index, slack_channel_id, digest, index_config, timestamp
+from company_context.context import Corpus, Models, build, close_engine, open_index, slack_channel_id, digest, index_config, timestamp, validate_checkpoint
 from company_context.slack_snapshot import capture_epoch, export_snapshot
 
 
@@ -205,11 +205,17 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
     config = json.loads(args.config.read_text())
     config["require_price_ceiling"] = True
     # One ledger spans all synchronization builds; a new generation does not reset spending.
-    models = Models(config, args.max_model_calls, root / "sync-model-receipts.jsonl", args.budget_usd, authorize=lambda: require_access(corpus, root / "access.json"))
-    if resume and review["config"] != index_config(models, corpus):
-        raise ValueError("Recovery requires the reviewed index configuration")
-    state.pop("resume_candidate", None)
+    models = Models(config, args.max_model_calls, root / "sync-model-receipts.jsonl", args.budget_usd,
+                    authorize=lambda: require_access(corpus, root / "access.json"), ingestion=True)
     candidate = root / "releases" / corpus.version[:24]
+    parallelism = getattr(args, "index_parallelism", 1)
+    if resume:
+        if review["config"] != index_config(models, corpus):
+            raise ValueError("Recovery requires the reviewed index configuration")
+        if candidate.exists() or candidate.is_symlink():
+            raise ValueError("The recovery candidate path already exists")
+        validate_checkpoint(corpus, models, resume, parallelism)
+        state.pop("resume_candidate")
     state.update(phase="building", candidate=str(candidate), sources=len(corpus.records), chunks=len(corpus.chunks))
     write_json(state_path, state)
     switched = False
@@ -218,7 +224,6 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
         base = previous if previous_snapshot and previous_snapshot.get("collection", {}).get("kind") in ("slack_channel_capture", "company_capture") else None
         if base and json.loads((base / "ready.json").read_text())["config"] != index_config(models, corpus):
             base = None
-        parallelism = getattr(args, "index_parallelism", 1)
         if resume:
             await build(snapshot, candidate, models, parallelism=parallelism, resume=resume)
         elif parallelism > 1:

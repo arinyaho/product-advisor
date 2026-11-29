@@ -184,7 +184,7 @@ def test_ingestion_embedding_429_uses_bounded_paid_retries(
     monkeypatch.setattr(asyncio, "sleep", sleep)
     provider = Models(
         config(), receipts=tmp_path / "receipts", budget=budget,
-        authorize=lambda: authorizations.append(True),
+        authorize=lambda: authorizations.append(True), ingestion=True,
     )
     inputs = ["first source", "second source"]
     if statuses[-1] == 200:
@@ -223,7 +223,7 @@ def test_embedding_429_retry_rechecks_source_access(monkeypatch, tmp_path):
 
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     monkeypatch.setattr(asyncio, "sleep", sleep)
-    provider = Models(config(), receipts=tmp_path / "receipts", authorize=authorize)
+    provider = Models(config(), receipts=tmp_path / "receipts", authorize=authorize, ingestion=True)
     with pytest.raises(RuntimeError, match="Source access changed"):
         asyncio.run(provider.embed(["authorized before backoff"]))
     assert requests == [["authorized before backoff"]]
@@ -258,7 +258,7 @@ def test_embedding_429_uses_local_fallback_without_cloud_credentials(
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     monkeypatch.setattr(asyncio, "sleep", sleep)
     receipts = tmp_path / "receipts"
-    provider = Models(value, receipts=receipts, authorize=lambda: access_checks.append(True))
+    provider = Models(value, receipts=receipts, authorize=lambda: access_checks.append(True), ingestion=True)
     assert asyncio.run(provider.embed(inputs)).tolist() == [[0., 1.], [1., 0.]]
     remote = "https://openrouter.ai/api/v1/embeddings"
     paths = [remote, "http://127.0.0.1:8772/v1/embeddings"]
@@ -312,7 +312,7 @@ def test_authorized_chat_retries_only_transient_incomplete_responses(
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     monkeypatch.setattr(asyncio, "sleep", sleep)
     ledger = tmp_path / "receipts"
-    model = Models(config(), receipts=ledger, budget=.21, authorize=lambda: authorizations.append(True))
+    model = Models(config(), receipts=ledger, budget=.21, authorize=lambda: authorizations.append(True), ingestion=True)
     if retry:
         assert asyncio.run(model.extract("exact synthetic query")) == "complete graph"
     else:
@@ -350,7 +350,7 @@ def test_chat_retry_rechecks_budget_and_stops_after_one_retry(monkeypatch, tmp_p
     monkeypatch.setattr(asyncio, "sleep", sleep)
     for budget, after in ((.15, 1), (.21, 2)):
         calls.clear()
-        model = Models(config(), budget=budget, receipts=tmp_path / str(budget), authorize=lambda: None)
+        model = Models(config(), budget=budget, receipts=tmp_path / str(budget), authorize=lambda: None, ingestion=True)
         with pytest.raises(RuntimeError):
             asyncio.run(model.extract("same initial request"))
         assert calls == [[{"role": "user", "content": "same initial request"}]] * after
@@ -368,10 +368,74 @@ def test_chat_http_429_does_not_enter_embedding_retry(monkeypatch, tmp_path):
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     monkeypatch.setattr(asyncio, "sleep", sleep)
     ledger = tmp_path / "receipts"
-    provider = Models(config(), receipts=ledger, authorize=lambda: None)
+    provider = Models(config(), receipts=ledger, authorize=lambda: None, ingestion=True)
     with pytest.raises(RuntimeError, match="Configured model request failed"):
         asyncio.run(provider.extract("synthetic"))
     assert waits == []
     rows = [json.loads(line) for line in ledger.read_text().splitlines()]
     assert [row["status"] for row in rows] == ["pending_cost_unknown", "failed_cost_unknown"]
     assert rows[-1]["endpoint"] == "/chat/completions" and rows[-1]["http_status"] == 429
+
+
+@pytest.mark.parametrize("cloud_status, local_status", [(200, None), (429, 200), (429, 503)])
+def test_serving_embedding_has_no_ingestion_delay_or_cloud_retries(
+    monkeypatch, tmp_path, cloud_status, local_status
+):
+    routes, waits = [], []
+    cloud = "https://openrouter.ai/api/v1/embeddings"
+    local = "http://127.0.0.1:8772/v1/embeddings"
+
+    async def post(self, url, **kwargs):
+        routes.append(url)
+        status = cloud_status if url == cloud else local_status
+        return httpx.Response(status, request=httpx.Request("POST", url), json={
+            "data": [{"index": 0, "embedding": [1, 0]}], "usage": {"cost": .001},
+        })
+
+    async def sleep(delay):
+        waits.append(delay)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    provider = Models(
+        {**config(), "embedding_fallback_url": "http://127.0.0.1:8772/v1"},
+        receipts=tmp_path / "receipts", budget=1,
+    )
+    provider.authorize = lambda: None
+    if local_status == 503:
+        with pytest.raises(RuntimeError, match="Configured model request failed"):
+            asyncio.run(provider.embed(["synthetic search"]))
+    else:
+        assert asyncio.run(provider.embed(["synthetic search"])).tolist() == [[1., 0.]]
+    assert routes == ([cloud] if cloud_status == 200 else [cloud, local])
+    assert waits == []
+
+
+@pytest.mark.parametrize("choice", [
+    {"finish_reason": "stop"},
+    {"finish_reason": "stop", "message": {"content": [{"type": "refusal", "refusal": "private refusal"}]}},
+    {"finish_reason": "stop", "native_finish_reason": "overloaded_error", "message": {"content": "private partial"}},
+])
+def test_ambiguous_stop_or_refusal_never_succeeds_or_retries(monkeypatch, tmp_path, choice):
+    calls = []
+
+    async def post(self, url, **kwargs):
+        calls.append(kwargs["json"]["messages"])
+        selected = choice if len(calls) == 1 else {"finish_reason": "stop", "message": {"content": "valid retry"}}
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [selected], "usage": {"cost": .001},
+        })
+
+    async def sleep(delay):
+        pass
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    ledger = tmp_path / "receipts"
+    provider = Models(config(), receipts=ledger, authorize=lambda: None, ingestion=True)
+    with pytest.raises(RuntimeError, match="empty or truncated"):
+        asyncio.run(provider.extract("synthetic"))
+    assert calls == [[{"role": "user", "content": "synthetic"}]]
+    rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert rows[-1]["status"] == "invalid_response"
+    assert "private" not in ledger.read_text()

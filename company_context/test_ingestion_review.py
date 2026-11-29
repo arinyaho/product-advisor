@@ -15,7 +15,7 @@ import pytest
 
 from company_context import sync
 from company_context.collect_slack import collect, collect_channel, open_store, save_messages
-from company_context.context import Corpus, Models, build, close_engine, digest, engine, verify_chunks
+from company_context.context import Corpus, Models, build, close_engine, digest, engine, index_config, verify_chunks
 from company_context.test_collect_slack import API, channel
 from company_context.test_context import record
 from company_context.test_models import config
@@ -320,6 +320,33 @@ def test_replacement_never_dispatches_reconstruction_from_withdrawn_graph(tmp_pa
         assert ready["source_count"] == 0
         assert models.calls == 0
     asyncio.run(run())
+
+
+def test_mismatched_recovery_snapshot_preserves_operator_approval(tmp_path, monkeypatch):
+    models = SyntheticModels()
+    models.cost = 0
+    monkeypatch.setattr(sync, "Models", lambda *a, **kw: models)
+    monkeypatch.setattr(sync, "require_access", lambda *a: None)
+    snapshot = {"principal": "reader", "records": [record("old")], "collection": {}}
+    version = digest(snapshot)
+    checkpoint = tmp_path / "releases" / version[:24]
+    checkpoint.mkdir(parents=True)
+    sync.write_json(checkpoint / "snapshot.json", snapshot)
+    approval = {"path": str(checkpoint), "snapshot": version, "config": index_config(models, Corpus(snapshot))}
+    state = {"phase": "build_failed", "candidate": str(checkpoint), "blocked_snapshots": [version],
+             "reviewed_builds": [{"candidate": str(checkpoint)}], "resume_candidate": approval}
+    sync.write_json(tmp_path / "sync.json", state)
+    original_state = (tmp_path / "sync.json").read_bytes()
+    config_path = tmp_path / "models.json"
+    sync.write_json(config_path, models.config)
+    args = SimpleNamespace(state_dir=tmp_path, config=config_path, max_model_calls=5, budget_usd=1, index_parallelism=2)
+    changed = {**snapshot, "records": [record("other")]}
+    with pytest.raises(ValueError, match="snapshot"):
+        asyncio.run(sync.publish_snapshot(args, changed, state, None, None, {}))
+    assert (tmp_path / "sync.json").read_bytes() == original_state
+    assert state["resume_candidate"] == approval
+    assert set((tmp_path / "releases").iterdir()) == {checkpoint}
+    assert not (tmp_path / "sync-model-receipts.jsonl").exists()
 
 
 @pytest.mark.parametrize("url", ["https://app.slack.com/client/T1/G002", "https://workspace.slack.com./client/T1/D002"])
