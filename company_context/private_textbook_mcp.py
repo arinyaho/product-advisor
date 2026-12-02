@@ -10,6 +10,7 @@ from pathlib import Path
 import stat
 import sys
 
+from anyio import CancelScope
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
@@ -53,7 +54,8 @@ async def search_worker(root, request):
         if process.returncode is None:
             with suppress(ProcessLookupError):
                 process.kill()
-            await process.communicate()
+            with CancelScope(shield=True):
+                await process.communicate()
 
 
 def create_app(root, token_file):

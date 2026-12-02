@@ -3,6 +3,7 @@ import json
 import sys
 from unittest.mock import patch
 
+import anyio
 import pytest
 from starlette.testclient import TestClient
 
@@ -107,3 +108,37 @@ def test_search_worker_times_out_and_discards_private_diagnostics(tmp_path, monk
         assert 'synthetic private diagnostics' not in capfd.readouterr().err
         ready = result(rpc(client, 'tools/call', params))['result']
         assert json.loads(ready['content'][0]['text'])['retrieval']['status'] == 'ready'
+
+
+def test_worker_cleanup_survives_request_cancellation(tmp_path, monkeypatch):
+    async def cancel_search():
+        started = anyio.Event()
+
+        class Worker:
+            returncode = None
+            killed = False
+
+            async def communicate(self, request=None):
+                if not self.killed:
+                    started.set()
+                    await anyio.sleep_forever()
+                await anyio.sleep(0)
+                self.returncode = -9
+                return b'', None
+
+            def kill(self):
+                self.killed = True
+
+        worker = Worker()
+
+        async def spawn(*args, **kwargs):
+            return worker
+
+        monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(server.search_worker, tmp_path, {'query': 'pricing'})
+            await started.wait()
+            tasks.cancel_scope.cancel()
+        assert worker.returncode == -9
+
+    anyio.run(cancel_search)
