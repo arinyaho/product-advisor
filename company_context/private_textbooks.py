@@ -28,6 +28,7 @@ LIMIT = 20 * 1024 * 1024
 LOCAL_OLLAMA = "http://127.0.0.1:11434/v1"
 OPENROUTER = "https://openrouter.ai/api/v1"
 MODEL_ROLES = ("chat", "embedding", "embedding_backup")
+COMMANDS = ("status", "settings", "upload", "build", "search", "test-connection")
 DEFAULT = {
     "chat_url": LOCAL_OLLAMA, "embedding_url": LOCAL_OLLAMA,
     "chat_model": "", "embedding_model": "", "dimensions": 0,
@@ -167,6 +168,58 @@ class TextbookModels(context.Models):
         return None
 
 
+class ConnectionKeyRequired(ValueError):
+    pass
+
+
+class ConnectionTestModels(TextbookModels):
+    def __init__(self, config, key):
+        super().__init__(config, max_calls=1)
+        self.key = key.strip()
+
+    def model_headers(self, kind):
+        return {"Authorization": "Bearer " + self.key} if self.key else {}
+
+
+async def test_connection(root, request):
+    role = request.get("role")
+    if role not in MODEL_ROLES:
+        raise ValueError("Unsupported connection role")
+    base = allowed(request.get("url"))
+    model = request.get("model")
+    if not isinstance(model, str) or not model.strip() or len(model) > 512:
+        raise ValueError("A model is required")
+    dimensions = 1 if role == "chat" else request.get("dimensions")
+    if type(dimensions) is not int or not 1 <= dimensions <= 16_384:
+        raise ValueError("Invalid embedding dimension")
+    saved = read(root / "settings.json", {})
+    saved_key = saved.get(role + "_key", "") if saved.get(role + "_url") == base else ""
+    key = request.get("key", saved_key)
+    if not isinstance(key, str) or len(key) > 8192:
+        raise ValueError("Invalid API key")
+    if base == OPENROUTER and not key.strip():
+        raise ConnectionKeyRequired("OpenRouter requires an API key")
+
+    kind = "chat" if role == "chat" else "embedding"
+    config = {
+        "chat_url": base, "embedding_url": base, "chat_model": model,
+        "embedding_model": model, "dimensions": dimensions,
+    }
+    if base == OPENROUTER:
+        config["external_provider"] = "openrouter"
+
+    models = ConnectionTestModels(config, key)
+    if kind == "chat":
+        await asyncio.wait_for(models.request("chat", "/chat/completions", {
+            "model": model,
+            "messages": [{"role": "user", "content": "Reply with exactly the word ready."}],
+            "max_tokens": 256,
+        }), timeout=45)
+        return {"ok": True, "role": role}
+    result = await asyncio.wait_for(models.embed(["Product Advisor connection test."]), timeout=45)
+    return {"ok": True, "role": role, "dimensions": int(result.shape[1])}
+
+
 def textbook_pages(filename, data):
     from pypdf import PdfReader
     if filename.endswith(".epub"):
@@ -278,7 +331,7 @@ async def search(root, request):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', required=True)
-    parser.add_argument('command', choices=('status', 'settings', 'upload', 'build', 'search'))
+    parser.add_argument("command", choices=COMMANDS)
     args = parser.parse_args()
     root = Path(args.root)
     if not root.is_absolute():
@@ -293,11 +346,13 @@ def main():
     if args.command in ('settings', 'upload', 'build'):
         lock = open(root / 'operation.lock', 'a')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    request = json.load(sys.stdin) if args.command in ('settings', 'upload', 'search') else {}
+    request = json.load(sys.stdin) if args.command in ("settings", "upload", "search", "test-connection") else {}
     if not isinstance(request, dict):
         raise ValueError('Expected an object')
     if args.command == 'status':
         return status(root)
+    if args.command == "test-connection":
+        return asyncio.run(test_connection(root, request))
     if args.command == 'settings':
         settings = read(root / 'settings.json', defaults()).copy()
         previous_urls = {kind: settings.get(kind + "_url", "") for kind in MODEL_ROLES}
@@ -374,7 +429,7 @@ if __name__ == '__main__':
             result = main()
         print(json.dumps(result, ensure_ascii=False))
     except Exception as error:
-        command = next((v for v in sys.argv[1:] if v in ('status', 'settings', 'upload', 'build', 'search')), '')
+        command = next((value for value in sys.argv[1:] if value in COMMANDS), "")
         if isinstance(error, BlockingIOError):
             code = 'busy'
         elif isinstance(error, FileExistsError):
@@ -383,6 +438,15 @@ if __name__ == '__main__':
             code = 'invalid_book'
         elif command == 'settings':
             code = 'invalid_settings'
+        elif command == "test-connection":
+            if isinstance(error, ConnectionKeyRequired):
+                code = "connection_key_required"
+            elif isinstance(error, ValueError):
+                code = "invalid_settings"
+            elif isinstance(error, TimeoutError):
+                code = "connection_timeout"
+            else:
+                code = "connection_failed"
         elif command in ('build', 'search') and isinstance(error, ValueError):
             code = 'not_ready'
         elif command == 'build':

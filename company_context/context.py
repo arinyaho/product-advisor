@@ -414,14 +414,15 @@ class Models:
     async def recover_embedding(self, error, endpoint, payload):
         return None
 
+    def model_headers(self, kind):
+        key_file = self.config.get(kind + "_key_file")
+        return {"Authorization": "Bearer " + Path(key_file).read_text().strip()} if key_file else {}
+
     async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None):
         self.authorize_dispatch()
         reserve = self.price_reservation(kind, payload)
         base = validate_model_url(self.config[kind + "_url"], self.config.get("external_provider"))
-        headers = {}
-        key_file = self.config.get(kind + "_key_file")
-        if key_file:
-            headers["Authorization"] = "Bearer " + Path(key_file).read_text().strip()
+        headers = self.model_headers(kind)
         receipt = self.reserve(payload["model"], endpoint, reserve)
         receipt["status"] = "failed_cost_unknown"
         failure = "Configured model request failed; inspect the private receipt"

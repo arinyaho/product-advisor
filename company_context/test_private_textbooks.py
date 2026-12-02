@@ -102,6 +102,30 @@ def test_endpoint_change_does_not_reuse_existing_credential(tmp_path):
         assert not json.loads(result.stdout)["settings"]["chat_key_set"]
 
 
+def test_connection_probe_targets_requested_role_without_saving(tmp_path):
+    approved = f"{private.LOCAL_OLLAMA},{private.OPENROUTER}"
+    with patch.dict("os.environ", {"PRODUCT_ADVISOR_MODEL_BASES": approved}):
+        saved = dict(private.OPENROUTER_DEFAULT, embedding_backup_url=private.LOCAL_OLLAMA,
+                     embedding_backup_key="synthetic-backup")
+        private.write(tmp_path / "settings.json", saved)
+        def respond(request):
+            assert str(request.url) == private.LOCAL_OLLAMA + "/embeddings"
+            assert request.headers["Authorization"] == "Bearer synthetic-backup"
+            payload = json.loads(request.content)
+            assert payload["model"] == saved["embedding_model"]
+            assert payload["input"] == ["Product Advisor connection test."]
+            return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1, 0, 0]}]})
+        with patch.object(private.context, "httpx", wraps=httpx) as client:
+            client.AsyncClient.side_effect = lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(respond), **kw)
+            result = asyncio.run(private.test_connection(tmp_path, {
+                "role": "embedding_backup", "url": private.LOCAL_OLLAMA,
+                "model": saved["embedding_model"], "dimensions": 3,
+            }))
+        assert result == {"ok": True, "role": "embedding_backup", "dimensions": 3}
+        assert private.read(tmp_path / "settings.json", {}) == saved
+        assert list(tmp_path.iterdir()) == [tmp_path / "settings.json"]
+
+
 @pytest.mark.parametrize("primary_status, expect_backup", [(None, True), (429, True), (503, True), (401, False), (200, False)])
 def test_embedding_fallback_only_retries_transient_errors(tmp_path, primary_status, expect_backup):
     with patch.dict("os.environ", {"PRODUCT_ADVISOR_MODEL_BASES": f"{private.LOCAL_OLLAMA},{private.OPENROUTER}"}):
