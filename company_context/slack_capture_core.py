@@ -49,6 +49,54 @@ def _timestamp(value):
         raise IncompleteSlackCapture("Invalid Slack message timestamp") from error
 
 
+def channel_pages(fetch, channel, since, until, history_cursor, pending_threads):
+    """Yield thread ID, messages, candidate parents and next cursor for each page.
+
+    A None history cursor skips history. Pending threads are consumed after
+    history, so callers can record candidates as each history page is yielded.
+    """
+    def pages(method, params, cursor):
+        seen = {cursor}
+        while True:
+            page = fetch(method, **params(cursor))
+            following = page_cursor(page)
+            messages = page.get("messages")
+            if not isinstance(messages, list):
+                raise IncompleteSlackCapture("Slack page has no message list")
+            if any(not isinstance(message, dict) for message in messages):
+                raise IncompleteSlackCapture("Invalid Slack message")
+            if following and following in seen:
+                raise IncompleteSlackCapture("Slack pagination did not advance")
+            yield messages, following
+            if not following:
+                return
+            seen.add(following)
+            cursor = following
+
+    # History has no lower bound because older parents can have in-range replies.
+    if history_cursor is not None:
+        for messages, following in pages(
+            "conversations.history", lambda cursor: history_params(channel, until, cursor), history_cursor
+        ):
+            candidates = []
+            try:
+                for message in messages:
+                    if message.get("latest_reply"):
+                        _timestamp(message["latest_reply"])
+                    if thread_candidate(message, since, until):
+                        _timestamp(message.get("ts"))
+                        candidates.append(message)
+            except (ValueError, InvalidOperation) as error:
+                raise IncompleteSlackCapture("Invalid Slack thread metadata") from error
+            yield None, messages, candidates, following
+
+    for parent, saved_cursor in pending_threads:
+        for messages, following in pages(
+            "conversations.replies", lambda cursor: replies_params(channel, parent, since, until, cursor), saved_cursor
+        ):
+            yield parent, messages, (), following
+
+
 def capture_channel_range(fetch, channel, since, until):
     """Capture a preauthorized channel's messages in the half-open interval."""
     if not isinstance(channel, str) or not re.fullmatch(r"[CG][A-Z0-9]+", channel):
@@ -60,8 +108,6 @@ def capture_channel_range(fetch, channel, since, until):
     omitted = set()
 
     def retain(message):
-        if not isinstance(message, dict):
-            raise IncompleteSlackCapture("Invalid Slack message")
         ts = message.get("ts")
         timestamp = _timestamp(ts)
         if not since <= timestamp < until:
@@ -80,35 +126,12 @@ def capture_channel_range(fetch, channel, since, until):
             safe["edited"] = {"ts": edited["ts"]} if isinstance(edited, dict) and isinstance(edited.get("ts"), str) else {}
         retained[ts] = safe
 
-    def pages(method, params):
-        cursor = ""
-        seen = set()
-        while True:
-            page = fetch(method, **params(cursor))
-            following = page_cursor(page)
-            messages = page.get("messages")
-            if not isinstance(messages, list):
-                raise IncompleteSlackCapture("Slack page has no message list")
-            yield messages
-            if not following:
-                return
-            if following in seen:
-                raise IncompleteSlackCapture("Slack pagination did not advance")
-            seen.add(following)
-            cursor = following
+    def pending_threads():
+        for parent in sorted(parents):
+            yield parent, ""
 
-    for messages in pages("conversations.history", lambda cursor: history_params(channel, until, cursor)):
+    for _, messages, candidates, _ in channel_pages(fetch, channel, since, until, "", pending_threads()):
         for message in messages:
             retain(message)
-            try:
-                if message.get("latest_reply"):
-                    _timestamp(message["latest_reply"])
-                if thread_candidate(message, since, until):
-                    parents.add(message["ts"])
-            except (TypeError, ValueError, KeyError, InvalidOperation) as error:
-                raise IncompleteSlackCapture("Invalid Slack thread metadata") from error
-    for parent in sorted(parents):
-        for messages in pages("conversations.replies", lambda cursor: replies_params(channel, parent, since, until, cursor)):
-            for message in messages:
-                retain(message)
+        parents.update(message["ts"] for message in candidates)
     return list(retained.values())

@@ -16,7 +16,7 @@ import httpx
 
 from company_context.context import validate_slack_source
 from company_context.server import token_from_file
-from company_context.slack_capture_core import (SECRET, history_params, replies_params, thread_candidate, page_cursor, IncompleteSlackCapture)
+from company_context.slack_capture_core import SECRET, IncompleteSlackCapture, channel_pages
 
 
 def channel_allowed(info):
@@ -114,11 +114,8 @@ def save_messages(db, channel, messages, since, until):
         db.execute("INSERT INTO messages VALUES (?, ?, ?, ?) ON CONFLICT(channel, ts) DO UPDATE SET payload=excluded.payload, sha256=excluded.sha256", (channel, ts, payload, hashlib.sha256(payload.encode()).hexdigest()))
 
 
-def next_cursor(page):
-    try:
-        return page_cursor(page)
-    except IncompleteSlackCapture as error:
-        raise RuntimeError(str(error)) from error
+class ExpiredSlackCursor(RuntimeError):
+    """Slack rejected a nonempty pagination cursor."""
 
 
 def collect_channel(api, db, identity, since, until, previous=None, *, restarted=False):
@@ -126,26 +123,32 @@ def collect_channel(api, db, identity, since, until, previous=None, *, restarted
     if info.get("id") != identity or not channel_allowed(info):
         raise ValueError("Conversation is no longer an accessible channel")
     prior_until = float(dict(previous.execute("SELECT key,value FROM metadata"))["until"]) if previous else None
-    while True:
-        cursor, done = db.execute("SELECT cursor, history_done FROM channels WHERE id=?", (identity,)).fetchone()
-        if done:
-            break
-        # Scan older parent metadata too: an old thread can contain replies inside the requested year.
+    cursor, history_done = db.execute("SELECT cursor, history_done FROM channels WHERE id=?", (identity,)).fetchone()
+
+    def fetch(method, **params):
         try:
-            page = api.get("conversations.history", **history_params(identity, until, cursor))
+            return api.get(method, **params)
         except RuntimeError as error:
-            if str(error) != "invalid_cursor" or not cursor or restarted:
-                raise
-            reset_channel(db, identity)
-            return collect_channel(api, db, identity, since, until, previous, restarted=True)
-        following = next_cursor(page)
-        if cursor and following == cursor:
-            raise RuntimeError("Slack history pagination did not advance")
-        cursor = following
-        with db:
-            save_messages(db, identity, page.get("messages", []), since, until)
-            for message in page.get("messages", []):
-                if thread_candidate(message, since, until):
+            if str(error) == "invalid_cursor" and params["cursor"] and not restarted:
+                raise ExpiredSlackCursor from error
+            raise
+
+    def next_pending_thread():
+        return db.execute(
+            "SELECT ts, cursor FROM threads WHERE channel=? AND done=0 ORDER BY ts LIMIT 1", (identity,)
+        ).fetchone()
+
+    pages = channel_pages(
+        fetch, identity, since, until, None if history_done else cursor, iter(next_pending_thread, None)
+    )
+    try:
+        for parent, messages, candidates, following in pages:
+            with db:
+                save_messages(db, identity, messages, since, until)
+                if parent is not None:
+                    db.execute("UPDATE threads SET cursor=?, done=?,audited_at=? WHERE channel=? AND ts=?", (following, int(not following), until if not following else None, identity, parent))
+                    continue
+                for message in candidates:
                     revision = json.dumps([message.get("reply_count"), message.get("latest_reply")])
                     db.execute("INSERT OR IGNORE INTO threads(channel, ts, revision) VALUES (?, ?, ?)", (identity, message["ts"], revision))
                     prior = previous.execute("SELECT revision,audited_at FROM threads WHERE channel=? AND ts=? AND done=1", (identity, message["ts"])).fetchone() if previous else None
@@ -154,26 +157,12 @@ def collect_channel(api, db, identity, since, until, previous=None, *, restarted
                         rows = [json.loads(r[0]) for r in previous.execute("SELECT payload FROM messages WHERE channel=? AND json_extract(payload,'$.thread_ts')=? AND ts!=?", (identity, message["ts"], message["ts"]))]
                         save_messages(db, identity, rows, since, until)
                         db.execute("UPDATE threads SET done=1,audited_at=? WHERE channel=? AND ts=?", (prior[1], identity, message["ts"]))
-            db.execute("UPDATE channels SET info=?, cursor=?, history_done=? WHERE id=?", (json.dumps(info), cursor, int(not cursor), identity))
-    while True:
-        pending = db.execute("SELECT ts, cursor FROM threads WHERE channel=? AND done=0 ORDER BY ts LIMIT 1", (identity,)).fetchone()
-        if not pending:
-            break
-        ts, cursor = pending
-        try:
-            page = api.get("conversations.replies", **replies_params(identity, ts, since, until, cursor))
-        except RuntimeError as error:
-            if str(error) != "invalid_cursor" or not cursor or restarted:
-                raise
-            reset_channel(db, identity)
-            return collect_channel(api, db, identity, since, until, previous, restarted=True)
-        following = next_cursor(page)
-        if cursor and following == cursor:
-            raise RuntimeError("Slack thread pagination did not advance")
-        cursor = following
-        with db:
-            save_messages(db, identity, page.get("messages", []), since, until)
-            db.execute("UPDATE threads SET cursor=?, done=?,audited_at=? WHERE channel=? AND ts=?", (cursor, int(not cursor), until if not cursor else None, identity, ts))
+                db.execute("UPDATE channels SET info=?, cursor=?, history_done=? WHERE id=?", (json.dumps(info), following, int(not following), identity))
+    except ExpiredSlackCursor:
+        reset_channel(db, identity)
+        return collect_channel(api, db, identity, since, until, previous, restarted=True)
+    except IncompleteSlackCapture as error:
+        raise RuntimeError(str(error)) from error
     with db:
         db.execute("UPDATE channels SET done=1,error=NULL WHERE id=?", (identity,))
 
