@@ -276,10 +276,27 @@ def textbook_title(filename, data):
     return normalized[:512] or Path(filename).stem.strip() or filename
 
 
+def normalize_isbn(raw):
+    if not isinstance(raw, str) or len(raw) > 64:
+        raise ValueError("Invalid ISBN")
+    isbn = re.sub(r"^ISBN(?:-1[03])?\s*:?\s*", "", raw.strip().upper())
+    isbn = re.sub(r"[\s\-\u2010-\u2015]", "", isbn)
+    if re.fullmatch(r"[0-9]{9}[0-9X]", isbn):
+        digits = [10 if char == "X" else int(char) for char in isbn]
+        if sum((10 - index) * digit for index, digit in enumerate(digits)) % 11 == 0:
+            return isbn
+    if re.fullmatch(r"97[89][0-9]{10}", isbn):
+        if sum((1, 3)[index % 2] * int(digit) for index, digit in enumerate(isbn)) % 10 == 0:
+            return isbn
+    raise ValueError("Invalid ISBN")
+
+
 def edit_book(root, request):
     title, doi = request.get("title"), request.get("doi", "")
-    if not ({"title", "doi", "authors"} & request.keys()) or not isinstance(doi, str):
+    isbn = request.get("isbn", "")
+    if not ({"title", "doi", "isbn", "authors"} & request.keys()) or not isinstance(doi, str) or not isinstance(isbn, str):
         raise ValueError("Invalid textbook metadata")
+    isbn = normalize_isbn(isbn) if isbn.strip() else ""
     if "title" in request and (not isinstance(title, str) or not title.strip() or len(title) > 512):
         raise ValueError("Invalid textbook metadata")
     doi = doi.strip()
@@ -305,6 +322,11 @@ def edit_book(root, request):
                     book["doi"] = doi
                 else:
                     book.pop("doi", None)
+            if "isbn" in request:
+                if isbn:
+                    book["isbn"] = isbn
+                else:
+                    book.pop("isbn", None)
             if "authors" in request:
                 book["authors"] = [author.strip() for author in authors if author.strip()]
             write(root / "books.json", books)
@@ -338,6 +360,7 @@ def records(root, books):
                     "pdf_page": number if section is None else None,
                     "section": section,
                     **({"doi": book["doi"]} if book.get("doi") else {}),
+                    **({"isbn": book["isbn"]} if book.get("isbn") else {}),
                     **({"authors": book["authors"]} if book.get("authors") else {}),
                 })
     if not rows:

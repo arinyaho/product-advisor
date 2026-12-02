@@ -82,6 +82,16 @@ def test_edit_existing_book_title_and_optional_doi_preserves_source(tmp_path):
     assert private.records(tmp_path, [book])["records"][0]["authors"] == authors
     revised = cli(tmp_path, "edit-book", {"id": old["id"], "title": "Retitled book"})
     assert json.loads(revised.stdout)["books"][0]["authors"] == authors
+    result = cli(tmp_path, "edit-book", {"id": old["id"], "isbn": "ISBN: 0-8044-2957-x"})
+    assert result.returncode == 0
+    book = json.loads(result.stdout)["books"][0]
+    assert book["isbn"] == "080442957X"
+    assert private.records(tmp_path, [book])["records"][0]["isbn"] == "080442957X"
+    invalid = cli(tmp_path, "edit-book", {"id": old["id"], "isbn": "9780262033849"})
+    assert invalid.returncode != 0
+    assert private.status(tmp_path)["books"] == [book]
+    cleared = cli(tmp_path, "edit-book", {"id": old["id"], "isbn": "", "doi": "10.1234/example"})
+    assert json.loads(cleared.stdout)["books"][0] == {k: v for k, v in book.items() if k != "isbn"} | {"doi": "10.1234/example"}
 
 
 def test_settings_and_upload_never_return_credentials(tmp_path):
