@@ -84,7 +84,7 @@ def sanitize_files(value):
     return value
 
 
-def retain(db, item, task, position):
+def retain(db, item, task, position, *, follow_linked_pages=True):
     kind, identity = item.get("object", "unknown"), item.get("id")
     if not identity:
         raise ValueError("Notion returned an object without a stable identity")
@@ -103,11 +103,11 @@ def retain(db, item, task, position):
                 enqueue(db, "data_source", source["id"])
         elif kind == "block":
             block_type = item.get("type")
-            if item.get("has_children"):
+            if item.get("has_children") and (follow_linked_pages or block_type not in ("child_page", "child_database")):
                 enqueue(db, "children", identity)
-            if block_type == "child_page":
+            if follow_linked_pages and block_type == "child_page":
                 enqueue(db, "page", identity)
-            if block_type == "child_database":
+            if follow_linked_pages and block_type == "child_database":
                 enqueue(db, "database", identity)
             if block_type == "synced_block":
                 original = item.get("synced_block", {}).get("synced_from") or {}
@@ -168,7 +168,7 @@ def retry_validation_errors(db):
     return len(selected)
 
 
-def collect(api, db):
+def collect(api, db, *, follow_linked_pages=True):
     if dict(db.execute("SELECT key,value FROM metadata")).get("finished_at") and not db.execute("SELECT count(*) FROM tasks WHERE done=0 OR error IS NOT NULL").fetchone()[0]:
         return status(db)
     while True:
@@ -192,7 +192,7 @@ def collect(api, db):
                     if kind == "property":
                         # Property items reuse the property's ID; preserve every paginated value.
                         item = {**item, "id": identity + ":" + str(index)}
-                    retain(db, item, (kind, identity), index)
+                    retain(db, item, (kind, identity), index, follow_linked_pages=follow_linked_pages)
                 incomplete = kind == "query" and response.get("request_status", {}).get("type") == "incomplete"
                 if incomplete:
                     db.execute("INSERT OR IGNORE INTO omissions VALUES (?,?,?)", (kind, identity, "incomplete_query"))

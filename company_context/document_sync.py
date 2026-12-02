@@ -12,7 +12,10 @@ from types import SimpleNamespace
 
 from company_context.collect_slack import Slack
 from company_context.context import Corpus, digest, timestamp
-from company_context.document_sources import IncompleteCapture, export_capture, merge_records, refresh_document_access, resource_identity
+from company_context.document_sources import (
+    IncompleteCapture, document_record_status, export_capture, merge_records, refresh_document_access,
+    refresh_notion_records, resource_identity,
+)
 from company_context.sync import publish_snapshot, refresh_access, reported_coverage, require_access, withdraw_changed, write_json
 
 
@@ -71,6 +74,7 @@ async def _synchronize(root, settings, slack_batch):
     coverage = dict(snapshot["collection"].get("managed_sources", {}))
     imports = dict(state.get("document_imports", {}))
     deferred = dict(state.get("document_access_deferred", {}))
+    recapture_attempts = dict(state.get("notion_recapture_attempts", {}))
     selected_ids = set()
     status = {}
     changed = slack_batch is not None
@@ -80,6 +84,8 @@ async def _synchronize(root, settings, slack_batch):
     start = providers.index(state["next_document_provider"]) if state.get("next_document_provider") in providers else 0
     providers = providers[start:] + providers[:start]
     next_provider = providers[0] if providers else None
+    access_path = root / "document-access.json"
+    cached_access = json.loads(access_path.read_text()) if access_path.exists() else {}
     for provider in providers:
         if slack_batch:
             # Each provider gets a bounded window in the shared candidate.
@@ -90,6 +96,26 @@ async def _synchronize(root, settings, slack_batch):
         except IncompleteCapture as error:
             status[provider] = {"phase": str(error)}
             continue
+        if provider == "notion" and not resuming and cached_access.get("principal") == settings["principal"]:
+            verified = cached_access["providers"].get("notion", {})
+            if verified.get("page_revisions") and 0 <= (
+                datetime.now(timezone.utc) - timestamp(verified["checked_at"])
+            ).total_seconds() <= 7200:
+                rows, attempted = refresh_notion_records(
+                    root, config, incoming["records"], old["records"], verified, recapture_attempts, min(batch_sources, 4),
+                )
+                incoming = {**incoming, "records": rows}
+                visible = set(verified["resource_ids"])
+                for row in rows:
+                    if row["provider_scope"]["resource_id"] in attempted:
+                        if document_record_status(row, verified, visible) == "ready":
+                            deferred.pop(row["source_id"], None)
+                            recapture_attempts.pop(row["source_id"], None)
+                        else:
+                            recapture_attempts[row["source_id"]] = datetime.now(timezone.utc).isoformat()
+                if recapture_attempts != state.get("notion_recapture_attempts", {}):
+                    state["notion_recapture_attempts"] = recapture_attempts
+                    write_json(state_path, state)
         if provider == "jira":
             has_managed_jira = any(
                 row.get("provider_scope", {}).get("provider") == "jira" for row in old["records"]
@@ -146,7 +172,8 @@ async def _synchronize(root, settings, slack_batch):
             verified = access["providers"][provider]
             if scope["connection"] != verified["connection"]:
                 raise ValueError("Document connection changed")
-            if not {scope["resource_id"], *scope.get("dependencies", [])} <= set(verified["resource_ids"]):
+            record_status = document_record_status(row, verified, set(verified["resource_ids"]))
+            if record_status != "ready":
                 deferred[row["source_id"]] = verified["checked_at"]
                 imports.pop(provider, None)
                 changed = True
@@ -160,7 +187,8 @@ async def _synchronize(root, settings, slack_batch):
                 entry.setdefault("batch_sources", 0)
                 entry.setdefault("remaining_sources", max(0, coverage[provider]["available_sources"] - count))
                 entry["phase"] = "ready_to_index"
-                entry["access_deferred_sources"] = entry.get("access_deferred_sources", 0) + 1
+                field = "revision_deferred_sources" if record_status == "blocked_document_revision_changed" else "access_deferred_sources"
+                entry[field] = entry.get(field, 0) + 1
                 entry["batch_sources" if row["source_id"] in selected_ids else "indexed_sources"] -= 1
                 if row["source_id"] not in selected_ids: entry["remaining_sources"] += 1
                 continue
