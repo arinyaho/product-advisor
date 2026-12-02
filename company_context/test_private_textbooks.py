@@ -267,9 +267,17 @@ def test_epub_rejects_nonlocal_spine_reference(tmp_path):
     assert response.returncode == 1
 
 
-def test_legacy_epub_rebuild_extracts_without_package(tmp_path):
+@pytest.mark.parametrize('has_broken_container', [False, True])
+def test_legacy_epub_rebuild_extracts_without_package(tmp_path, has_broken_container):
     data = io.BytesIO()
     with zipfile.ZipFile(data, 'w') as archive:
+        if has_broken_container:
+            archive.writestr(
+                'META-INF/container.xml',
+                '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                '<rootfiles><rootfile full-path="missing.opf" media-type="application/oebps-package+xml"/>'
+                '</rootfiles></container>',
+            )
         archive.writestr('chapter.xhtml', '<p>Legacy text</p>')
     content = data.getvalue()
     import hashlib
@@ -285,3 +293,26 @@ def test_epub_svg_text_runs_ignore_metadata_and_remote_nonspine():
         ('svg', 'image.svg', 'image/svg+xml', '', '<svg xmlns="http://www.w3.org/2000/svg"><title>Metadata</title><defs><text>Hidden</text></defs><text>First <tspan>inline</tspan></text><text>Second</text></svg>'),
     ], ['svg'])
     assert list(private.textbook_pages('book.epub', content)) == [('First inline\nSecond', 'OPS/image.svg')]
+
+
+@pytest.mark.parametrize('svg', [None, '<svg>', '<svg xmlns="http://www.w3.org/2000/svg"><image/></svg>'])
+def test_legacy_epub_rebuild_recovers_html_when_spine_has_no_text(tmp_path, svg):
+    import hashlib
+
+    items = [('chapter', 'old.xhtml', 'application/xhtml+xml', '', '<p>Previously indexed body</p>')]
+    if svg is not None:
+        items.append(('svg', 'chapter.svg', 'image/svg+xml', '', svg))
+    content = packaged_epub(items, ['svg'] if svg is not None else [])
+    book = {'id': 'legacy', 'filename': 'old.epub', 'title': 'Old', 'sha256': hashlib.sha256(content).hexdigest()}
+    (tmp_path / 'uploads').mkdir()
+    (tmp_path / 'uploads' / 'legacy.epub').write_bytes(content)
+    assert 'Previously indexed body' in private.records(tmp_path, [book])['records'][0]['text']
+
+
+def test_new_epub_upload_rejects_head_metadata_without_body_text(tmp_path):
+    markup = '<html><head><title>Image book</title></head><body><img src="page.png"/></body></html>'
+    response = cli(tmp_path, 'upload', {
+        'filename': 'images.epub', 'title': 'Book', 'content': base64.b64encode(epub_archive(markup)).decode(),
+    })
+    assert response.returncode == 1
+    assert json.loads(response.stdout) == {'error': 'invalid_book'}

@@ -100,6 +100,8 @@ class TextExtractor(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.parts = []
         self.hidden = 0
+        self.in_head = False
+        self.has_body_text = False
 
     def handle_starttag(self, tag, attrs):
         tag = tag.rsplit(':', 1)[-1]
@@ -107,6 +109,8 @@ class TextExtractor(HTMLParser):
             self.hidden += 1
         elif self.hidden:
             return
+        elif tag == 'head':
+            self.in_head = True
         elif tag == 'br':
             self.parts.append('\n')
         elif tag in self.block_tags:
@@ -116,6 +120,8 @@ class TextExtractor(HTMLParser):
         tag = tag.rsplit(':', 1)[-1]
         if tag in ('script', 'style') and self.hidden:
             self.hidden -= 1
+        elif tag == 'head' and not self.hidden:
+            self.in_head = False
         elif not self.hidden and tag in self.block_tags:
             self.end_line()
 
@@ -124,12 +130,14 @@ class TextExtractor(HTMLParser):
             self.parts.append('\n')
 
     def unknown_decl(self, data):
-        if data.startswith('CDATA[') and not self.hidden:
-            self.parts.append(data[6:])
+        if data.startswith('CDATA['):
+            self.handle_data(data[6:])
 
     def handle_data(self, data):
         if not self.hidden:
             self.parts.append(data)
+            if not self.in_head and data.strip():
+                self.has_body_text = True
 
 
 class TextbookModels(context.Models):
@@ -150,6 +158,70 @@ def epub_path(base, reference):
     return resolved
 
 
+def epub_spine(archive, names):
+    ns = {
+        'c': 'urn:oasis:names:tc:opendocument:xmlns:container',
+        'o': 'http://www.idpf.org/2007/opf',
+    }
+    container = ET.fromstring(archive.read('META-INF/container.xml'))
+    rootfile = container.find('./c:rootfiles/c:rootfile[@media-type="application/oebps-package+xml"]', ns)
+    if container.tag != f"{{{ns['c']}}}container" or rootfile is None:
+        raise ValueError("Missing EPUB package")
+    package_path = epub_path('', rootfile.attrib['full-path'])
+    package = ET.fromstring(archive.read(package_path))
+    manifest = package.find('o:manifest', ns)
+    spine = package.find('o:spine', ns)
+    if package.tag != f"{{{ns['o']}}}package" or manifest is None or spine is None:
+        raise ValueError("Invalid EPUB package")
+    items = {}
+    for item in manifest.findall('o:item', ns):
+        ident = item.attrib['id']
+        if ident in items:
+            raise ValueError("Duplicate EPUB manifest ID")
+        items[ident] = item
+    selected = []
+    for ref in spine.findall('o:itemref', ns):
+        item = items[ref.attrib['idref']]
+        media = item.attrib['media-type']
+        if 'nav' not in item.get('properties', '').split() and media in ('application/xhtml+xml', 'image/svg+xml'):
+            path = epub_path(package_path, item.attrib['href'])
+            if path not in names:
+                raise ValueError("Missing EPUB spine member")
+            selected.append((path, media))
+    return selected
+
+
+def epub_entry_pages(archive, entries, include_metadata_only=False):
+    for path, media in entries:
+        content = archive.read(path)
+        if media == 'image/svg+xml':
+            svg = ET.fromstring(content)
+
+            def visible(node):
+                if node.tag.rsplit('}', 1)[-1] in ('script', 'style', 'title', 'desc', 'defs'):
+                    return ''
+                return (node.text or '') + ''.join(visible(child) + (child.tail or '') for child in node)
+
+            def text_runs(node):
+                tag = node.tag.rsplit('}', 1)[-1]
+                if tag in ('script', 'style', 'title', 'desc', 'defs'):
+                    return
+                if tag == 'text':
+                    yield visible(node)
+                    return
+                for child in node:
+                    yield from text_runs(child)
+
+            text = '\n'.join(text_runs(svg))
+        else:
+            parser = TextExtractor()
+            encoding = 'utf-16' if content.startswith((BOM_UTF16_BE, BOM_UTF16_LE)) else 'utf-8-sig'
+            parser.feed(content.decode(encoding, errors='replace'))
+            parser.close()
+            text = ''.join(parser.parts) if parser.has_body_text or include_metadata_only else ''
+        yield text, path
+
+
 def epub_pages(data, legacy=False):
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         entries = archive.infolist()
@@ -158,61 +230,25 @@ def epub_pages(data, legacy=False):
         names = {row.filename for row in entries}
         if len(names) != len(entries):
             raise ValueError("Duplicate EPUB member")
-        if legacy and 'META-INF/container.xml' not in names:
-            selected = [(entry.filename, 'application/xhtml+xml') for entry in entries if entry.filename.lower().endswith(('.xhtml', '.html', '.htm'))]
-        else:
-            if not legacy:
-                mime = archive.getinfo('mimetype')
-                if mime.header_offset != 0 or mime.compress_type != zipfile.ZIP_STORED or mime.file_size != len(EPUB_MIMETYPE) or archive.read(mime) != EPUB_MIMETYPE:
-                    raise ValueError("Invalid EPUB media type")
-            container = ET.fromstring(archive.read('META-INF/container.xml'))
-            ns = {'c': 'urn:oasis:names:tc:opendocument:xmlns:container', 'o': 'http://www.idpf.org/2007/opf'}
-            rootfile = container.find('./c:rootfiles/c:rootfile[@media-type="application/oebps-package+xml"]', ns)
-            if rootfile is None:
-                raise ValueError("Missing EPUB package")
-            package_path = epub_path('', rootfile.attrib['full-path'])
-            package = ET.fromstring(archive.read(package_path))
-            manifest = package.find('o:manifest', ns)
-            spine = package.find('o:spine', ns)
-            if package.tag != '{http://www.idpf.org/2007/opf}package' or manifest is None or spine is None:
-                raise ValueError("Invalid EPUB package")
-            items = {}
-            for item in manifest.findall('o:item', ns):
-                ident = item.attrib['id']
-                if ident in items:
-                    raise ValueError("Duplicate EPUB manifest ID")
-                items[ident] = (item.attrib['href'], item.attrib['media-type'], item.get('properties', '').split())
-            selected = []
-            for ref in spine.findall('o:itemref', ns):
-                href, media, properties = items[ref.attrib['idref']]
-                if 'nav' not in properties and media in ('application/xhtml+xml', 'image/svg+xml'):
-                    path = epub_path(package_path, href)
-                    if path not in names:
-                        raise ValueError("Missing EPUB spine member")
-                    selected.append((path, media))
-        for path, media in selected:
-            content = archive.read(path)
-            if media == 'image/svg+xml':
-                svg = ET.fromstring(content)
-                def visible(node):
-                    if node.tag.rsplit('}', 1)[-1] in ('script', 'style', 'title', 'desc', 'defs'):
-                        return ''
-                    return (node.text or '') + ''.join(visible(child) + (child.tail or '') for child in node)
-                def text_runs(node):
-                    tag = node.tag.rsplit('}', 1)[-1]
-                    if tag in ('script', 'style', 'title', 'desc', 'defs'):
-                        return []
-                    if tag == 'text':
-                        return [visible(node)]
-                    return [run for child in node for run in text_runs(child)]
-                text = '\n'.join(text_runs(svg))
-            else:
-                parser = TextExtractor()
-                encoding = 'utf-16' if content.startswith((BOM_UTF16_BE, BOM_UTF16_LE)) else 'utf-8-sig'
-                parser.feed(content.decode(encoding, errors='replace'))
-                parser.close()
-                text = ''.join(parser.parts)
-            yield text, path
+        if not legacy:
+            mime = archive.getinfo('mimetype')
+            if (mime.header_offset != 0 or mime.compress_type != zipfile.ZIP_STORED
+                    or mime.file_size != len(EPUB_MIMETYPE) or archive.read(mime) != EPUB_MIMETYPE):
+                raise ValueError("Invalid EPUB media type")
+            yield from epub_entry_pages(archive, epub_spine(archive, names))
+            return
+        try:
+            pages = list(epub_entry_pages(archive, epub_spine(archive, names)))
+        except (ET.ParseError, KeyError, ValueError):
+            pages = []
+        if any(text.strip() for text, _ in pages):
+            yield from pages
+            return
+        html_entries = (
+            (entry.filename, 'application/xhtml+xml') for entry in entries
+            if entry.filename.lower().endswith(('.xhtml', '.html', '.htm'))
+        )
+        yield from epub_entry_pages(archive, html_entries, include_metadata_only=True)
 
 
 def textbook_pages(filename, data, legacy=False):
@@ -229,7 +265,7 @@ def textbook_pages(filename, data, legacy=False):
 
 
 def textbook_parts(filename, data, legacy=False):
-    pages = textbook_pages(filename.lower(), data, legacy=True) if legacy and filename.lower().endswith(".epub") else textbook_pages(filename.lower(), data)
+    pages = textbook_pages(filename.lower(), data, legacy=legacy)
     for number, (text, section) in enumerate(pages, 1):
         for part, start in enumerate(range(0, len(text), RECORD_CHARACTERS)):
             passage = text[start:start + RECORD_CHARACTERS]
@@ -260,7 +296,10 @@ def records(root, books):
     rows = []
     now = datetime.now(timezone.utc).isoformat()
     for book in books:
-        for number, section, part, passage in textbook_parts(book['filename'], read_original(root, book), legacy=True):
+        parts = textbook_parts(
+            book['filename'], read_original(root, book), legacy=not book.get('epub_package_validated'),
+        )
+        for number, section, part, passage in parts:
             rows.append({
                 "source_id": f"{book['id']}:{number}:{part}",
                 "source_type": "docs",
@@ -421,7 +460,9 @@ def main():
         for book in books:
             if ("index_records" not in book or "index_characters" not in book
                     or (book["filename"].lower().endswith(".epub") and book.get("epub_index_version") != 1)):
-                book.update(index_size(book["filename"], read_original(root, book), legacy=True))
+                book.update(index_size(
+                    book["filename"], read_original(root, book), legacy=not book.get('epub_package_validated'),
+                ))
                 if book["filename"].lower().endswith(".epub"):
                     book["epub_index_version"] = 1
         if (size["index_records"] + sum(book["index_records"] for book in books) > context.MAX_SNAPSHOT_RECORDS
@@ -430,13 +471,17 @@ def main():
         book = {"id": uuid4().hex, "title": title.strip(), "filename": filename, "sha256": digest, **size}
         if filename.lower().endswith('.epub'):
             book['epub_index_version'] = 1
+            book['epub_package_validated'] = True
         path = book_path(root, book)
+        committing = False
         try:
             path.write_bytes(data)
             books.append(book)
+            committing = True
             write(root / 'books.json', books)
-        except Exception:
-            path.unlink(missing_ok=True)
+        except (Exception, KeyboardInterrupt):
+            if not committing or not any(row['id'] == book['id'] for row in read(root / 'books.json', [])):
+                path.unlink(missing_ok=True)
             raise
         return status(root)
     if args.command == 'build':

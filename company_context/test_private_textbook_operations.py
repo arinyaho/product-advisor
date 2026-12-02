@@ -1,10 +1,12 @@
 import asyncio
 import base64
+import io
 import json
 import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -52,6 +54,34 @@ def test_failed_atomic_write_removes_its_temporary_file(tmp_path, monkeypatch):
         private.write(path, {'name': 'new'})
     assert private.read(path, None) == {'name': 'old'}
     assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize('published', [False, True])
+def test_interrupted_upload_keeps_original_only_if_registered(tmp_path, monkeypatch, published):
+    monkeypatch.setattr(private.os, 'umask', lambda _: None)
+    monkeypatch.setattr(sys, 'argv', ['private_textbooks.py', '--root', str(tmp_path), 'upload'])
+    monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps(book_payload())))
+    if published:
+        write = private.write
+
+        def interrupt(path, value):
+            write(path, value)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(private, 'write', interrupt)
+    else:
+        write_bytes = Path.write_bytes
+
+        def interrupt(path, data):
+            write_bytes(path, data)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(Path, 'write_bytes', interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        private.main()
+    assert len(private.status(tmp_path)['books']) == int(published)
+    assert len(list((tmp_path / 'uploads').iterdir())) == int(published)
 
 
 @pytest.mark.parametrize('first_passage', ['...', 'Unrelated opener'])
