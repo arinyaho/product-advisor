@@ -8,6 +8,7 @@ import fcntl
 import io
 import ipaddress
 import hashlib
+import logging
 import shutil
 import zipfile
 from html.parser import HTMLParser
@@ -171,8 +172,12 @@ async def build(root):
         await context.build(snapshot, generation / 'index', models)
         corpus, rag = await context.open_index(generation / 'index', context.Models(config))
         try:
-            first = snapshot["records"][0]
-            probe = " ".join(first["text"].split())[:160] or first["title"]
+            probe = "Textbook " + snapshot["records"][0]["title"]
+            for record in snapshot["records"]:
+                candidate = " ".join(record["text"].split())[:160].strip()
+                if len(candidate) >= 3:
+                    probe = candidate
+                    break
             result = await context.search(corpus, rag, probe, "mix", 3)
             if result["retrieval"]["status"] != "ready" or not result["results"]:
                 raise RuntimeError("Completed index did not return textbook evidence")
@@ -294,6 +299,8 @@ def main():
 if __name__ == '__main__':
     try:
         # Libraries can print model content or diagnostics; do not expose either.
+        # Existing logging handlers may hold the original output streams.
+        logging.disable(logging.CRITICAL)
         with open(os.devnull, 'w') as sink, redirect_stdout(sink), redirect_stderr(sink):
             result = main()
         print(json.dumps(result, ensure_ascii=False))

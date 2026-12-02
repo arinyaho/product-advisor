@@ -11,6 +11,7 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from company_context import private_textbooks as private
+from company_context.test_native import SyntheticModels
 
 
 def cli(root, command, payload=None):
@@ -69,6 +70,54 @@ def test_public_endpoint_rejected():
             pass
         else:
             raise AssertionError('Public model address accepted')
+
+
+def test_private_build_suppresses_native_diagnostics(tmp_path):
+    settings = private.DEFAULT | {'chat_model': 'chat', 'embedding_model': 'embed', 'dimensions': 4}
+    assert cli(tmp_path, 'settings', settings).returncode == 0
+    assert cli(tmp_path, 'upload', {
+        'filename': 'book.pdf', 'title': 'Textbook', 'content': base64.b64encode(synthetic_pdf()).decode(),
+    }).returncode == 0
+    result = subprocess.run(
+        [sys.executable, '-c', """
+import logging
+import runpy
+from company_context import context
+
+async def fail(*args):
+    logging.getLogger('lightrag').error('Private diagnostic')
+    raise RuntimeError
+
+context.build = fail
+runpy.run_module('company_context.private_textbooks', run_name='__main__')
+""", '--root', str(tmp_path), 'build'],
+        text=True, capture_output=True,
+    )
+    assert json.loads(result.stdout) == {'error': 'model_or_index_failed'}
+    # The native logger captures stderr on import, before the CLI redirects it.
+    assert 'Private diagnostic' not in result.stderr
+
+
+def test_build_with_short_first_page_publishes_and_preserves_citations(tmp_path, monkeypatch):
+    settings = private.DEFAULT | {'chat_model': 'chat', 'embedding_model': 'embed', 'dimensions': 4}
+    assert cli(tmp_path, 'settings', settings).returncode == 0
+    data = synthetic_pdf()
+    assert cli(tmp_path, 'upload', {
+        'filename': 'book.pdf', 'title': 'Textbook', 'content': base64.b64encode(data).decode(),
+    }).returncode == 0
+    monkeypatch.setattr(private, 'textbook_pages', lambda *_: iter([
+        ('1', None), ('A pilot tests customer willingness to pay.', None),
+    ]))
+    monkeypatch.setattr(private.context.Models, 'extract', SyntheticModels.extract)
+    monkeypatch.setattr(private.context.Models, 'embed', SyntheticModels.embed)
+
+    async def exercise():
+        built = await private.build(tmp_path)
+        found = await private.search(tmp_path, {'query': 'pilot', 'mode': 'naive'})
+        assert found['retrieval']['index_version'] == built['active_version']
+        assert {row['location']['pdf_page'] for row in found['results']} == {1, 2}
+
+    asyncio.run(exercise())
 
 
 def test_epub_local_text_and_duplicate(tmp_path):
