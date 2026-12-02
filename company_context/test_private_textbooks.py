@@ -74,6 +74,14 @@ def test_edit_existing_book_title_and_optional_doi_preserves_source(tmp_path):
     assert private.status(tmp_path)["books"] == [book]
     cleared = cli(tmp_path, "edit-book", {"id": old["id"], "doi": ""})
     assert json.loads(cleared.stdout)["books"][0] == old | {"title": "Revised title"}
+    authors = ["Ada Lovelace", "Research Group, Inc."]
+    result = cli(tmp_path, "edit-book", {"id": old["id"], "authors": authors})
+    assert result.returncode == 0
+    book = json.loads(result.stdout)["books"][0]
+    assert book["authors"] == authors
+    assert private.records(tmp_path, [book])["records"][0]["authors"] == authors
+    revised = cli(tmp_path, "edit-book", {"id": old["id"], "title": "Retitled book"})
+    assert json.loads(revised.stdout)["books"][0]["authors"] == authors
 
 
 def test_settings_and_upload_never_return_credentials(tmp_path):

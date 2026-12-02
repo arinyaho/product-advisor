@@ -278,7 +278,7 @@ def textbook_title(filename, data):
 
 def edit_book(root, request):
     title, doi = request.get("title"), request.get("doi", "")
-    if ("title" not in request and "doi" not in request) or not isinstance(doi, str):
+    if not ({"title", "doi", "authors"} & request.keys()) or not isinstance(doi, str):
         raise ValueError("Invalid textbook metadata")
     if "title" in request and (not isinstance(title, str) or not title.strip() or len(title) > 512):
         raise ValueError("Invalid textbook metadata")
@@ -289,6 +289,11 @@ def edit_book(root, request):
         doi = re.sub(r"^doi:\s*", "", doi, flags=re.IGNORECASE)
     if doi and (len(doi) > 512 or not re.fullmatch(r"10\.\d{4,9}/[^\s\x00-\x1f\x7f]+", doi)):
         raise ValueError("Invalid DOI")
+    authors = request.get("authors", [])
+    if not isinstance(authors, list) or len(authors) > 100 or any(
+        not isinstance(author, str) or len(author) > 512 for author in authors
+    ):
+        raise ValueError("Invalid authors")
 
     books = read(root / "books.json", [])
     for book in books:
@@ -300,6 +305,8 @@ def edit_book(root, request):
                     book["doi"] = doi
                 else:
                     book.pop("doi", None)
+            if "authors" in request:
+                book["authors"] = [author.strip() for author in authors if author.strip()]
             write(root / "books.json", books)
             return status(root)
     raise ValueError("Unknown textbook")
@@ -331,6 +338,7 @@ def records(root, books):
                     "pdf_page": number if section is None else None,
                     "section": section,
                     **({"doi": book["doi"]} if book.get("doi") else {}),
+                    **({"authors": book["authors"]} if book.get("authors") else {}),
                 })
     if not rows:
         raise ValueError('No extractable textbook text')
