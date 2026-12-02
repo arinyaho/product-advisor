@@ -61,6 +61,21 @@ def test_epub_upload_without_title_uses_package_metadata(tmp_path):
     assert json.loads(result.stdout)["books"][0]["title"] == "EPUB title"
 
 
+def test_edit_existing_book_title_and_optional_doi_preserves_source(tmp_path):
+    uploaded = cli(tmp_path, "upload", {"filename": "book.pdf", "content": base64.b64encode(synthetic_pdf()).decode()})
+    old = json.loads(uploaded.stdout)["books"][0]
+    result = cli(tmp_path, "edit-book", {"id": old["id"], "title": "Revised title", "doi": "https://doi.org/10.1234/example"})
+    assert result.returncode == 0
+    book = json.loads(result.stdout)["books"][0]
+    assert book == old | {"title": "Revised title", "doi": "10.1234/example"}
+    assert private.records(tmp_path, [book])["records"][0]["doi"] == "10.1234/example"
+    invalid = cli(tmp_path, "edit-book", {"id": old["id"], "title": "Invalid", "doi": "not-a-doi"})
+    assert invalid.returncode != 0
+    assert private.status(tmp_path)["books"] == [book]
+    cleared = cli(tmp_path, "edit-book", {"id": old["id"], "doi": ""})
+    assert json.loads(cleared.stdout)["books"][0] == old | {"title": "Revised title"}
+
+
 def test_settings_and_upload_never_return_credentials(tmp_path):
     settings = {'chat_url': 'http://127.0.0.1:11434/v1', 'embedding_url': 'http://127.0.0.1:11434/v1', 'chat_model': 'chat', 'embedding_model': 'embed', 'dimensions': 3, 'chat_key': 'synthetic-secret'}
     result = cli(tmp_path, 'settings', settings)

@@ -11,10 +11,11 @@ import hashlib
 import shutil
 import zipfile
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from uuid import uuid4
 from xml.etree import ElementTree
@@ -29,7 +30,7 @@ LIMIT = 20 * 1024 * 1024
 LOCAL_OLLAMA = "http://127.0.0.1:11434/v1"
 OPENROUTER = "https://openrouter.ai/api/v1"
 MODEL_ROLES = ("chat", "embedding", "embedding_backup")
-COMMANDS = ("status", "settings", "upload", "build", "search", "test-connection")
+COMMANDS = ("status", "settings", "upload", "edit-book", "build", "search", "test-connection")
 DEFAULT = {
     "chat_url": LOCAL_OLLAMA, "embedding_url": LOCAL_OLLAMA,
     "chat_model": "", "embedding_model": "", "dimensions": 0,
@@ -275,6 +276,35 @@ def textbook_title(filename, data):
     return normalized[:512] or Path(filename).stem.strip() or filename
 
 
+def edit_book(root, request):
+    title, doi = request.get("title"), request.get("doi", "")
+    if ("title" not in request and "doi" not in request) or not isinstance(doi, str):
+        raise ValueError("Invalid textbook metadata")
+    if "title" in request and (not isinstance(title, str) or not title.strip() or len(title) > 512):
+        raise ValueError("Invalid textbook metadata")
+    doi = doi.strip()
+    if prefix := re.match(r"https?://(?:dx\.)?doi\.org/", doi, re.IGNORECASE):
+        doi = unquote(doi[prefix.end():])
+    else:
+        doi = re.sub(r"^doi:\s*", "", doi, flags=re.IGNORECASE)
+    if doi and (len(doi) > 512 or not re.fullmatch(r"10\.\d{4,9}/[^\s\x00-\x1f\x7f]+", doi)):
+        raise ValueError("Invalid DOI")
+
+    books = read(root / "books.json", [])
+    for book in books:
+        if book["id"] == request.get("id"):
+            if title is not None:
+                book["title"] = title.strip()
+            if "doi" in request:
+                if doi:
+                    book["doi"] = doi
+                else:
+                    book.pop("doi", None)
+            write(root / "books.json", books)
+            return status(root)
+    raise ValueError("Unknown textbook")
+
+
 def records(root, books):
     rows = []
     now = datetime.now(timezone.utc).isoformat()
@@ -300,6 +330,7 @@ def records(root, books):
                     "occurred_at": None,
                     "pdf_page": number if section is None else None,
                     "section": section,
+                    **({"doi": book["doi"]} if book.get("doi") else {}),
                 })
     if not rows:
         raise ValueError('No extractable textbook text')
@@ -377,16 +408,18 @@ def main():
     for name in ('uploads', 'generations'):
         (root / name).mkdir(mode=0o700, exist_ok=True)
     lock = None
-    if args.command in ('settings', 'upload', 'build'):
+    if args.command in ("settings", "upload", "edit-book", "build"):
         lock = open(root / 'operation.lock', 'a')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    request = json.load(sys.stdin) if args.command in ("settings", "upload", "search", "test-connection") else {}
+    request = json.load(sys.stdin) if args.command in ("settings", "upload", "edit-book", "search", "test-connection") else {}
     if not isinstance(request, dict):
         raise ValueError('Expected an object')
     if args.command == 'status':
         return status(root)
     if args.command == "test-connection":
         return asyncio.run(test_connection(root, request))
+    if args.command == "edit-book":
+        return edit_book(root, request)
     if args.command == 'settings':
         settings = read(root / 'settings.json', defaults()).copy()
         previous_urls = {kind: settings.get(kind + "_url", "") for kind in MODEL_ROLES}
@@ -471,6 +504,8 @@ if __name__ == '__main__':
             code = 'duplicate_book'
         elif command == 'upload':
             code = 'invalid_book'
+        elif command == "edit-book":
+            code = "invalid_book_metadata"
         elif command == 'settings':
             code = 'invalid_settings'
         elif command == "test-connection":
