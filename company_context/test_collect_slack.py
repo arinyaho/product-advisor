@@ -115,3 +115,87 @@ def test_unchanged_thread_reuse_expires_and_deleted_threads_do_not_survive(tmp_p
     assert set(deleted.execute("SELECT ts FROM messages")) == {("12",)}
     for db in (first, second, audited, deleted):
         db.close()
+
+
+def test_resumes_saved_history_and_reply_pages_after_reopening_database(tmp_path):
+    class PagedAPI(API):
+        def get(self, method, **params):
+            if method == "conversations.info":
+                return super().get(method, **params)
+            self.calls.append((method, params))
+            cursor = params["cursor"]
+            assert not params.get("ts") or params["ts"] == "5"
+            pages = {
+                ("conversations.history", ""): ([{"ts": "12"}], "history-page-2"),
+                ("conversations.history", "history-page-2"): ([{"ts": "5", "reply_count": 2, "latest_reply": "16"}], None),
+                ("conversations.replies", ""): ([{"ts": "15", "thread_ts": "5"}], "reply-page-2"),
+                ("conversations.replies", "reply-page-2"): ([{"ts": "16", "thread_ts": "5"}], None),
+            }
+            if cursor == self.interrupt_at:
+                raise RuntimeError("interrupted")
+            messages, following = pages[method, cursor]
+            return {"messages": messages, "response_metadata": {"next_cursor": following}}
+
+    path = tmp_path / "capture.sqlite"
+    api = PagedAPI()
+    db = open_store(path, 10, 20)
+    with db:
+        db.execute("INSERT INTO channels(id,info) VALUES (?,?)", ("C001", json.dumps(channel())))
+    api.interrupt_at = "history-page-2"
+    with pytest.raises(RuntimeError, match="interrupted"):
+        collect_channel(api, db, "C001", 10, 20)
+    assert db.execute("SELECT cursor,history_done FROM channels").fetchone() == ("history-page-2", 0)
+    assert set(db.execute("SELECT ts FROM messages")) == {("12",)}
+    db.close()
+
+    api.calls.clear()
+    api.interrupt_at = "reply-page-2"
+    db = open_store(path, 10, 20)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        collect_channel(api, db, "C001", 10, 20)
+    assert [(method, params.get("cursor")) for method, params in api.calls] == [
+        ("conversations.info", None),
+        ("conversations.history", "history-page-2"),
+        ("conversations.replies", ""),
+        ("conversations.replies", "reply-page-2"),
+    ]
+    assert db.execute("SELECT cursor,history_done FROM channels").fetchone() == ("", 1)
+    assert db.execute("SELECT ts,cursor,done FROM threads").fetchone() == ("5", "reply-page-2", 0)
+    assert set(db.execute("SELECT ts FROM messages")) == {("12",), ("15",)}
+    db.close()
+
+    api.calls.clear()
+    api.interrupt_at = None
+    db = open_store(path, 10, 20)
+    collect_channel(api, db, "C001", 10, 20)
+    assert [(method, params.get("cursor")) for method, params in api.calls] == [
+        ("conversations.info", None),
+        ("conversations.replies", "reply-page-2"),
+    ]
+    assert set(db.execute("SELECT ts FROM messages")) == {("12",), ("15",), ("16",)}
+    assert db.execute("SELECT ts,cursor,done,audited_at FROM threads").fetchone() == ("5", "", 1, 20)
+    assert db.execute("SELECT done FROM channels").fetchone() == (1,)
+    db.close()
+
+
+def test_cursor_cycle_does_not_commit_the_repeated_page(tmp_path):
+    class CyclicAPI(API):
+        def get(self, method, **params):
+            if method == "conversations.info":
+                return super().get(method, **params)
+            assert method == "conversations.history"
+            cursor = params["cursor"]
+            if (method, params) in self.calls:
+                pytest.fail("A cursor cycle replayed an already committed page")
+            self.calls.append((method, params))
+            timestamp, following = {"": ("12", "first"), "first": ("13", "second"), "second": ("14", "first")}[cursor]
+            return {"messages": [{"ts": timestamp}], "response_metadata": {"next_cursor": following}}
+
+    db = open_store(tmp_path / "capture.sqlite", 10, 20)
+    with db:
+        db.execute("INSERT INTO channels(id,info) VALUES (?,?)", ("C001", json.dumps(channel())))
+    with pytest.raises(RuntimeError, match="pagination did not advance"):
+        collect_channel(CyclicAPI(), db, "C001", 10, 20)
+    assert db.execute("SELECT cursor,history_done FROM channels").fetchone() == ("second", 0)
+    assert set(db.execute("SELECT ts FROM messages")) == {("12",), ("13",)}
+    db.close()
