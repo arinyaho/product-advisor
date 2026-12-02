@@ -2,17 +2,21 @@
 import argparse
 import asyncio
 import base64
-from contextlib import redirect_stderr, redirect_stdout
+from codecs import BOM_UTF16_BE, BOM_UTF16_LE
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
 import io
 import ipaddress
 import hashlib
+import logging
 import shutil
 import stat
 import zipfile
 from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit
+import posixpath
+import xml.etree.ElementTree as ET
 import json
 import os
 from pathlib import Path
@@ -28,6 +32,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from company_context import context
 
 LIMIT = 20 * 1024 * 1024
+MAX_BOOK_CHARACTERS = 50_000_000
+RECORD_CHARACTERS = 1_900_000
+EPUB_MIMETYPE = b"application/epub+zip"
 LOCAL_OLLAMA = "http://127.0.0.1:11434/v1"
 OPENROUTER = "https://openrouter.ai/api/v1"
 MODEL_ROLES = ("chat", "embedding", "embedding_backup")
@@ -45,12 +52,15 @@ OPENROUTER_DEFAULT = {
 
 def write(path, value):
     temp = path.with_name('.' + path.name + '-' + uuid4().hex)
-    with open(temp, 'w', encoding='utf-8') as stream:
-        os.chmod(temp, 0o600)
-        json.dump(value, stream, ensure_ascii=False)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temp, path)
+    try:
+        with open(temp, 'w', encoding='utf-8') as stream:
+            os.chmod(temp, 0o600)
+            json.dump(value, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def read(path, default):
@@ -123,7 +133,9 @@ def status(root):
     public.update({kind + "_key_set": bool(settings.get(kind + "_key")) for kind in MODEL_ROLES})
     version = read(root / "active.json", {}).get("version")
     membership = active_membership(root, version) if version is not None else set()
-    books = [{**book, "indexed": book.get("id") in membership if membership is not None else None}
+    internal = {"index_records", "index_characters", "epub_index_version", "epub_package_validated"}
+    books = [{**{key: value for key, value in book.items() if key not in internal},
+              "indexed": book.get("id") in membership if membership is not None else None}
              for book in read(root / "books.json", [])]
     return {
         "books": books, "settings": public,
@@ -156,24 +168,53 @@ def model_config(settings, directory):
 
 
 class TextExtractor(HTMLParser):
+    block_tags = {
+        'title', 'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li',
+        'article', 'section', 'blockquote', 'pre', 'td', 'th',
+    }
+
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts = []
         self.hidden = 0
+        self.in_head = False
+        self.has_body_text = False
 
     def handle_starttag(self, tag, attrs):
-        if tag.lower() in ('script', 'style'):
+        tag = tag.rsplit(':', 1)[-1]
+        if tag in ('script', 'style'):
             self.hidden += 1
+        elif self.hidden:
+            return
+        elif tag == 'head':
+            self.in_head = True
+        elif tag == 'br':
+            self.parts.append('\n')
+        elif tag in self.block_tags:
+            self.end_line()
 
     def handle_endtag(self, tag):
-        if tag.lower() in ('script', 'style') and self.hidden:
+        tag = tag.rsplit(':', 1)[-1]
+        if tag in ('script', 'style') and self.hidden:
             self.hidden -= 1
-        if tag.lower() in ('p', 'div', 'h1', 'h2', 'li', 'br'):
+        elif tag == 'head' and not self.hidden:
+            self.in_head = False
+        elif not self.hidden and tag in self.block_tags:
+            self.end_line()
+
+    def end_line(self):
+        if self.parts and not self.parts[-1].endswith('\n'):
             self.parts.append('\n')
+
+    def unknown_decl(self, data):
+        if data.startswith('CDATA['):
+            self.handle_data(data[6:])
 
     def handle_data(self, data):
         if not self.hidden:
             self.parts.append(data)
+            if not self.in_head and data.strip():
+                self.has_body_text = True
 
 
 class TextbookModels(context.Models):
@@ -264,21 +305,128 @@ async def test_connection(root, request):
     return {"ok": True, "role": role, "dimensions": int(result.shape[1])}
 
 
-def textbook_pages(filename, data):
+def epub_path(base, reference):
+    uri = urlsplit(reference)
+    path = unquote(uri.path, errors="strict")
+    if uri.scheme or uri.netloc or uri.query or uri.fragment or not path or path.startswith('/') or "\\" in path or "\x00" in path:
+        raise ValueError("Invalid EPUB reference")
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(base), path))
+    if resolved == '..' or resolved.startswith('../'):
+        raise ValueError("Invalid EPUB reference")
+    return resolved
+
+
+def epub_spine(archive, names):
+    ns = {
+        'c': 'urn:oasis:names:tc:opendocument:xmlns:container',
+        'o': 'http://www.idpf.org/2007/opf',
+    }
+    if archive.getinfo('META-INF/container.xml').file_size > 256 * 1024:
+        raise ValueError('EPUB metadata exceeds the size limit')
+    container = ET.fromstring(archive.read('META-INF/container.xml'))
+    rootfile = container.find('./c:rootfiles/c:rootfile[@media-type="application/oebps-package+xml"]', ns)
+    if container.tag != f"{{{ns['c']}}}container" or rootfile is None:
+        raise ValueError("Missing EPUB package")
+    package_path = epub_path('', rootfile.attrib['full-path'])
+    if archive.getinfo(package_path).file_size > 256 * 1024:
+        raise ValueError('EPUB metadata exceeds the size limit')
+    package = ET.fromstring(archive.read(package_path))
+    manifest = package.find('o:manifest', ns)
+    spine = package.find('o:spine', ns)
+    if package.tag != f"{{{ns['o']}}}package" or manifest is None or spine is None:
+        raise ValueError("Invalid EPUB package")
+    items = {}
+    for item in manifest.findall('o:item', ns):
+        ident = item.attrib['id']
+        if ident in items:
+            raise ValueError("Duplicate EPUB manifest ID")
+        items[ident] = item
+    selected = []
+    for ref in spine.findall('o:itemref', ns):
+        item = items[ref.attrib['idref']]
+        media = item.attrib['media-type']
+        if 'nav' not in item.get('properties', '').split() and media in ('application/xhtml+xml', 'image/svg+xml'):
+            path = epub_path(package_path, item.attrib['href'])
+            if path not in names:
+                raise ValueError("Missing EPUB spine member")
+            selected.append((path, media))
+    return selected
+
+
+def epub_entry_pages(archive, entries, include_metadata_only=False):
+    total = 0
+    for path, media in entries:
+        total += archive.getinfo(path).file_size
+        if total > 80 * 1024 * 1024:
+            raise ValueError('EPUB exceeds extraction limits')
+        content = archive.read(path)
+        if media == 'image/svg+xml':
+            svg = ET.fromstring(content)
+
+            def visible(node):
+                if node.tag.rsplit('}', 1)[-1] in ('script', 'style', 'title', 'desc', 'defs'):
+                    return ''
+                return (node.text or '') + ''.join(visible(child) + (child.tail or '') for child in node)
+
+            def text_runs(node):
+                tag = node.tag.rsplit('}', 1)[-1]
+                if tag in ('script', 'style', 'title', 'desc', 'defs'):
+                    return
+                if tag == 'text':
+                    yield visible(node)
+                    return
+                for child in node:
+                    yield from text_runs(child)
+
+            text = '\n'.join(text_runs(svg))
+        else:
+            parser = TextExtractor()
+            encoding = 'utf-16' if content.startswith((BOM_UTF16_BE, BOM_UTF16_LE)) else 'utf-8-sig'
+            parser.feed(content.decode(encoding, errors='replace'))
+            parser.close()
+            text = ''.join(parser.parts) if parser.has_body_text or include_metadata_only else ''
+        yield text, path
+
+
+def epub_pages(data, legacy=False):
+    data = io.BytesIO(data) if isinstance(data, bytes) else data
     data.seek(0)
-    from pypdf import PdfReader
+    with zipfile.ZipFile(data) as archive:
+        entries = archive.infolist()
+        if len(entries) > 10_000:
+            raise ValueError("EPUB exceeds extraction limits")
+        names = {row.filename for row in entries}
+        if len(names) != len(entries):
+            raise ValueError("Duplicate EPUB member")
+        if not legacy:
+            mime = archive.getinfo('mimetype')
+            if (mime.header_offset != 0 or mime.compress_type != zipfile.ZIP_STORED
+                    or mime.file_size != len(EPUB_MIMETYPE) or archive.read(mime) != EPUB_MIMETYPE):
+                raise ValueError("Invalid EPUB media type")
+            yield from epub_entry_pages(archive, epub_spine(archive, names))
+            return
+        try:
+            pages = list(epub_entry_pages(archive, epub_spine(archive, names)))
+        except (ET.ParseError, KeyError, ValueError):
+            pages = []
+        if any(text.strip() for text, _ in pages):
+            yield from pages
+            return
+        html_entries = (
+            (entry.filename, 'application/xhtml+xml') for entry in entries
+            if entry.filename.lower().endswith(('.xhtml', '.html', '.htm'))
+        )
+        yield from epub_entry_pages(archive, html_entries, include_metadata_only=True)
+
+
+def textbook_pages(filename, data, legacy=False):
     if filename.endswith(".epub"):
-        with zipfile.ZipFile(data) as archive:
-            entries = archive.infolist()
-            chapters = [entry for entry in entries if entry.filename.lower().endswith((".xhtml", ".html", ".htm"))]
-            if len(entries) > 10_000 or sum(entry.file_size for entry in chapters) > 80 * 1024 * 1024:
-                raise ValueError("EPUB exceeds extraction limits")
-            for entry in chapters:
-                parser = TextExtractor()
-                parser.feed(archive.read(entry).decode("utf-8", errors="replace"))
-                parser.close()
-                yield "".join(parser.parts), entry.filename
+        yield from epub_pages(data, legacy=legacy)
     else:
+        from pypdf import PdfReader
+
+        data = io.BytesIO(data) if isinstance(data, bytes) else data
+        data.seek(0)
         pdf = PdfReader(data)
         if pdf.is_encrypted:
             raise ValueError("Encrypted PDF")
@@ -379,38 +527,80 @@ def edit_book(root, request):
     raise ValueError("Unknown textbook")
 
 
+def textbook_parts(filename, data, legacy=False):
+    pages = textbook_pages(filename.lower(), data, legacy=legacy)
+    for number, (text, section) in enumerate(pages, 1):
+        for part, start in enumerate(range(0, len(text), RECORD_CHARACTERS)):
+            passage = text[start:start + RECORD_CHARACTERS]
+            if passage.strip():
+                yield number, section, part, passage
+
+
+def book_path(root, book):
+    return root / 'uploads' / (book['id'] + Path(book['filename']).suffix.lower())
+
+
+@contextmanager
+def read_original(root, book):
+    with book_path(root, book).open('rb') as data:
+        if hashlib.file_digest(data, 'sha256').hexdigest() != book['sha256']:
+            raise ValueError("Textbook differs from its registered original")
+        data.seek(0)
+        yield data
+
+
+def index_size(filename, data, legacy=False):
+    count = characters = 0
+    for _, _, _, passage in textbook_parts(filename, data, legacy=legacy):
+        count += 1
+        characters += len(passage)
+    return {"index_records": count, "index_characters": characters}
+
+
 def records(root, books):
     rows = []
     now = datetime.now(timezone.utc).isoformat()
     for book in books:
-        path = root / 'uploads' / (book['id'] + Path(book['filename']).suffix.lower())
-        with path.open("rb") as data:
-            if hashlib.file_digest(data, "sha256").hexdigest() != book["sha256"]:
-                raise ValueError("Textbook differs from its registered original")
-            for number, (text, section) in enumerate(textbook_pages(path.name, data), 1):
-                if not text.strip():
-                    continue
-                for part, start in enumerate(range(0, len(text), 1_900_000)):
-                    rows.append({
-                        "source_id": f"{book['id']}:{number}:{part}",
-                        "source_type": "docs",
-                        "url": f"https://private.invalid/textbooks/{book['id']}/page/{number}",
-                        "title": book["title"],
-                        "text": text[start:start + 1_900_000],
-                        "author": None,
-                        "record_kind": "source",
-                        "collected_at": now,
-                        "updated_at": None,
-                        "occurred_at": None,
-                        "pdf_page": number if section is None else None,
-                        "section": section,
-                        **({"doi": book["doi"]} if book.get("doi") else {}),
-                        **({"isbn": book["isbn"]} if book.get("isbn") else {}),
-                        **({"authors": book["authors"]} if book.get("authors") else {}),
-                    })
+        with read_original(root, book) as data:
+            parts = textbook_parts(book['filename'], data, legacy=not book.get('epub_package_validated'))
+            for number, section, part, passage in parts:
+                rows.append({
+                    "source_id": f"{book['id']}:{number}:{part}",
+                    "source_type": "docs",
+                    "url": f"https://private.invalid/textbooks/{book['id']}/page/{number}",
+                    "title": book["title"],
+                    "text": passage,
+                    "author": None,
+                    "record_kind": "source",
+                    "collected_at": now,
+                    "updated_at": None,
+                    "occurred_at": None,
+                    "pdf_page": number if section is None else None,
+                    "section": section,
+                    **({"doi": book["doi"]} if book.get("doi") else {}),
+                    **({"isbn": book["isbn"]} if book.get("isbn") else {}),
+                    **({"authors": book["authors"]} if book.get("authors") else {}),
+                })
     if not rows:
         raise ValueError('No extractable textbook text')
     return {'principal': 'private-textbook-owner', 'records': rows}
+
+
+async def verify_textbook_retrieval(corpus, rag, rows):
+    probes = []
+    for row in rows:
+        candidate = " ".join(row["text"].split())[:160].strip()
+        if len(candidate) >= 3 and any(char.isalnum() for char in candidate) and candidate not in probes:
+            probes.append(candidate)
+            if len(probes) == 3:
+                break
+    for probe in probes or ["Textbook " + rows[0]["title"]]:
+        result = await context.search(corpus, rag, probe, "mix", 3)
+        if result["retrieval"]["status"] != "ready":
+            break
+        if result["results"]:
+            return
+    raise RuntimeError("Completed index did not return textbook evidence")
 
 
 async def build(root):
@@ -422,6 +612,7 @@ async def build(root):
     version = uuid4().hex
     generation = root / 'generations' / version
     generation.mkdir(mode=0o700)
+    publishing = False
     try:
         config = model_config(settings, generation)
         budget = 5.0 if OPENROUTER in (config["chat_url"], config["embedding_url"]) else 100000
@@ -429,20 +620,18 @@ async def build(root):
         await context.build(snapshot, generation / 'index', models)
         corpus, rag = await context.open_index(generation / 'index', TextbookModels(config))
         try:
-            first = snapshot["records"][0]
-            probe = " ".join(first["text"].split())[:160] or first["title"]
-            result = await context.search(corpus, rag, probe, "mix", 3)
-            if result["retrieval"]["status"] != "ready" or not result["results"]:
-                raise RuntimeError("Completed index did not return textbook evidence")
+            await verify_textbook_retrieval(corpus, rag, snapshot["records"])
         finally:
             await context.close_engine(rag)
         if key_file := config.pop("chat_key_file", None):
             Path(key_file).unlink()
         write(generation / 'config.json', config)
         write(generation / 'membership.json', {'version': version, 'book_ids': membership_from_snapshot(snapshot)})
+        publishing = True
         write(root / 'active.json', {'version': version})
-    except Exception:
-        shutil.rmtree(generation)
+    except (Exception, asyncio.CancelledError, KeyboardInterrupt):
+        if not publishing or read(root / 'active.json', {}).get('version') != version:
+            shutil.rmtree(generation)
         raise
     return status(root)
 
@@ -536,10 +725,12 @@ def main():
                 or Path(filename).name != filename or len(filename) > 255
                 or not isinstance(title, str) or len(title) > 512):
             raise ValueError("Invalid textbook metadata")
+        filename.encode("utf-8")
+        title.encode("utf-8")
         identity = uuid4().hex
         path = root / 'uploads' / (identity + Path(filename).suffix.lower())
         directory = None
-        moved = False
+        moved = committing = False
         try:
             if "transfer" in request:
                 transfer = request["transfer"]
@@ -548,7 +739,8 @@ def main():
                 directory = os.open(root / '.bizmap-incoming', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 fd = os.open(transfer, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
                 data = os.fdopen(fd, 'rb')
-                if not stat.S_ISREG(os.fstat(data.fileno()).st_mode):
+                original = os.fstat(data.fileno())
+                if not stat.S_ISREG(original.st_mode):
                     data.close()
                     raise ValueError("Invalid transfer")
             else:
@@ -559,43 +751,53 @@ def main():
                 if len(content) > LIMIT:
                     raise ValueError("Invalid textbook size")
                 data = io.BytesIO(content)
-            with data:
-                digest = hashlib.file_digest(data, 'sha256').hexdigest()
+            data.seek(0)
+            if filename.lower().endswith('.pdf') and data.read(5) != b'%PDF-':
+                raise ValueError("Invalid textbook format")
+            size = index_size(filename, data)
+            if not 0 < size['index_characters'] <= MAX_BOOK_CHARACTERS:
+                raise ValueError("Textbook must contain extractable text within the size limit")
+            books = read(root / 'books.json', [])
+            data.seek(0)
+            digest = hashlib.file_digest(data, 'sha256').hexdigest()
+            if any(book.get('sha256') == digest for book in books):
+                raise FileExistsError("Duplicate textbook")
+            for book in books:
+                if ('index_records' not in book or 'index_characters' not in book
+                        or (book['filename'].lower().endswith('.epub') and book.get('epub_index_version') != 1)):
+                    with read_original(root, book) as original_data:
+                        book.update(index_size(book['filename'], original_data, legacy=not book.get('epub_package_validated')))
+                    if book['filename'].lower().endswith('.epub'):
+                        book['epub_index_version'] = 1
+            if (size['index_records'] + sum(book['index_records'] for book in books) > context.MAX_SNAPSHOT_RECORDS
+                    or size['index_characters'] + sum(book['index_characters'] for book in books) > context.MAX_SNAPSHOT_CHARACTERS):
+                raise ValueError("Textbook catalog exceeds the index size limits")
+            title = title.strip() or textbook_title(filename, data)
+            book = {'id': identity, 'title': title, 'filename': filename, 'sha256': digest, **size}
+            if filename.lower().endswith('.epub'):
+                book.update(epub_index_version=1, epub_package_validated=True)
+            if directory is not None:
+                os.rename(transfer, path, src_dir_fd=directory)
+                moved = True
+                final = path.stat(follow_symlinks=False)
                 data.seek(0)
-                format_matches = (data.read(5) == b"%PDF-" if filename.lower().endswith(".pdf")
-                                  else zipfile.is_zipfile(data))
-                if not format_matches:
-                    raise ValueError("Invalid textbook format")
-                text_size = 0
-                for text, _ in textbook_pages(filename.lower(), data):
-                    if text.strip():
-                        text_size += len(text)
-                    if text_size > 50_000_000:
-                        raise ValueError("Textbook must contain extractable text within the size limit")
-                if not text_size:
-                    raise ValueError("Textbook must contain extractable text within the size limit")
-                books = read(root / 'books.json', [])
-                if any(book.get("sha256") == digest for book in books):
-                    raise FileExistsError("Duplicate textbook")
-                title = title.strip() or textbook_title(filename, data)
-                if directory is not None:
-                    original = os.fstat(data.fileno())
-                    os.rename(transfer, path, src_dir_fd=directory)
+                final_digest = hashlib.file_digest(data, 'sha256').hexdigest()
+                if (original.st_dev, original.st_ino, original.st_size, original.st_mtime_ns) != (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns) or final_digest != digest:
+                    raise ValueError("Transfer changed during upload")
+            else:
+                with path.open('xb') as output:
                     moved = True
-                    final = path.stat(follow_symlinks=False)
-                    if (original.st_dev, original.st_ino) != (final.st_dev, final.st_ino):
-                        raise ValueError("Transfer changed during upload")
-                else:
-                    with path.open('xb') as output:
-                        moved = True
-                        output.write(content)
-            books.append({"id": identity, "title": title, "filename": filename, "sha256": digest})
+                    output.write(content)
+            books.append(book)
+            committing = True
             write(root / 'books.json', books)
-        except Exception:
-            if moved:
+        except (Exception, KeyboardInterrupt):
+            if not committing or not any(row['id'] == identity for row in read(root / 'books.json', [])):
                 path.unlink(missing_ok=True)
             raise
         finally:
+            if 'data' in locals() and hasattr(data, 'close'):
+                data.close()
             if directory is not None:
                 os.close(directory)
         return status(root)
@@ -606,10 +808,14 @@ def main():
 
 if __name__ == '__main__':
     try:
-        # Libraries can print model content or diagnostics; do not expose either.
+        # Existing logging handlers may hold the original output streams.
+        logging.disable(logging.CRITICAL)
         with open(os.devnull, 'w') as sink, redirect_stdout(sink), redirect_stderr(sink):
             result = main()
         print(json.dumps(result, ensure_ascii=False))
+    except KeyboardInterrupt:
+        print(json.dumps({'error': 'cancelled'}))
+        sys.exit(130)
     except Exception as error:
         command = next((value for value in sys.argv[1:] if value in COMMANDS), "")
         if isinstance(error, BlockingIOError):
