@@ -41,10 +41,11 @@ def validate_root(root):
 
 
 async def search_worker(root, request):
-    process = await asyncio.create_subprocess_exec(
-        sys.executable, '-m', 'company_context.private_textbooks', '--root', str(root), 'search',
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-    )
+    with CancelScope(shield=True):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, '-m', 'company_context.private_textbooks', '--root', str(root), 'search',
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
     try:
         stdout, _ = await process.communicate(json.dumps(request).encode())
         if process.returncode:

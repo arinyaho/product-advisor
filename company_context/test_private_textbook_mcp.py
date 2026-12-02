@@ -110,9 +110,11 @@ def test_search_worker_times_out_and_discards_private_diagnostics(tmp_path, monk
         assert json.loads(ready['content'][0]['text'])['retrieval']['status'] == 'ready'
 
 
-def test_worker_cleanup_survives_request_cancellation(tmp_path, monkeypatch):
+@pytest.mark.parametrize('cancel_during_startup', [False, True])
+def test_worker_cleanup_survives_request_cancellation(tmp_path, monkeypatch, cancel_during_startup):
     async def cancel_search():
         started = anyio.Event()
+        finish_startup = anyio.Event()
 
         class Worker:
             returncode = None
@@ -132,6 +134,9 @@ def test_worker_cleanup_survives_request_cancellation(tmp_path, monkeypatch):
         worker = Worker()
 
         async def spawn(*args, **kwargs):
+            if cancel_during_startup:
+                started.set()
+                await finish_startup.wait()
             return worker
 
         monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
@@ -139,6 +144,7 @@ def test_worker_cleanup_survives_request_cancellation(tmp_path, monkeypatch):
             tasks.start_soon(server.search_worker, tmp_path, {'query': 'pricing'})
             await started.wait()
             tasks.cancel_scope.cancel()
+            finish_startup.set()
         assert worker.returncode == -9
 
     anyio.run(cancel_search)
