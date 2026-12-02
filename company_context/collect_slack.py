@@ -16,9 +16,7 @@ import httpx
 
 from company_context.context import validate_slack_source
 from company_context.server import token_from_file
-
-
-SECRET = re.compile(r"(?:xox[baprs]-[A-Za-z0-9-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:or-v1-)?[A-Za-z0-9_-]{24,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
+from company_context.slack_capture_core import (SECRET, history_params, replies_params, thread_candidate, page_cursor, IncompleteSlackCapture)
 
 
 def channel_allowed(info):
@@ -117,10 +115,10 @@ def save_messages(db, channel, messages, since, until):
 
 
 def next_cursor(page):
-    cursor = page.get("response_metadata", {}).get("next_cursor", "")
-    if page.get("has_more") and not cursor:
-        raise RuntimeError("Incomplete Slack pagination without a cursor")
-    return cursor
+    try:
+        return page_cursor(page)
+    except IncompleteSlackCapture as error:
+        raise RuntimeError(str(error)) from error
 
 
 def collect_channel(api, db, identity, since, until, previous=None, *, restarted=False):
@@ -134,7 +132,7 @@ def collect_channel(api, db, identity, since, until, previous=None, *, restarted
             break
         # Scan older parent metadata too: an old thread can contain replies inside the requested year.
         try:
-            page = api.get("conversations.history", channel=identity, latest=str(until), inclusive="true", limit=200, cursor=cursor)
+            page = api.get("conversations.history", **history_params(identity, until, cursor))
         except RuntimeError as error:
             if str(error) != "invalid_cursor" or not cursor or restarted:
                 raise
@@ -147,7 +145,7 @@ def collect_channel(api, db, identity, since, until, previous=None, *, restarted
         with db:
             save_messages(db, identity, page.get("messages", []), since, until)
             for message in page.get("messages", []):
-                if message.get("reply_count") and float(message.get("latest_reply") or until) >= since:
+                if thread_candidate(message, since, until):
                     revision = json.dumps([message.get("reply_count"), message.get("latest_reply")])
                     db.execute("INSERT OR IGNORE INTO threads(channel, ts, revision) VALUES (?, ?, ?)", (identity, message["ts"], revision))
                     prior = previous.execute("SELECT revision,audited_at FROM threads WHERE channel=? AND ts=? AND done=1", (identity, message["ts"])).fetchone() if previous else None
@@ -163,7 +161,7 @@ def collect_channel(api, db, identity, since, until, previous=None, *, restarted
             break
         ts, cursor = pending
         try:
-            page = api.get("conversations.replies", channel=identity, ts=ts, oldest=str(since), latest=str(until), inclusive="true", limit=200, cursor=cursor)
+            page = api.get("conversations.replies", **replies_params(identity, ts, since, until, cursor))
         except RuntimeError as error:
             if str(error) != "invalid_cursor" or not cursor or restarted:
                 raise
