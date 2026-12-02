@@ -26,12 +26,13 @@ def test_wire_auth_validation_and_current_version(tmp_path):
     async def search(path, request):
         version = json.loads((path / 'active.json').read_text())['version']
         return {'retrieval': {'status': 'ready', 'index_version': version}, 'results': []}
-    with patch.object(server.private_textbooks, 'search', search), TestClient(server.create_app(root, token)) as client:
+    with patch.object(server.private_textbooks, 'search', side_effect=search) as retrieval, TestClient(server.create_app(root, token)) as client:
         assert rpc(client, 'tools/list', token='wrong').status_code == 401
         tools = result(rpc(client, 'tools/list'))['result']['tools']
         assert [tool['name'] for tool in tools] == ['search_book']
-        params = {'name': 'search_book', 'arguments': {'query': 'pricing'}}
+        params = {'name': 'search_book', 'arguments': {'query': '  pricing  '}}
         first = result(rpc(client, 'tools/call', params))['result']
+        retrieval.assert_awaited_once_with(root, {'query': 'pricing', 'k': 5, 'mode': 'mix'})
         assert json.loads(first['content'][0]['text'])['retrieval']['index_version'] == 'first'
         (root / 'active.json').write_text('{"version":"second"}')
         second = result(rpc(client, 'tools/call', params))['result']
