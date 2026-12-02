@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import sys
 from uuid import uuid4
+from xml.etree import ElementTree
 
 import httpx
 
@@ -241,6 +242,39 @@ def textbook_pages(filename, data):
             yield page.extract_text() or "", None
 
 
+def epub_title(data):
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        def metadata_xml(name):
+            info = archive.getinfo(name)
+            if info.file_size > 256 * 1024:
+                raise ValueError("EPUB metadata exceeds the size limit")
+            return ElementTree.fromstring(archive.read(info))
+
+        container = metadata_xml("META-INF/container.xml")
+        package_path = container.find(".//{*}rootfile")
+        if package_path is None or not package_path.get("full-path"):
+            return ""
+        package = metadata_xml(package_path.get("full-path"))
+        title = package.find("./{*}metadata/{http://purl.org/dc/elements/1.1/}title")
+        return "".join(title.itertext()) if title is not None else ""
+
+
+def textbook_title(filename, data):
+    from pypdf import PdfReader
+    from pypdf.errors import PdfReadError
+
+    try:
+        if filename.lower().endswith(".epub"):
+            title = epub_title(data)
+        else:
+            metadata = PdfReader(io.BytesIO(data)).metadata
+            title = metadata.title if metadata else ""
+    except (KeyError, ValueError, ElementTree.ParseError, PdfReadError, zipfile.BadZipFile):
+        title = ""
+    normalized = " ".join(title.split()) if isinstance(title, str) else ""
+    return normalized[:512] or Path(filename).stem.strip() or filename
+
+
 def records(root, books):
     rows = []
     now = datetime.now(timezone.utc).isoformat()
@@ -387,10 +421,10 @@ def main():
         write(root / 'settings.json', settings)
         return status(root)
     if args.command == 'upload':
-        filename, title = request.get('filename'), request.get('title')
-        if (not isinstance(filename, str) or not filename.lower().endswith((".pdf", ".epub"))
+        filename, title = request.get("filename"), request.get("title", "")
+        if (not isinstance(filename, str) or Path(filename).suffix.lower() not in (".pdf", ".epub")
                 or Path(filename).name != filename or len(filename) > 255
-                or not isinstance(title, str) or not title.strip() or len(title) > 512):
+                or not isinstance(title, str) or len(title) > 512):
             raise ValueError("Invalid textbook metadata")
         encoded = request.get('content')
         if not isinstance(encoded, str) or len(encoded) > (LIMIT + 2) // 3 * 4:
@@ -407,10 +441,11 @@ def main():
         digest = hashlib.sha256(data).hexdigest()
         if any(book.get("sha256") == digest for book in books):
             raise FileExistsError("Duplicate textbook")
+        title = title.strip() or textbook_title(filename, data)
         identity = uuid4().hex
         path = root / 'uploads' / (identity + Path(filename).suffix.lower())
         path.write_bytes(data)
-        books.append({"id": identity, "title": title.strip(), "filename": filename, "sha256": digest})
+        books.append({"id": identity, "title": title, "filename": filename, "sha256": digest})
         try:
             write(root / 'books.json', books)
         except OSError:

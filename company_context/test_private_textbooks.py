@@ -19,8 +19,10 @@ def cli(root, command, payload=None):
     return subprocess.run([sys.executable, str(Path(private.__file__)), '--root', str(root), command], input=json.dumps(payload) if payload is not None else None, text=True, capture_output=True)
 
 
-def synthetic_pdf():
+def synthetic_pdf(title=None):
     writer = PdfWriter()
+    if title is not None:
+        writer.add_metadata({"/Title": title})
     page = writer.add_blank_page(width=612, height=792)
     n = NameObject
     page[n("/Resources")] = DictionaryObject({
@@ -35,6 +37,28 @@ def synthetic_pdf():
     buffer = io.BytesIO()
     writer.write(buffer)
     return buffer.getvalue()
+
+
+@pytest.mark.parametrize("embedded, filename, expected", [
+    ("  Test   textbook  ", "different.pdf", "Test textbook"),
+    (None, "파일 제목.pdf", "파일 제목"),
+])
+def test_pdf_upload_without_title_uses_metadata_or_filename(tmp_path, embedded, filename, expected):
+    result = cli(tmp_path, "upload", {"filename": filename, "content": base64.b64encode(synthetic_pdf(embedded)).decode()})
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["books"][0]["title"] == expected
+
+
+def test_epub_upload_without_title_uses_package_metadata(tmp_path):
+    import zipfile
+    content = io.BytesIO()
+    with zipfile.ZipFile(content, "w") as archive:
+        archive.writestr("META-INF/container.xml", '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/book.opf"/></rootfiles></container>')
+        archive.writestr("OEBPS/book.opf", '<package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>EPUB title</dc:title></metadata></package>')
+        archive.writestr("OEBPS/chapter.xhtml", "<p>Some synthetic text.</p>")
+    result = cli(tmp_path, "upload", {"filename": "different.epub", "content": base64.b64encode(content.getvalue()).decode()})
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["books"][0]["title"] == "EPUB title"
 
 
 def test_settings_and_upload_never_return_credentials(tmp_path):
@@ -166,9 +190,10 @@ def test_epub_local_text_and_duplicate(tmp_path):
     data = io.BytesIO()
     with zipfile.ZipFile(data, 'w') as archive:
         archive.writestr('chapter.xhtml', '<html><body><h1>Example</h1><p>Local text</p><script>hidden</script></body></html>')
-    request = {'filename': 'book.epub', 'title': 'Book', 'content': base64.b64encode(data.getvalue()).decode()}
+    request = {'filename': 'Book.epub', 'content': base64.b64encode(data.getvalue()).decode()}
     first = cli(tmp_path, 'upload', request)
     books = json.loads(first.stdout)['books']
+    assert books[0]["title"] == "Book"
     snapshot = private.records(tmp_path, books)
     assert 'Local text' in snapshot['records'][0]['text']
     assert 'hidden' not in snapshot['records'][0]['text']
