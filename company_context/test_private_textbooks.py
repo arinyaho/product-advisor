@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+import httpx
+import pytest
 
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
@@ -98,6 +100,41 @@ def test_endpoint_change_does_not_reuse_existing_credential(tmp_path):
         result = cli(tmp_path, "settings", private.OPENROUTER_DEFAULT)
         assert result.returncode == 0
         assert not json.loads(result.stdout)["settings"]["chat_key_set"]
+
+
+@pytest.mark.parametrize("primary_status, expect_backup", [(None, True), (429, True), (503, True), (401, False), (200, False)])
+def test_embedding_fallback_only_retries_transient_errors(tmp_path, primary_status, expect_backup):
+    with patch.dict("os.environ", {"PRODUCT_ADVISOR_MODEL_BASES": f"{private.LOCAL_OLLAMA},{private.OPENROUTER}"}):
+        settings = dict(private.OPENROUTER_DEFAULT, dimensions=3, chat_key="synthetic-chat",
+                        embedding_key="synthetic-primary", embedding_backup_url=private.LOCAL_OLLAMA,
+                        embedding_backup_key="synthetic-secondary")
+        config = private.model_config(settings, tmp_path)
+        models = private.TextbookModels(config)
+        calls = []
+
+        def respond(request):
+            payload = json.loads(request.content)
+            calls.append((str(request.url), request.headers.get("Authorization"), payload["model"]))
+            if request.url.host == "openrouter.ai":
+                if primary_status is None:
+                    raise httpx.ReadTimeout("synthetic timeout", request=request)
+                if primary_status == 200:
+                    return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1, 0]}]})
+                return httpx.Response(primary_status, json={})
+            return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1, 0, 0]}]})
+
+        async_client = lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
+        with patch.object(private.context, "httpx", wraps=httpx) as client:
+            client.AsyncClient.side_effect = async_client
+            if expect_backup:
+                assert asyncio.run(models.embed(["synthetic"])).tolist() == [[1, 0, 0]]
+                assert not models.failed
+            else:
+                with pytest.raises(RuntimeError):
+                    asyncio.run(models.embed(["synthetic"]))
+        assert [call[1] for call in calls] == (["Bearer synthetic-primary", "Bearer synthetic-secondary"]
+                                              if expect_backup else ["Bearer synthetic-primary"])
+        assert {call[2] for call in calls} == {settings["embedding_model"]}
 
 
 def test_epub_local_text_and_duplicate(tmp_path):

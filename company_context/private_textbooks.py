@@ -18,6 +18,8 @@ from pathlib import Path
 import sys
 from uuid import uuid4
 
+import httpx
+
 # Allow invocation by absolute script path.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from company_context import context
@@ -25,6 +27,7 @@ from company_context import context
 LIMIT = 20 * 1024 * 1024
 LOCAL_OLLAMA = "http://127.0.0.1:11434/v1"
 OPENROUTER = "https://openrouter.ai/api/v1"
+MODEL_ROLES = ("chat", "embedding", "embedding_backup")
 DEFAULT = {
     "chat_url": LOCAL_OLLAMA, "embedding_url": LOCAL_OLLAMA,
     "chat_model": "", "embedding_model": "", "dimensions": 0,
@@ -75,7 +78,8 @@ def allowed(url):
 def status(root):
     settings = read(root / 'settings.json', defaults())
     public = {k: settings.get(k, DEFAULT[k]) for k in DEFAULT}
-    public.update({k + '_key_set': bool(settings.get(k + '_key')) for k in ('chat', 'embedding')})
+    public["embedding_backup_url"] = settings.get("embedding_backup_url", "")
+    public.update({kind + "_key_set": bool(settings.get(kind + "_key")) for kind in MODEL_ROLES})
     return {
         "books": read(root / "books.json", []), "settings": public,
         "active_version": read(root / "active.json", {}).get("version"),
@@ -85,10 +89,16 @@ def status(root):
 
 def model_config(settings, directory):
     config = {k: settings[k] for k in DEFAULT}
-    for kind in ('chat', 'embedding'):
-        allowed(config[kind + '_url'])
-        key = settings.get(kind + '_key')
-        if config[kind + "_url"] == OPENROUTER:
+    config["embedding_backup_url"] = settings.get("embedding_backup_url", "")
+    if config["embedding_backup_url"] == config["embedding_url"]:
+        raise ValueError("Embedding endpoints must be different")
+    for kind in MODEL_ROLES:
+        base = config[kind + "_url"]
+        if not base:
+            continue
+        allowed(base)
+        key = settings.get(kind + "_key")
+        if base == OPENROUTER:
             if not key:
                 raise ValueError("Set the OpenRouter key for each selected OpenRouter endpoint")
             config["external_provider"] = "openrouter"
@@ -122,6 +132,17 @@ class TextExtractor(HTMLParser):
 
 
 class TextbookModels(context.Models):
+    def __init__(self, config, **kwargs):
+        super().__init__(config, **kwargs)
+        self.embedding_backup = None
+        if backup := config.get("embedding_backup_url"):
+            backup_config = {**config, "embedding_url": allowed(backup)}
+            backup_config.pop("embedding_backup_url")
+            backup_config.pop("embedding_key_file", None)
+            if key_file := config.get("embedding_backup_key_file"):
+                backup_config["embedding_key_file"] = key_file
+            self.embedding_backup = TextbookModels(backup_config)
+
     async def request(self, kind, endpoint, payload):
         base = allowed(self.config[kind + "_url"])
         if base == OPENROUTER:
@@ -131,6 +152,19 @@ class TextbookModels(context.Models):
         elif kind == "chat" and base == LOCAL_OLLAMA:
             payload = {**payload, "reasoning_effort": "none"}
         return await super().request(kind, endpoint, payload)
+
+    async def recover_embedding(self, error, endpoint, payload):
+        retryable_status = (isinstance(error, httpx.HTTPStatusError)
+                            and (error.response.status_code in (408, 429) or error.response.status_code >= 500))
+        retryable_transport = isinstance(error, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
+        if self.embedding_backup and (retryable_status or retryable_transport):
+            try:
+                # Routing metadata belongs to the selected endpoint.
+                request = {key: value for key, value in payload.items() if key != "provider"}
+                return await self.embedding_backup.request("embedding", endpoint, request)
+            except (RuntimeError, ValueError, OSError):
+                return None
+        return None
 
 
 def textbook_pages(filename, data):
@@ -196,7 +230,7 @@ async def build(root):
     generation.mkdir(mode=0o700)
     try:
         config = model_config(settings, generation)
-        budget = 5.0 if config.get("external_provider") == "openrouter" else 100000
+        budget = 5.0 if OPENROUTER in (config["chat_url"], config["embedding_url"]) else 100000
         models = TextbookModels(config, max_calls=100000, budget=budget, ingestion=True)
         await context.build(snapshot, generation / 'index', models)
         corpus, rag = await context.open_index(generation / 'index', TextbookModels(config))
@@ -266,7 +300,7 @@ def main():
         return status(root)
     if args.command == 'settings':
         settings = read(root / 'settings.json', defaults()).copy()
-        previous_urls = {kind: settings.get(kind + "_url") for kind in ("chat", "embedding")}
+        previous_urls = {kind: settings.get(kind + "_url", "") for kind in MODEL_ROLES}
         for field in DEFAULT:
             if field not in request:
                 raise ValueError('Missing setting')
@@ -279,9 +313,17 @@ def main():
             elif not isinstance(value, str) or not value.strip() or len(value) > 512:
                 raise ValueError('Invalid model')
             settings[field] = value
-        for kind in ("chat", "embedding"):
+        backup = request.get("embedding_backup_url", settings.get("embedding_backup_url", ""))
+        if not isinstance(backup, str):
+            raise ValueError("Invalid backup endpoint")
+        settings["embedding_backup_url"] = allowed(backup) if backup.strip() else ""
+        if settings["embedding_backup_url"] == settings["embedding_url"]:
+            raise ValueError("Embedding endpoints must be different")
+        for kind in MODEL_ROLES:
             field = kind + "_key"
-            if field in request:
+            if not settings[kind + "_url"]:
+                settings.pop(field, None)
+            elif field in request:
                 if not isinstance(request[field], str) or len(request[field]) > 8192:
                     raise ValueError('Invalid credential')
                 settings[field] = request[field]

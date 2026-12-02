@@ -411,6 +411,9 @@ class Models:
             raise ValueError("Invalid internal embedding dimensions or values")
         return output
 
+    async def recover_embedding(self, error, endpoint, payload):
+        return None
+
     async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None):
         self.authorize_dispatch()
         reserve = self.price_reservation(kind, payload)
@@ -516,8 +519,13 @@ class Models:
             receipt["status"] = "cancelled_cost_unknown"
             raise
         except Exception as error:
-            self.failed = True
             receipt["error_type"] = type(error).__name__
+            if kind == "embedding":
+                recovered = await self.recover_embedding(error, endpoint, payload)
+                if recovered is not None:
+                    receipt["embedding_backup"] = "completed"
+                    return recovered, None
+            self.failed = True
             raise RuntimeError(failure) from None
         finally:
             self.record_receipt(receipt)
