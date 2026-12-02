@@ -198,3 +198,21 @@ Optional `embedding_backup_url` and `embedding_backup_key` configure a distinct 
 ## Private Slack graphs
 
 `private_slack_graph.py --root <private-candidate-directory> build|search` builds and searches a separate Slack index from one caller-authorized snapshot. Build reads `revision` and `records` from JSON on standard input and returns validated source, chunk, node, and relation counts. Search takes a `query` and returns derived graph records and original Slack links. The runtime uses loopback Ollama for extraction and embeddings. The caller is responsible for authorization, snapshot selection, and any publication after a source or access change.
+
+### Private textbook MCP
+
+To expose the owner-managed active textbook index to a local trusted client, create an
+owner-only token file containing at least 32 characters, then run:
+
+```sh
+python -m company_context.private_textbook_mcp --root /absolute/path/to/private-state --token-file /absolute/path/to/token --port 8771
+```
+
+The server listens only on `127.0.0.1` at `/mcp` and requires the token as a Bearer
+credential for every HTTP request. The root must be the same owner-only directory
+used for textbook management. `search_book(query, k=5, mode="mix")` searches all
+books in the active index; book filtering is not supported. The query must have
+3–8000 non-padding characters, `k` must be 1–20, and mode is `mix` or `naive`.
+Searches are serialized and time out after 110 seconds, including time waiting for
+the search slot. Each search runs in a separate worker process that selects the
+active version and discards private diagnostics.
