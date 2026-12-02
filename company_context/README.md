@@ -192,3 +192,7 @@ Settings take `chat_url`, `chat_model`, `embedding_url`, `embedding_model`, and 
 Optional `embedding_backup_url` and `embedding_backup_key` configure a distinct approved backup. It receives the same model ID and inputs after a primary timeout, connection or remote protocol error, HTTP 408, 429, or 5xx. The backup must serve equivalent embeddings for the same model and dimension. An empty URL disables it. Each published index keeps the primary and backup profiles used at build time.
 
 `test-connection` accepts `role` (`chat`, `embedding`, or `embedding_backup`), `url`, `model`, and `dimensions` for embedding roles. It sends one synthetic request to the tested endpoint. An optional `key` overrides the saved key for the same role and URL. The command verifies response shape and returns only connection status and embedding dimensions.
+
+## Private Slack graphs
+
+`private_slack_graph.py --root <private-candidate-directory> build|search` builds and searches a separate Slack index from one caller-authorized snapshot. Build reads `revision` and `records` from JSON on standard input and returns validated source, chunk, node, and relation counts. Search takes a `query` and returns derived graph records and original Slack links. The runtime uses loopback Ollama for extraction and embeddings. The caller is responsible for authorization, snapshot selection, and any publication after a source or access change.
