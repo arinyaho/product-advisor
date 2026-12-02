@@ -214,4 +214,5 @@ used for textbook management. `search_book(query, k=5, mode="mix")` searches all
 books in the active index; book filtering is not supported. The query must have
 3–8000 non-padding characters, `k` must be 1–20, and mode is `mix` or `naive`.
 Searches are serialized and time out after 110 seconds, including time waiting for
-the search slot. The active version is selected separately for each request.
+the search slot. Each search runs in a separate worker process that selects the
+active version and discards private diagnostics.

@@ -1,4 +1,6 @@
+import asyncio
 import json
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -26,7 +28,7 @@ def test_wire_auth_validation_and_current_version(tmp_path):
     async def search(path, request):
         version = json.loads((path / 'active.json').read_text())['version']
         return {'retrieval': {'status': 'ready', 'index_version': version}, 'results': []}
-    with patch.object(server.private_textbooks, 'search', side_effect=search) as retrieval, TestClient(server.create_app(root, token)) as client:
+    with patch.object(server, 'search_worker', side_effect=search) as retrieval, TestClient(server.create_app(root, token)) as client:
         assert rpc(client, 'tools/list', token='wrong').status_code == 401
         tools = result(rpc(client, 'tools/list'))['result']['tools']
         assert [tool['name'] for tool in tools] == ['search_book']
@@ -37,8 +39,17 @@ def test_wire_auth_validation_and_current_version(tmp_path):
         (root / 'active.json').write_text('{"version":"second"}')
         second = result(rpc(client, 'tools/call', params))['result']
         assert json.loads(second['content'][0]['text'])['retrieval']['index_version'] == 'second'
-        for args in ({'query': 'x'}, {'query': 'valid', 'k': 21}, {'query': 'valid', 'mode': 'bad'}):
-            assert result(rpc(client, 'tools/call', {'name': 'search_book', 'arguments': args}))['result']['isError']
+        rotated = tmp_path / 'rotated-token'
+        rotated.write_text('y' * 32)
+        rotated.chmod(0o600)
+        rotated.replace(token)
+        assert rpc(client, 'tools/list').status_code == 401
+        assert rpc(client, 'tools/list', token='y' * 32).status_code == 200
+        for args in ({'query': 'x'}, {'query': 'valid', 'k': 21}, {'query': 'valid', 'k': True},
+                     {'query': 'valid', 'k': '3'}, {'query': 'valid', 'mode': 'bad'}):
+            assert result(rpc(client, 'tools/call', {'name': 'search_book', 'arguments': args},
+                              token='y' * 32))['result']['isError']
+        assert retrieval.await_count == 2
 
 
 def test_rejects_unsafe_token_file(tmp_path):
@@ -47,9 +58,14 @@ def test_rejects_unsafe_token_file(tmp_path):
     token.chmod(0o644)
     with pytest.raises(ValueError):
         server.create_app(tmp_path, token)
+    token.chmod(0o600)
+    link = tmp_path / 'token-link'
+    link.symlink_to(token)
+    with pytest.raises(OSError):
+        server.create_app(tmp_path, link)
 
 
-def test_unconfigured_and_sanitized_failure(tmp_path):
+def test_unconfigured_search(tmp_path):
     token = tmp_path / 'token'
     token.write_text('x' * 32)
     token.chmod(0o600)
@@ -57,9 +73,37 @@ def test_unconfigured_and_sanitized_failure(tmp_path):
         params = {'name': 'search_book', 'arguments': {'query': 'pricing'}}
         response = result(rpc(client, 'tools/call', params))['result']
         assert json.loads(response['content'][0]['text']) == {'retrieval': {'status': 'not_configured'}, 'results': []}
-        async def fail(*args):
-            raise RuntimeError('private credential or source text')
-        with patch.object(server.private_textbooks, 'search', fail):
-            response = result(rpc(client, 'tools/call', params))['result']
-        assert response['isError']
-        assert 'private credential or source text' not in json.dumps(response)
+
+
+def test_search_worker_times_out_and_discards_private_diagnostics(tmp_path, monkeypatch, capfd):
+    token = tmp_path / 'token'
+    token.write_text('x' * 32)
+    token.chmod(0o600)
+    spawn = asyncio.create_subprocess_exec
+    children = []
+    programs = iter((
+        'import sys, time; sys.stdin.read(); time.sleep(30)',
+        'import sys; print("synthetic private diagnostics", file=sys.stderr); sys.exit(1)',
+        'print(\'{"retrieval":{"status":"ready"},"results":[]}\')',
+    ))
+
+    async def start(*args, **kwargs):
+        child = await spawn(sys.executable, '-c', next(programs), **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', start)
+    with TestClient(server.create_app(tmp_path, token)) as client:
+        params = {'name': 'search_book', 'arguments': {'query': 'pricing'}}
+        with monkeypatch.context() as timeout:
+            timeout.setattr(server, 'SEARCH_TIMEOUT', 0.5)
+            expired = result(rpc(client, 'tools/call', params))['result']
+        assert expired['isError']
+        assert 'timed out' in expired['content'][0]['text']
+        assert children[0].returncode is not None
+        failed = result(rpc(client, 'tools/call', params))['result']
+        assert failed['isError']
+        assert 'synthetic private diagnostics' not in json.dumps(failed)
+        assert 'synthetic private diagnostics' not in capfd.readouterr().err
+        ready = result(rpc(client, 'tools/call', params))['result']
+        assert json.loads(ready['content'][0]['text'])['retrieval']['status'] == 'ready'
