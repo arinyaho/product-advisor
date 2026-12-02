@@ -1,0 +1,317 @@
+"""Owner-managed private textbook index. All state remains under --root."""
+import argparse
+import asyncio
+import base64
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+import fcntl
+import io
+import ipaddress
+import hashlib
+import shutil
+import zipfile
+from html.parser import HTMLParser
+from urllib.parse import urlsplit
+import json
+import os
+from pathlib import Path
+import sys
+from uuid import uuid4
+
+# Allow invocation by absolute script path.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from company_context import context
+
+LIMIT = 20 * 1024 * 1024
+LOCAL_OLLAMA = "http://127.0.0.1:11434/v1"
+DEFAULT = {
+    "chat_url": LOCAL_OLLAMA, "embedding_url": LOCAL_OLLAMA,
+    "chat_model": "", "embedding_model": "", "dimensions": 0,
+}
+
+
+def write(path, value):
+    temp = path.with_name('.' + path.name + '-' + uuid4().hex)
+    with open(temp, 'w', encoding='utf-8') as stream:
+        os.chmod(temp, 0o600)
+        json.dump(value, stream, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temp, path)
+
+
+def read(path, default):
+    return json.loads(path.read_text()) if path.exists() else default
+
+
+def allowed(url):
+    bases = os.environ.get("PRODUCT_ADVISOR_MODEL_BASES", LOCAL_OLLAMA).split(",")
+    url = url.strip().rstrip("/") if isinstance(url, str) else None
+    if not url or url not in {value.strip().rstrip("/") for value in bases}:
+        raise ValueError('Model endpoint is not approved')
+    try:
+        ipaddress.ip_address(urlsplit(url).hostname)
+    except ValueError:
+        raise ValueError('Model endpoint must use a literal IP address')
+    return context.validate_model_url(url)
+
+
+def status(root):
+    settings = read(root / 'settings.json', DEFAULT.copy())
+    public = {k: settings.get(k, DEFAULT[k]) for k in DEFAULT}
+    public.update({k + '_key_set': bool(settings.get(k + '_key')) for k in ('chat', 'embedding')})
+    return {'books': read(root / 'books.json', []), 'settings': public, 'active_version': read(root / 'active.json', {}).get('version')}
+
+
+def model_config(settings, directory):
+    config = {k: settings[k] for k in DEFAULT}
+    for kind in ('chat', 'embedding'):
+        allowed(config[kind + '_url'])
+        key = settings.get(kind + '_key')
+        if key:
+            path = directory / (kind + '.key')
+            path.write_text(key)
+            os.chmod(path, 0o600)
+            config[kind + '_key_file'] = str(path)
+    return config
+
+
+class TextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() in ('script', 'style'):
+            self.hidden += 1
+
+    def handle_endtag(self, tag):
+        if tag.lower() in ('script', 'style') and self.hidden:
+            self.hidden -= 1
+        if tag.lower() in ('p', 'div', 'h1', 'h2', 'li', 'br'):
+            self.parts.append('\n')
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+class TextbookModels(context.Models):
+    async def request(self, kind, endpoint, payload):
+        if kind == "chat" and self.config["chat_url"] == LOCAL_OLLAMA:
+            payload = {**payload, "reasoning_effort": "none"}
+        return await super().request(kind, endpoint, payload)
+
+
+def textbook_pages(filename, data):
+    from pypdf import PdfReader
+    if filename.endswith(".epub"):
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            entries = archive.infolist()
+            if len(entries) > 10_000 or sum(row.file_size for row in entries) > 80 * 1024 * 1024:
+                raise ValueError("EPUB exceeds extraction limits")
+            for entry in entries:
+                if entry.filename.lower().endswith((".xhtml", ".html", ".htm")):
+                    parser = TextExtractor()
+                    parser.feed(archive.read(entry).decode("utf-8", errors="replace"))
+                    parser.close()
+                    yield "".join(parser.parts), entry.filename
+    else:
+        pdf = PdfReader(io.BytesIO(data))
+        if pdf.is_encrypted:
+            raise ValueError("Encrypted PDF")
+        for page in pdf.pages:
+            yield page.extract_text() or "", None
+
+
+def records(root, books):
+    rows = []
+    now = datetime.now(timezone.utc).isoformat()
+    for book in books:
+        path = root / 'uploads' / (book['id'] + Path(book['filename']).suffix.lower())
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != book["sha256"]:
+            raise ValueError("Textbook differs from its registered original")
+        for number, (text, section) in enumerate(textbook_pages(path.name, data), 1):
+            if not text.strip():
+                continue
+            for part, start in enumerate(range(0, len(text), 1_900_000)):
+                rows.append({
+                    "source_id": f"{book['id']}:{number}:{part}",
+                    "source_type": "docs",
+                    "url": f"https://private.invalid/textbooks/{book['id']}/page/{number}",
+                    "title": book["title"],
+                    "text": text[start:start + 1_900_000],
+                    "author": None,
+                    "record_kind": "source",
+                    "collected_at": now,
+                    "updated_at": None,
+                    "occurred_at": None,
+                    "pdf_page": number if section is None else None,
+                    "section": section,
+                })
+    if not rows:
+        raise ValueError('No extractable textbook text')
+    return {'principal': 'private-textbook-owner', 'records': rows}
+
+
+async def build(root):
+    books = read(root / 'books.json', [])
+    settings = read(root / 'settings.json', DEFAULT.copy())
+    if not books or not all(settings.get(key) for key in ("chat_model", "embedding_model", "dimensions")):
+        raise ValueError("Register textbooks and configure models first")
+    snapshot = records(root, books)
+    version = uuid4().hex
+    generation = root / 'generations' / version
+    generation.mkdir(mode=0o700)
+    try:
+        config = model_config(settings, generation)
+        models = TextbookModels(config, max_calls=100000, budget=100000, ingestion=True)
+        await context.build(snapshot, generation / 'index', models)
+        corpus, rag = await context.open_index(generation / 'index', context.Models(config))
+        try:
+            first = snapshot["records"][0]
+            probe = " ".join(first["text"].split())[:160] or first["title"]
+            result = await context.search(corpus, rag, probe, "mix", 3)
+            if result["retrieval"]["status"] != "ready" or not result["results"]:
+                raise RuntimeError("Completed index did not return textbook evidence")
+        finally:
+            await context.close_engine(rag)
+        if key_file := config.pop("chat_key_file", None):
+            Path(key_file).unlink()
+        write(generation / 'config.json', config)
+        write(root / 'active.json', {'version': version})
+    except Exception:
+        shutil.rmtree(generation)
+        raise
+    return status(root)
+
+
+async def search(root, request):
+    version = read(root / 'active.json', {}).get('version')
+    if not isinstance(version, str) or len(version) != 32 or any(c not in '0123456789abcdef' for c in version):
+        return {'retrieval': {'status': 'not_configured'}, 'results': []}
+    generation = root / 'generations' / version
+    config = read(generation / 'config.json', {})
+    for field in ('chat_url', 'embedding_url'):
+        allowed(config[field])
+    corpus, rag = await context.open_index(generation / 'index', context.Models(config, max_calls=100000, budget=100000))
+    try:
+        result = await context.search(corpus, rag, request.get('query', ''), request.get('mode', 'mix'), request.get('k', 5))
+        return {
+            "retrieval": result["retrieval"] | {"index_version": version},
+            "results": [
+                {key: row[key] for key in ("text", "title", "section", "source_id", "chunk_id")}
+                | {"location": {"pdf_page": row["pdf_page"]}}
+                for row in result["results"]
+            ],
+        }
+    finally:
+        await context.close_engine(rag)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--root', required=True)
+    parser.add_argument('command', choices=('status', 'settings', 'upload', 'build', 'search'))
+    args = parser.parse_args()
+    root = Path(args.root)
+    if not root.is_absolute():
+        raise ValueError('Root must be absolute')
+    os.umask(0o077)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.is_symlink() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+        raise PermissionError("Textbook storage must be private to the operator")
+    for name in ('uploads', 'generations'):
+        (root / name).mkdir(mode=0o700, exist_ok=True)
+    lock = None
+    if args.command in ('settings', 'upload', 'build'):
+        lock = open(root / 'operation.lock', 'a')
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    request = json.load(sys.stdin) if args.command in ('settings', 'upload', 'search') else {}
+    if not isinstance(request, dict):
+        raise ValueError('Expected an object')
+    if args.command == 'status':
+        return status(root)
+    if args.command == 'settings':
+        settings = read(root / 'settings.json', DEFAULT.copy())
+        for field in DEFAULT:
+            if field not in request:
+                raise ValueError('Missing setting')
+            value = request[field]
+            if field.endswith('_url'):
+                value = allowed(value)
+            elif field == 'dimensions':
+                if type(value) is not int or not 1 <= value <= 16384:
+                    raise ValueError('Invalid dimensions')
+            elif not isinstance(value, str) or not value.strip() or len(value) > 512:
+                raise ValueError('Invalid model')
+            settings[field] = value
+        for field in ('chat_key', 'embedding_key'):
+            if field in request:
+                if not isinstance(request[field], str) or len(request[field]) > 8192:
+                    raise ValueError('Invalid credential')
+                settings[field] = request[field]
+        write(root / 'settings.json', settings)
+        return status(root)
+    if args.command == 'upload':
+        filename, title = request.get('filename'), request.get('title')
+        if (not isinstance(filename, str) or not filename.lower().endswith((".pdf", ".epub"))
+                or Path(filename).name != filename or len(filename) > 255
+                or not isinstance(title, str) or not title.strip() or len(title) > 512):
+            raise ValueError("Invalid textbook metadata")
+        encoded = request.get('content')
+        if not isinstance(encoded, str) or len(encoded) > (LIMIT + 2) // 3 * 4:
+            raise ValueError("Invalid textbook size")
+        data = base64.b64decode(encoded, validate=True)
+        format_matches = (data.startswith(b"%PDF-") if filename.lower().endswith(".pdf")
+                          else zipfile.is_zipfile(io.BytesIO(data)))
+        if len(data) > LIMIT or not format_matches:
+            raise ValueError("Invalid textbook format")
+        text_size = sum(len(text) for text, _ in textbook_pages(filename.lower(), data) if text.strip())
+        if not 0 < text_size <= 50_000_000:
+            raise ValueError("Textbook must contain extractable text within the size limit")
+        books = read(root / 'books.json', [])
+        digest = hashlib.sha256(data).hexdigest()
+        if any(book.get("sha256") == digest for book in books):
+            raise FileExistsError("Duplicate textbook")
+        identity = uuid4().hex
+        path = root / 'uploads' / (identity + Path(filename).suffix.lower())
+        path.write_bytes(data)
+        books.append({"id": identity, "title": title.strip(), "filename": filename, "sha256": digest})
+        try:
+            write(root / 'books.json', books)
+        except OSError:
+            path.unlink(missing_ok=True)
+            raise
+        return status(root)
+    if args.command == 'build':
+        return asyncio.run(build(root))
+    return asyncio.run(search(root, request))
+
+
+if __name__ == '__main__':
+    try:
+        # Libraries can print model content or diagnostics; do not expose either.
+        with open(os.devnull, 'w') as sink, redirect_stdout(sink), redirect_stderr(sink):
+            result = main()
+        print(json.dumps(result, ensure_ascii=False))
+    except Exception as error:
+        command = next((v for v in sys.argv[1:] if v in ('status', 'settings', 'upload', 'build', 'search')), '')
+        if isinstance(error, BlockingIOError):
+            code = 'busy'
+        elif isinstance(error, FileExistsError):
+            code = 'duplicate_book'
+        elif command == 'upload':
+            code = 'invalid_book'
+        elif command == 'settings':
+            code = 'invalid_settings'
+        elif command in ('build', 'search') and isinstance(error, ValueError):
+            code = 'not_ready'
+        elif command == 'build':
+            code = 'model_or_index_failed'
+        else:
+            code = 'operation_failed'
+        print(json.dumps({'error': code}))
+        sys.exit(1)
