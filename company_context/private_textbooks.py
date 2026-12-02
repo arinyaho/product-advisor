@@ -37,12 +37,15 @@ DEFAULT = {
 
 def write(path, value):
     temp = path.with_name('.' + path.name + '-' + uuid4().hex)
-    with open(temp, 'w', encoding='utf-8') as stream:
-        os.chmod(temp, 0o600)
-        json.dump(value, stream, ensure_ascii=False)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temp, path)
+    try:
+        with open(temp, 'w', encoding='utf-8') as stream:
+            os.chmod(temp, 0o600)
+            json.dump(value, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def read(path, default):
@@ -213,6 +216,23 @@ def records(root, books):
     return {'principal': 'private-textbook-owner', 'records': rows}
 
 
+async def verify_textbook_retrieval(corpus, rag, rows):
+    probes = []
+    for row in rows:
+        candidate = " ".join(row["text"].split())[:160].strip()
+        if len(candidate) >= 3 and any(char.isalnum() for char in candidate) and candidate not in probes:
+            probes.append(candidate)
+            if len(probes) == 3:
+                break
+    for probe in probes or ["Textbook " + rows[0]["title"]]:
+        result = await context.search(corpus, rag, probe, "mix", 3)
+        if result["retrieval"]["status"] != "ready":
+            break
+        if result["results"]:
+            return
+    raise RuntimeError("Completed index did not return textbook evidence")
+
+
 async def build(root):
     books = read(root / 'books.json', [])
     settings = read(root / 'settings.json', DEFAULT.copy())
@@ -222,29 +242,24 @@ async def build(root):
     version = uuid4().hex
     generation = root / 'generations' / version
     generation.mkdir(mode=0o700)
+    publishing = False
     try:
         config = model_config(settings, generation)
         models = TextbookModels(config, max_calls=100000, budget=100000, ingestion=True)
         await context.build(snapshot, generation / 'index', models)
         corpus, rag = await context.open_index(generation / 'index', context.Models(config))
         try:
-            probe = "Textbook " + snapshot["records"][0]["title"]
-            for record in snapshot["records"]:
-                candidate = " ".join(record["text"].split())[:160].strip()
-                if len(candidate) >= 3:
-                    probe = candidate
-                    break
-            result = await context.search(corpus, rag, probe, "mix", 3)
-            if result["retrieval"]["status"] != "ready" or not result["results"]:
-                raise RuntimeError("Completed index did not return textbook evidence")
+            await verify_textbook_retrieval(corpus, rag, snapshot["records"])
         finally:
             await context.close_engine(rag)
         if key_file := config.pop("chat_key_file", None):
             Path(key_file).unlink()
         write(generation / 'config.json', config)
+        publishing = True
         write(root / 'active.json', {'version': version})
-    except Exception:
-        shutil.rmtree(generation)
+    except (Exception, asyncio.CancelledError, KeyboardInterrupt):
+        if not publishing or read(root / 'active.json', {}).get('version') != version:
+            shutil.rmtree(generation)
         raise
     return status(root)
 
@@ -322,6 +337,8 @@ def main():
                 or Path(filename).name != filename or len(filename) > 255
                 or not isinstance(title, str) or not title.strip() or len(title) > 512):
             raise ValueError("Invalid textbook metadata")
+        filename.encode("utf-8")
+        title.encode("utf-8")
         encoded = request.get('content')
         if not isinstance(encoded, str) or len(encoded) > (LIMIT + 2) // 3 * 4:
             raise ValueError("Invalid textbook size")
@@ -347,11 +364,11 @@ def main():
             raise ValueError("Textbook catalog exceeds the index size limits")
         book = {"id": uuid4().hex, "title": title.strip(), "filename": filename, "sha256": digest, **size}
         path = book_path(root, book)
-        path.write_bytes(data)
-        books.append(book)
         try:
+            path.write_bytes(data)
+            books.append(book)
             write(root / 'books.json', books)
-        except OSError:
+        except Exception:
             path.unlink(missing_ok=True)
             raise
         return status(root)
@@ -362,12 +379,14 @@ def main():
 
 if __name__ == '__main__':
     try:
-        # Libraries can print model content or diagnostics; do not expose either.
         # Existing logging handlers may hold the original output streams.
         logging.disable(logging.CRITICAL)
         with open(os.devnull, 'w') as sink, redirect_stdout(sink), redirect_stderr(sink):
             result = main()
         print(json.dumps(result, ensure_ascii=False))
+    except KeyboardInterrupt:
+        print(json.dumps({'error': 'cancelled'}))
+        sys.exit(130)
     except Exception as error:
         command = next((v for v in sys.argv[1:] if v in ('status', 'settings', 'upload', 'build', 'search')), '')
         if isinstance(error, BlockingIOError):
