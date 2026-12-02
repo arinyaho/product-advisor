@@ -2,16 +2,15 @@
 
 import argparse
 import asyncio
-import hmac
 import json
 import os
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.server.transport_security import TransportSecuritySettings
 
 from company_context.context import Models, build, close_engine, open_index, search, timestamp
+from company_context.mcp_http import authenticated_http_app
 
 
 def token_from_file(path):
@@ -78,24 +77,7 @@ def create_app(corpus, rag, token_file, access_state=None, sync_state=None):
         except ValueError as error:
             raise ToolError(str(error)) from None
 
-    inner = mcp.streamable_http_app(stateless_http=True, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
-
-    async def guarded(scope, receive, send):
-        if scope["type"] == "http":
-            headers = {key.decode().lower(): value.decode() for key, value in scope["headers"]}
-            authorization = headers.get("authorization", "")
-            supplied = authorization[7:] if authorization.lower().startswith("bearer ") else ""
-            try:
-                valid = hmac.compare_digest(supplied.encode(), token_from_file(token_file).encode())
-            except (OSError, ValueError):
-                valid = False
-            if not valid:
-                await send({"type": "http.response.start", "status": 401, "headers": [(b"www-authenticate", b"Bearer")]})
-                await send({"type": "http.response.body", "body": b"unauthorized"})
-                return
-        await inner(scope, receive, send)
-
-    return guarded
+    return authenticated_http_app(mcp, lambda: token_from_file(token_file))
 
 
 def main():

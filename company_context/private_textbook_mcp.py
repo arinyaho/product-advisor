@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 from contextlib import suppress
-import hmac
 import json
 import os
 from pathlib import Path
@@ -13,8 +12,9 @@ import sys
 from anyio import CancelScope
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import StrictInt
+
+from company_context.mcp_http import authenticated_http_app
 
 SEARCH_TIMEOUT = 110
 
@@ -82,23 +82,7 @@ def create_app(root, token_file):
         except Exception:
             raise ToolError('Private textbook search failed') from None
 
-    inner = mcp.streamable_http_app(stateless_http=True, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
-
-    async def guarded(scope, receive, send):
-        if scope['type'] == 'http':
-            headers = [value for key, value in scope['headers'] if key.lower() == b'authorization']
-            value = headers[0] if len(headers) == 1 else b''
-            supplied = value[7:] if value[:7].lower() == b'bearer ' else b''
-            try:
-                valid = hmac.compare_digest(supplied, token_from_file(token_file).encode())
-            except (OSError, ValueError):
-                valid = False
-            if not valid:
-                await send({'type': 'http.response.start', 'status': 401, 'headers': [(b'www-authenticate', b'Bearer')]})
-                await send({'type': 'http.response.body', 'body': b'unauthorized'})
-                return
-        await inner(scope, receive, send)
-    return guarded
+    return authenticated_http_app(mcp, lambda: token_from_file(token_file))
 
 
 def main():
