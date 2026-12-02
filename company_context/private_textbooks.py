@@ -97,17 +97,21 @@ class TextExtractor(HTMLParser):
         self.hidden = 0
 
     def handle_starttag(self, tag, attrs):
+        tag = tag.rsplit(':', 1)[-1]
         if tag in ('script', 'style'):
             self.hidden += 1
+        elif self.hidden:
+            return
         elif tag == 'br':
             self.parts.append('\n')
         elif tag in self.block_tags:
             self.end_line()
 
     def handle_endtag(self, tag):
+        tag = tag.rsplit(':', 1)[-1]
         if tag in ('script', 'style') and self.hidden:
             self.hidden -= 1
-        if tag in self.block_tags:
+        elif not self.hidden and tag in self.block_tags:
             self.end_line()
 
     def end_line(self):

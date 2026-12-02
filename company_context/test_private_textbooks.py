@@ -184,6 +184,19 @@ def test_epub_preserves_utf16_xhtml():
     assert list(private.textbook_pages('book.epub', content)) == [('교과서 본문\n', 'chapter.xhtml')]
 
 
+def test_epub_preserves_blocks_and_omits_scripts_in_prefixed_xhtml():
+    markup = (
+        '<h:html xmlns:h="http://www.w3.org/1999/xhtml">'
+        '<h:head><h:title>Example</h:title></h:head>'
+        '<h:body><h:h3>Chapter</h:h3><h:p>Visible</h:p>'
+        '<h:script>Hidden</h:script></h:body></h:html>'
+    )
+    content = epub_archive(markup)
+    assert list(private.textbook_pages('book.epub', content)) == [
+        ('Example\nChapter\nVisible\n', 'chapter.xhtml'),
+    ]
+
+
 @pytest.mark.parametrize('limit,threshold', [('MAX_SNAPSHOT_CHARACTERS', 15), ('MAX_SNAPSHOT_RECORDS', 1)])
 @pytest.mark.parametrize('legacy', [False, True])
 def test_upload_rejects_catalog_growth_past_corpus_limits(tmp_path, monkeypatch, limit, threshold, legacy):
