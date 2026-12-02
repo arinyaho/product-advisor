@@ -13,7 +13,9 @@ import logging
 import shutil
 import zipfile
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, unquote
+import posixpath
+import xml.etree.ElementTree as ET
 import json
 import os
 from pathlib import Path
@@ -121,6 +123,10 @@ class TextExtractor(HTMLParser):
         if self.parts and not self.parts[-1].endswith('\n'):
             self.parts.append('\n')
 
+    def unknown_decl(self, data):
+        if data.startswith('CDATA[') and not self.hidden:
+            self.parts.append(data[6:])
+
     def handle_data(self, data):
         if not self.hidden:
             self.parts.append(data)
@@ -133,28 +139,85 @@ class TextbookModels(context.Models):
         return await super().request(kind, endpoint, payload)
 
 
-def validate_epub_signature(data):
+def epub_path(base, reference):
+    uri = urlsplit(reference)
+    path = unquote(uri.path, errors="strict")
+    if uri.scheme or uri.netloc or uri.query or uri.fragment or not path or path.startswith('/') or "\\" in path or "\x00" in path:
+        raise ValueError("Invalid EPUB reference")
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(base), path))
+    if resolved == '..' or resolved.startswith('../'):
+        raise ValueError("Invalid EPUB reference")
+    return resolved
+
+
+def epub_pages(data, legacy=False):
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        mime = archive.getinfo("mimetype")
-        if (mime.header_offset != 0 or mime.compress_type != zipfile.ZIP_STORED
-                or mime.file_size != len(EPUB_MIMETYPE) or archive.read(mime) != EPUB_MIMETYPE):
-            raise ValueError("Invalid EPUB media type")
+        entries = archive.infolist()
+        if len(entries) > 10_000 or sum(row.file_size for row in entries) > 80 * 1024 * 1024:
+            raise ValueError("EPUB exceeds extraction limits")
+        names = {row.filename for row in entries}
+        if len(names) != len(entries):
+            raise ValueError("Duplicate EPUB member")
+        if legacy and 'META-INF/container.xml' not in names:
+            selected = [(entry.filename, 'application/xhtml+xml') for entry in entries if entry.filename.lower().endswith(('.xhtml', '.html', '.htm'))]
+        else:
+            if not legacy:
+                mime = archive.getinfo('mimetype')
+                if mime.header_offset != 0 or mime.compress_type != zipfile.ZIP_STORED or mime.file_size != len(EPUB_MIMETYPE) or archive.read(mime) != EPUB_MIMETYPE:
+                    raise ValueError("Invalid EPUB media type")
+            container = ET.fromstring(archive.read('META-INF/container.xml'))
+            ns = {'c': 'urn:oasis:names:tc:opendocument:xmlns:container', 'o': 'http://www.idpf.org/2007/opf'}
+            rootfile = container.find('./c:rootfiles/c:rootfile[@media-type="application/oebps-package+xml"]', ns)
+            if rootfile is None:
+                raise ValueError("Missing EPUB package")
+            package_path = epub_path('', rootfile.attrib['full-path'])
+            package = ET.fromstring(archive.read(package_path))
+            manifest = package.find('o:manifest', ns)
+            spine = package.find('o:spine', ns)
+            if package.tag != '{http://www.idpf.org/2007/opf}package' or manifest is None or spine is None:
+                raise ValueError("Invalid EPUB package")
+            items = {}
+            for item in manifest.findall('o:item', ns):
+                ident = item.attrib['id']
+                if ident in items:
+                    raise ValueError("Duplicate EPUB manifest ID")
+                items[ident] = (item.attrib['href'], item.attrib['media-type'], item.get('properties', '').split())
+            selected = []
+            for ref in spine.findall('o:itemref', ns):
+                href, media, properties = items[ref.attrib['idref']]
+                if 'nav' not in properties and media in ('application/xhtml+xml', 'image/svg+xml'):
+                    path = epub_path(package_path, href)
+                    if path not in names:
+                        raise ValueError("Missing EPUB spine member")
+                    selected.append((path, media))
+        for path, media in selected:
+            content = archive.read(path)
+            if media == 'image/svg+xml':
+                svg = ET.fromstring(content)
+                def visible(node):
+                    if node.tag.rsplit('}', 1)[-1] in ('script', 'style', 'title', 'desc', 'defs'):
+                        return ''
+                    return (node.text or '') + ''.join(visible(child) + (child.tail or '') for child in node)
+                def text_runs(node):
+                    tag = node.tag.rsplit('}', 1)[-1]
+                    if tag in ('script', 'style', 'title', 'desc', 'defs'):
+                        return []
+                    if tag == 'text':
+                        return [visible(node)]
+                    return [run for child in node for run in text_runs(child)]
+                text = '\n'.join(text_runs(svg))
+            else:
+                parser = TextExtractor()
+                encoding = 'utf-16' if content.startswith((BOM_UTF16_BE, BOM_UTF16_LE)) else 'utf-8-sig'
+                parser.feed(content.decode(encoding, errors='replace'))
+                parser.close()
+                text = ''.join(parser.parts)
+            yield text, path
 
 
-def textbook_pages(filename, data):
+def textbook_pages(filename, data, legacy=False):
     if filename.endswith(".epub"):
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            entries = archive.infolist()
-            if len(entries) > 10_000 or sum(row.file_size for row in entries) > 80 * 1024 * 1024:
-                raise ValueError("EPUB exceeds extraction limits")
-            for entry in entries:
-                if entry.filename.lower().endswith((".xhtml", ".html", ".htm")):
-                    parser = TextExtractor()
-                    content = archive.read(entry)
-                    encoding = "utf-16" if content.startswith((BOM_UTF16_BE, BOM_UTF16_LE)) else "utf-8-sig"
-                    parser.feed(content.decode(encoding, errors="replace"))
-                    parser.close()
-                    yield "".join(parser.parts), entry.filename
+        yield from epub_pages(data, legacy=legacy)
     else:
         from pypdf import PdfReader
 
@@ -165,8 +228,9 @@ def textbook_pages(filename, data):
             yield page.extract_text() or "", None
 
 
-def textbook_parts(filename, data):
-    for number, (text, section) in enumerate(textbook_pages(filename.lower(), data), 1):
+def textbook_parts(filename, data, legacy=False):
+    pages = textbook_pages(filename.lower(), data, legacy=True) if legacy and filename.lower().endswith(".epub") else textbook_pages(filename.lower(), data)
+    for number, (text, section) in enumerate(pages, 1):
         for part, start in enumerate(range(0, len(text), RECORD_CHARACTERS)):
             passage = text[start:start + RECORD_CHARACTERS]
             if passage.strip():
@@ -184,9 +248,9 @@ def read_original(root, book):
     return data
 
 
-def index_size(filename, data):
+def index_size(filename, data, legacy=False):
     count = characters = 0
-    for _, _, _, passage in textbook_parts(filename, data):
+    for _, _, _, passage in textbook_parts(filename, data, legacy=legacy):
         count += 1
         characters += len(passage)
     return {"index_records": count, "index_characters": characters}
@@ -196,7 +260,7 @@ def records(root, books):
     rows = []
     now = datetime.now(timezone.utc).isoformat()
     for book in books:
-        for number, section, part, passage in textbook_parts(book['filename'], read_original(root, book)):
+        for number, section, part, passage in textbook_parts(book['filename'], read_original(root, book), legacy=True):
             rows.append({
                 "source_id": f"{book['id']}:{number}:{part}",
                 "source_type": "docs",
@@ -345,9 +409,7 @@ def main():
         data = base64.b64decode(encoded, validate=True)
         if len(data) > LIMIT:
             raise ValueError("Invalid textbook format")
-        if filename.lower().endswith(".epub"):
-            validate_epub_signature(data)
-        elif not data.startswith(b"%PDF-"):
+        if not filename.lower().endswith(".epub") and not data.startswith(b"%PDF-"):
             raise ValueError("Invalid textbook format")
         size = index_size(filename, data)
         if not 0 < size["index_characters"] <= MAX_BOOK_CHARACTERS:
@@ -357,12 +419,17 @@ def main():
         if any(book.get("sha256") == digest for book in books):
             raise FileExistsError("Duplicate textbook")
         for book in books:
-            if "index_records" not in book or "index_characters" not in book:
-                book.update(index_size(book["filename"], read_original(root, book)))
+            if ("index_records" not in book or "index_characters" not in book
+                    or (book["filename"].lower().endswith(".epub") and book.get("epub_index_version") != 1)):
+                book.update(index_size(book["filename"], read_original(root, book), legacy=True))
+                if book["filename"].lower().endswith(".epub"):
+                    book["epub_index_version"] = 1
         if (size["index_records"] + sum(book["index_records"] for book in books) > context.MAX_SNAPSHOT_RECORDS
                 or size["index_characters"] + sum(book["index_characters"] for book in books) > context.MAX_SNAPSHOT_CHARACTERS):
             raise ValueError("Textbook catalog exceeds the index size limits")
         book = {"id": uuid4().hex, "title": title.strip(), "filename": filename, "sha256": digest, **size}
+        if filename.lower().endswith('.epub'):
+            book['epub_index_version'] = 1
         path = book_path(root, book)
         try:
             path.write_bytes(data)

@@ -113,10 +113,10 @@ def test_build_with_short_first_page_publishes_and_preserves_citations(tmp_path,
     }).returncode == 0
     extract = private.textbook_pages
 
-    def pages(filename, content):
+    def pages(filename, content, **kwargs):
         if filename.endswith('.pdf'):
             yield '1', None
-        yield from extract(filename, content)
+        yield from extract(filename, content, **kwargs)
 
     monkeypatch.setattr(private, 'textbook_pages', pages)
     monkeypatch.setattr(private.context.Models, 'extract', SyntheticModels.extract)
@@ -138,6 +138,8 @@ def epub_archive(markup, *, include_mimetype=True):
     with zipfile.ZipFile(data, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         if include_mimetype:
             archive.writestr('mimetype', 'application/epub+zip', compress_type=zipfile.ZIP_STORED)
+        archive.writestr('META-INF/container.xml', '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        archive.writestr('book.opf', '<package xmlns="http://www.idpf.org/2007/opf"><manifest><item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="chapter"/></spine></package>')
         archive.writestr('chapter.xhtml', markup)
     return data.getvalue()
 
@@ -217,3 +219,69 @@ def test_upload_rejects_catalog_growth_past_corpus_limits(tmp_path, monkeypatch,
         upload('Second text')
     assert private.status(tmp_path) == first
     assert len(list((tmp_path / 'uploads').iterdir())) == 1
+
+
+def packaged_epub(items, spine):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, 'w') as archive:
+        archive.writestr('mimetype', 'application/epub+zip', compress_type=zipfile.ZIP_STORED)
+        archive.writestr('META-INF/container.xml', '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        manifest = ''.join(f'<item id="{i}" href="{href}" media-type="{media}" {props}/>' for i, href, media, props, _ in items)
+        refs = ''.join(f'<itemref idref="{i}"/>' for i in spine)
+        archive.writestr('OPS/book.opf', f'<package xmlns="http://www.idpf.org/2007/opf"><manifest>{manifest}</manifest><spine>{refs}</spine></package>')
+        from urllib.parse import unquote
+        for _, href, _, _, content in items:
+            if not href.startswith(('http:', 'https:', '../')):
+                archive.writestr('OPS/' + unquote(href), content)
+    return data.getvalue()
+
+
+def test_epub_spine_svg_cdata_and_navigation():
+    content = packaged_epub([
+        ('nav', 'nav.xhtml', 'application/xhtml+xml', 'properties="nav"', '<p>Navigation only</p>'),
+        ('svg', 'image.svg', 'image/svg+xml', '', '<svg xmlns="http://www.w3.org/2000/svg"><text>SVG passage</text></svg>'),
+        ('chapter', 'chapter%20one.xhtml', 'application/xhtml+xml', '', '<p><![CDATA[Visible CDATA]]><script>hidden</script></p>'),
+    ], ['nav', 'svg', 'chapter'])
+    pages = list(private.textbook_pages('book.epub', content))
+    assert [section for _, section in pages] == ['OPS/image.svg', 'OPS/chapter one.xhtml']
+    assert 'SVG passage' in pages[0][0]
+    assert 'Visible CDATA' in pages[1][0]
+    assert 'hidden' not in pages[1][0]
+
+
+def test_upload_rejects_marker_only_and_navigation_only(tmp_path):
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, 'w') as archive:
+        archive.writestr('mimetype', 'application/epub+zip', compress_type=zipfile.ZIP_STORED)
+        archive.writestr('chapter.xhtml', '<p>Text</p>')
+    nav = packaged_epub([('n', 'nav.xhtml', 'application/xhtml+xml', 'properties="nav"', '<p>Navigation</p>')], ['n'])
+    for content in (raw.getvalue(), nav):
+        response = cli(tmp_path, 'upload', {'filename': 'book.epub', 'title': 'Book', 'content': base64.b64encode(content).decode()})
+        assert response.returncode == 1
+        assert json.loads(response.stdout)['error'] == 'invalid_book'
+
+
+def test_epub_rejects_nonlocal_spine_reference(tmp_path):
+    content = packaged_epub([('a', 'https://example.com/book.xhtml', 'application/xhtml+xml', '', '<p>text</p>')], ['a'])
+    response = cli(tmp_path, 'upload', {'filename': 'book.epub', 'title': 'Book', 'content': base64.b64encode(content).decode()})
+    assert response.returncode == 1
+
+
+def test_legacy_epub_rebuild_extracts_without_package(tmp_path):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, 'w') as archive:
+        archive.writestr('chapter.xhtml', '<p>Legacy text</p>')
+    content = data.getvalue()
+    import hashlib
+    book = {'id': 'legacy', 'filename': 'old.epub', 'title': 'Old', 'sha256': hashlib.sha256(content).hexdigest()}
+    (tmp_path / 'uploads').mkdir()
+    (tmp_path / 'uploads' / 'legacy.epub').write_bytes(content)
+    assert 'Legacy text' in private.records(tmp_path, [book])['records'][0]['text']
+
+
+def test_epub_svg_text_runs_ignore_metadata_and_remote_nonspine():
+    content = packaged_epub([
+        ('remote', 'https://example.com/image.png', 'image/png', '', ''),
+        ('svg', 'image.svg', 'image/svg+xml', '', '<svg xmlns="http://www.w3.org/2000/svg"><title>Metadata</title><defs><text>Hidden</text></defs><text>First <tspan>inline</tspan></text><text>Second</text></svg>'),
+    ], ['svg'])
+    assert list(private.textbook_pages('book.epub', content)) == [('First inline\nSecond', 'OPS/image.svg')]
