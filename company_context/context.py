@@ -35,6 +35,8 @@ CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
     "internal_server_error", "server_error", "overloaded_error",
 }
 CHUNK_CHARACTERS = 1600
+MAX_SNAPSHOT_RECORDS = 100_000
+MAX_SNAPSHOT_CHARACTERS = 100_000_000
 JIRA_TENANT = re.compile(r"[a-z0-9-]+\.atlassian\.net")
 JIRA_PROJECT = re.compile(r"[A-Z][A-Z0-9_]{0,29}")
 JIRA_ISSUE_ID = re.compile(r"[0-9]{1,32}")
@@ -104,9 +106,9 @@ class Corpus:
         if not isinstance(snapshot.get("principal"), str) or not snapshot["principal"].strip():
             raise ValueError("A snapshot must name its single authorized reader")
         rows = snapshot.get("records")
-        if not isinstance(rows, list) or len(rows) > 100_000:
+        if not isinstance(rows, list) or len(rows) > MAX_SNAPSHOT_RECORDS:
             raise ValueError("Provide at most 100000 authorized source records")
-        if sum(len(r.get("text", "")) for r in rows if isinstance(r.get("text"), str)) > 100_000_000:
+        if sum(len(r.get("text", "")) for r in rows if isinstance(r.get("text"), str)) > MAX_SNAPSHOT_CHARACTERS:
             raise ValueError("Snapshot exceeds the 100 million character memory bound")
         self.snapshot = snapshot
         self.principal = snapshot["principal"]
@@ -411,14 +413,18 @@ class Models:
             raise ValueError("Invalid internal embedding dimensions or values")
         return output
 
+    async def recover_embedding(self, error, endpoint, payload):
+        return None
+
+    def model_headers(self, kind):
+        key_file = self.config.get(kind + "_key_file")
+        return {"Authorization": "Bearer " + Path(key_file).read_text().strip()} if key_file else {}
+
     async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None):
         self.authorize_dispatch()
         reserve = self.price_reservation(kind, payload)
         base = validate_model_url(self.config[kind + "_url"], self.config.get("external_provider"))
-        headers = {}
-        key_file = self.config.get(kind + "_key_file")
-        if key_file:
-            headers["Authorization"] = "Bearer " + Path(key_file).read_text().strip()
+        headers = self.model_headers(kind)
         receipt = self.reserve(payload["model"], endpoint, reserve)
         receipt["status"] = "failed_cost_unknown"
         failure = "Configured model request failed; inspect the private receipt"
@@ -516,8 +522,13 @@ class Models:
             receipt["status"] = "cancelled_cost_unknown"
             raise
         except Exception as error:
-            self.failed = True
             receipt["error_type"] = type(error).__name__
+            if kind == "embedding":
+                recovered = await self.recover_embedding(error, endpoint, payload)
+                if recovered is not None:
+                    receipt["embedding_backup"] = "completed"
+                    return recovered, None
+            self.failed = True
             raise RuntimeError(failure) from None
         finally:
             self.record_receipt(receipt)
