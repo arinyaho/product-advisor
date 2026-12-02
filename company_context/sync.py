@@ -222,6 +222,21 @@ async def restore_previous(args, previous):
                 subprocess.run(["systemctl", "--user", "stop", args.service], check=False)
 
 
+def reviewed_checkpoint(root, state):
+    review = state["resume_candidate"]
+    resume = Path(review["path"]).resolve()
+    version = review["snapshot"]
+    if (
+        resume.parent != (root / "releases").resolve()
+        or resume != Path(state["candidate"]).resolve()
+        or resume.name != version[:24]
+        or version not in state.get("blocked_snapshots", [])
+        or not any(row["candidate"] == str(resume) for row in state.get("reviewed_builds", []))
+    ):
+        raise ValueError("Recovery requires the explicitly reviewed failed release")
+    return resume
+
+
 async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
     root = args.state_dir
     state_path = root / "sync.json"
@@ -233,17 +248,8 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
             raise ValueError("Candidate carries withdrawn evidence; reconcile the affected sources first")
     resume = None
     if review := state.get("resume_candidate"):
-        resume = Path(review["path"]).resolve()
-        version = review["snapshot"]
-        if (
-            resume.parent != (root / "releases").resolve()
-            or resume != Path(state["candidate"]).resolve()
-            or resume.name != version[:24]
-            or version not in state.get("blocked_snapshots", [])
-            or not any(row["candidate"] == str(resume) for row in state.get("reviewed_builds", []))
-        ):
-            raise ValueError("Recovery requires the explicitly reviewed failed release")
-        snapshot = {**snapshot, "collection": {**snapshot["collection"], "resumed_from": version}}
+        resume = reviewed_checkpoint(root, state)
+        snapshot = {**snapshot, "collection": {**snapshot["collection"], "resumed_from": review["snapshot"]}}
     corpus = Corpus(snapshot)
     current = root / "current"
     require_access(corpus, root / "access.json")

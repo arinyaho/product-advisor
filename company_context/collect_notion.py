@@ -40,7 +40,7 @@ class Notion:
         raise RuntimeError("Notion transient retry exhausted")
 
 
-def open_store(path, identity):
+def open_store(path, identity, *, initial_tasks=(("search", "all"),)):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     db = sqlite3.connect(path)
@@ -53,6 +53,7 @@ def open_store(path, identity):
         CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS tasks (kind TEXT, id TEXT, cursor TEXT NOT NULL DEFAULT '', consumed INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, error TEXT, PRIMARY KEY(kind,id));
         CREATE TABLE IF NOT EXISTS objects (kind TEXT, id TEXT, payload TEXT NOT NULL, sha256 TEXT NOT NULL, captured_at TEXT NOT NULL, PRIMARY KEY(kind,id));
+        CREATE TABLE IF NOT EXISTS page_revisions (id TEXT PRIMARY KEY, revision TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS members (task_kind TEXT, task_id TEXT, object_kind TEXT, object_id TEXT, position INTEGER, PRIMARY KEY(task_kind,task_id,object_kind,object_id));
         CREATE TABLE IF NOT EXISTS omissions (kind TEXT, id TEXT, reason TEXT, PRIMARY KEY(kind,id,reason));
     """)
@@ -68,7 +69,8 @@ def open_store(path, identity):
         db.execute("INSERT OR IGNORE INTO metadata VALUES ('capture_schema','2')")
         db.execute("INSERT OR IGNORE INTO metadata VALUES ('capture_id',?)", (str(uuid.uuid4()),))
         db.executemany("INSERT OR IGNORE INTO metadata VALUES (?,?)", identity.items())
-        enqueue(db, "search", "all")
+        for kind, task_id in initial_tasks:
+            enqueue(db, kind, task_id)
     return db
 
 
@@ -84,7 +86,17 @@ def sanitize_files(value):
     return value
 
 
-def retain(db, item, task, position):
+def valid_page_revision(value):
+    if not isinstance(value, str) or not value.strip() or SECRET.search(value):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return value if parsed.utcoffset() is not None else None
+
+
+def retain(db, item, task, position, *, follow_linked_pages=True):
     kind, identity = item.get("object", "unknown"), item.get("id")
     if not identity:
         raise ValueError("Notion returned an object without a stable identity")
@@ -103,11 +115,11 @@ def retain(db, item, task, position):
                 enqueue(db, "data_source", source["id"])
         elif kind == "block":
             block_type = item.get("type")
-            if item.get("has_children"):
+            if item.get("has_children") and (follow_linked_pages or block_type not in ("child_page", "child_database")):
                 enqueue(db, "children", identity)
-            if block_type == "child_page":
+            if follow_linked_pages and block_type == "child_page":
                 enqueue(db, "page", identity)
-            if block_type == "child_database":
+            if follow_linked_pages and block_type == "child_database":
                 enqueue(db, "database", identity)
             if block_type == "synced_block":
                 original = item.get("synced_block", {}).get("synced_from") or {}
@@ -116,6 +128,12 @@ def retain(db, item, task, position):
             if block_type == "unsupported":
                 db.execute("INSERT OR IGNORE INTO omissions VALUES (?,?,?)", (kind, identity, "unsupported_block"))
     payload = json.dumps(sanitize_files(item), sort_keys=True, ensure_ascii=False)
+    if kind == "page" and task == ("page", identity) and not item.get("archived") and not item.get("in_trash"):
+        revision = valid_page_revision(item.get("last_edited_time"))
+        if revision:
+            db.execute("INSERT INTO page_revisions(id,revision) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision", (identity, revision))
+        else:
+            db.execute("DELETE FROM page_revisions WHERE id=?", (identity,))
     if SECRET.search(payload):
         db.execute("DELETE FROM objects WHERE kind=? AND id=?", (kind, identity))
         db.execute("INSERT OR IGNORE INTO omissions VALUES (?,?,?)", (kind, identity, "credential_pattern"))
@@ -168,7 +186,7 @@ def retry_validation_errors(db):
     return len(selected)
 
 
-def collect(api, db):
+def collect(api, db, *, follow_linked_pages=True):
     if dict(db.execute("SELECT key,value FROM metadata")).get("finished_at") and not db.execute("SELECT count(*) FROM tasks WHERE done=0 OR error IS NOT NULL").fetchone()[0]:
         return status(db)
     while True:
@@ -192,7 +210,7 @@ def collect(api, db):
                     if kind == "property":
                         # Property items reuse the property's ID; preserve every paginated value.
                         item = {**item, "id": identity + ":" + str(index)}
-                    retain(db, item, (kind, identity), index)
+                    retain(db, item, (kind, identity), index, follow_linked_pages=follow_linked_pages)
                 incomplete = kind == "query" and response.get("request_status", {}).get("type") == "incomplete"
                 if incomplete:
                     db.execute("INSERT OR IGNORE INTO omissions VALUES (?,?,?)", (kind, identity, "incomplete_query"))
