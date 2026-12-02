@@ -285,3 +285,28 @@ def test_staged_upload_rejects_fifo_and_oversized_chapter(tmp_path):
     result = cli(tmp_path, 'upload', {'filename': 'book.epub', 'transfer': transfer})
     assert json.loads(result.stdout)['error'] == 'invalid_book'
     assert (incoming / transfer).exists()
+
+
+def test_active_membership_legacy_cache_and_unknown_evidence(tmp_path):
+    old_id, new_id, version = 'a' * 32, 'b' * 32, 'c' * 32
+    private.write(tmp_path / 'books.json', [{'id': old_id}, {'id': new_id}])
+    assert [b['indexed'] for b in private.status(tmp_path)['books']] == [False, False]
+    index = tmp_path / 'generations' / version / 'index'
+    index.mkdir(parents=True)
+    snapshot = {'principal': 'private-textbook-owner', 'records': [
+        {'source_id': f'{old_id}:1:0', 'text': 'private body'}]}
+    private.write(index / 'snapshot.json', snapshot)
+    private.write(index / 'ready.json', {'snapshot': private.context.digest(snapshot),
+                  'principal': snapshot['principal'], 'source_count': 1})
+    private.write(tmp_path / 'active.json', {'version': version})
+    state = private.status(tmp_path)
+    assert [b['indexed'] for b in state['books']] == [True, False]
+    assert 'private body' not in json.dumps(state)
+    metadata = index.parent / 'membership.json'
+    assert metadata.stat().st_mode & 0o077 == 0
+    (index / 'snapshot.json').unlink()
+    assert [b['indexed'] for b in private.status(tmp_path)['books']] == [True, False]
+    metadata.unlink()
+    assert [b['indexed'] for b in private.status(tmp_path)['books']] == [None, None]
+    private.write(index / 'snapshot.json', {'records': [{'source_id': f'{old_id}:invalid:0'}]})
+    assert [b['indexed'] for b in private.status(tmp_path)['books']] == [None, None]

@@ -79,14 +79,55 @@ def allowed(url):
     return context.validate_model_url(url)
 
 
+def membership_from_snapshot(snapshot):
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("records"), list) or not snapshot["records"]:
+        raise ValueError("Invalid textbook snapshot")
+    ids = set()
+    for row in snapshot["records"]:
+        source = row.get("source_id") if isinstance(row, dict) else None
+        match = re.fullmatch(r"([0-9a-f]{32}):([1-9][0-9]*):(0|[1-9][0-9]*)", source) if isinstance(source, str) else None
+        if not match:
+            raise ValueError("Invalid textbook source")
+        ids.add(match.group(1))
+    return sorted(ids)
+
+
+def active_membership(root, version):
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{32}", version):
+        return None
+    generation = root / "generations" / version
+    metadata = generation / "membership.json"
+    try:
+        cached = read(metadata, None)
+        if isinstance(cached, dict) and cached.get("version") == version:
+            ids = cached.get("book_ids")
+            if isinstance(ids, list) and ids and all(isinstance(i, str) and re.fullmatch(r"[0-9a-f]{32}", i) for i in ids):
+                return set(ids)
+        ready = read(generation / "index" / "ready.json", None)
+        snapshot = read(generation / "index" / "snapshot.json", None)
+        ids = membership_from_snapshot(snapshot)
+        if (not isinstance(ready, dict) or ready.get("snapshot") != context.digest(snapshot)
+                or ready.get("principal") != snapshot.get("principal")
+                or ready.get("source_count") != len(snapshot["records"])):
+            return None
+        write(metadata, {"version": version, "book_ids": ids})
+        return set(ids)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def status(root):
     settings = read(root / 'settings.json', defaults())
     public = {k: settings.get(k, DEFAULT[k]) for k in DEFAULT}
     public["embedding_backup_url"] = settings.get("embedding_backup_url", "")
     public.update({kind + "_key_set": bool(settings.get(kind + "_key")) for kind in MODEL_ROLES})
+    version = read(root / "active.json", {}).get("version")
+    membership = active_membership(root, version) if version is not None else set()
+    books = [{**book, "indexed": book.get("id") in membership if membership is not None else None}
+             for book in read(root / "books.json", [])]
     return {
-        "books": read(root / "books.json", []), "settings": public,
-        "active_version": read(root / "active.json", {}).get("version"),
+        "books": books, "settings": public,
+        "active_version": version,
         "openrouter_enabled": OPENROUTER in model_bases(),
     }
 
@@ -398,6 +439,7 @@ async def build(root):
         if key_file := config.pop("chat_key_file", None):
             Path(key_file).unlink()
         write(generation / 'config.json', config)
+        write(generation / 'membership.json', {'version': version, 'book_ids': membership_from_snapshot(snapshot)})
         write(root / 'active.json', {'version': version})
     except Exception:
         shutil.rmtree(generation)
