@@ -130,6 +130,10 @@ def test_real_mcp_calls_authentication_rotation_and_source_read(tmp_path):
         payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
         assert client.post("/mcp", json=payload).status_code == 401
         headers = {"Authorization": "Bearer " + token, "Accept": "application/json, text/event-stream"}
+        ambiguous = [("Authorization", "Bearer invalid"), *headers.items()]
+        rejected = client.post("/mcp", headers=ambiguous, json=payload)
+        assert rejected.status_code == 401
+        assert rejected.headers["www-authenticate"] == "Bearer"
         response = parse_rpc(client.post("/mcp", headers=headers, json=payload))
         assert {t["name"] for t in response["result"]["tools"]} == {"company_index_status", "search_company_context", "get_company_source"}
         payload.update(method="tools/call", params={"name": "search_company_context", "arguments": {"query": "Pilot purchase outcome"}})
