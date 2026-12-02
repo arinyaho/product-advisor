@@ -15,7 +15,7 @@ import httpx
 
 from company_context.collect_drive import Drive
 from company_context.collect_jira import OMITTED_FIELDS as JIRA_OMITTED_FIELDS, jira_cutoff, mien_access
-from company_context.collect_notion import Notion, collect as collect_notion, enqueue, open_store
+from company_context.collect_notion import Notion, collect as collect_notion, open_store
 from company_context.collect_slack import SECRET
 from company_context.context import Corpus, JIRA_CONNECTION, JIRA_PROJECT, JIRA_TENANT, digest, jira_link, timestamp
 
@@ -45,6 +45,8 @@ def plain(value):
 
 def notion_records(db, settings, finished):
     tasks = {(kind, identity): bool(done) and error is None for kind, identity, done, error in db.execute("SELECT kind,id,done,error FROM tasks")}
+    has_revisions = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='page_revisions'").fetchone()
+    revisions = dict(db.execute("SELECT id,revision FROM page_revisions")) if has_revisions else {}
     properties_by_page = {}
     for kind, identity in tasks:
         if kind == "property": properties_by_page.setdefault(identity.split("/", 1)[0], []).append(identity)
@@ -121,7 +123,7 @@ def notion_records(db, settings, finished):
         if omission:
             omissions.setdefault(omission, []).append(identity)
             continue
-        records.append({"source_id": "notion:" + settings["workspace_id"] + ":" + identity, "source_type": "notion", "url": page.get("url") or "https://www.notion.so/" + identity.replace("-", ""), "title": title, "text": text, "author": page.get("created_by", {}).get("id"), "occurred_at": page.get("created_time"), "updated_at": page.get("last_edited_time"), "collected_at": max(captured, default=finished), "record_kind": "source", "coverage": "Captured page properties and ordered block text; formatting normalized. Files, unsupported blocks, credential-pattern payloads and comments are excluded from indexing. Page metadata can be withheld independently of safe descendant text.", "provider_scope": {"provider": "notion", "connection": settings["connection_id"], "resource_id": identity, "dependencies": sorted(dependencies)}})
+        records.append({"source_id": "notion:" + settings["workspace_id"] + ":" + identity, "source_type": "notion", "url": page.get("url") or "https://www.notion.so/" + identity.replace("-", ""), "title": title, "text": text, "author": page.get("created_by", {}).get("id"), "occurred_at": page.get("created_time"), "updated_at": revisions.get(identity, page.get("last_edited_time")), "collected_at": max(captured, default=finished), "record_kind": "source", "coverage": "Captured page properties and ordered block text; formatting normalized. Files, unsupported blocks, credential-pattern payloads and comments are excluded from indexing. Page metadata can be withheld independently of safe descendant text.", "provider_scope": {"provider": "notion", "connection": settings["connection_id"], "resource_id": identity, "dependencies": sorted(dependencies)}})
     return records, omissions
 
 
@@ -277,11 +279,7 @@ def recapture_notion_pages(root, settings, identities):
             with closing(open_store(Path(directory) / "pages.sqlite", {
                 "workspace_id": settings["workspace_id"], "connection_id": settings["connection_id"],
                 "api_version": "2025-09-03",
-            })) as db:
-                with db:
-                    db.execute("DELETE FROM tasks WHERE kind='search' AND id='all'")
-                    for identity in identities:
-                        enqueue(db, "page", identity)
+            }, initial_tasks=[("page", identity) for identity in identities])) as db:
                 collect_notion(api, db, follow_linked_pages=False)
                 finished = db.execute("SELECT value FROM metadata WHERE key='finished_at'").fetchone()[0]
                 records, _ = notion_records(db, settings, finished)
@@ -359,7 +357,7 @@ def refresh_document_access(root, settings, snapshots):
                     identity = api.request("GET", "users/me")
                     if identity.get("id") != config["connection_id"] or identity.get("bot", {}).get("workspace_id") != config["workspace_id"]:
                         revoke(); raise ValueError("Notion integration identity changed")
-                    visible, cursor = set(), ""
+                    visible = set()
                     roots = {scope["resource_id"] for scope in scopes} | waiting
                     def observe(item, identity):
                         visible.add(identity)
@@ -377,17 +375,7 @@ def refresh_document_access(root, settings, snapshots):
                                     known[identity] = revision
                                     previous["revision_pending_ids"] = sorted(set(previous.get("revision_pending_ids", [])) | {identity})
                                     write_json(path, result)
-                    # Small batches need only direct reads of their exact dependencies.
-                    while len(required) > 100:
-                        page = api.request("POST", "search", json={"page_size": 100, "filter": {"value": "page", "property": "object"}, **({"start_cursor": cursor} if cursor else {})})
-                        for item in page.get("results", []):
-                            if not item.get("archived") and not item.get("in_trash"):
-                                observe(item, item["id"])
-                        following = page.get("next_cursor") or ""
-                        if not following: break
-                        if following == cursor: raise ValueError("Notion access pagination did not advance")
-                        cursor = following
-                    for identity in sorted(required - visible):
+                    for identity in sorted(required):
                         try:
                             page = api.request("GET", "blocks/" + identity[6:] if identity.startswith("block:") else "pages/" + identity)
                             if not page.get("archived") and not page.get("in_trash"): observe(page, identity)

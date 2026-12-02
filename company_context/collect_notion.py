@@ -40,7 +40,7 @@ class Notion:
         raise RuntimeError("Notion transient retry exhausted")
 
 
-def open_store(path, identity):
+def open_store(path, identity, *, initial_tasks=(("search", "all"),)):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     db = sqlite3.connect(path)
@@ -53,6 +53,7 @@ def open_store(path, identity):
         CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS tasks (kind TEXT, id TEXT, cursor TEXT NOT NULL DEFAULT '', consumed INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, error TEXT, PRIMARY KEY(kind,id));
         CREATE TABLE IF NOT EXISTS objects (kind TEXT, id TEXT, payload TEXT NOT NULL, sha256 TEXT NOT NULL, captured_at TEXT NOT NULL, PRIMARY KEY(kind,id));
+        CREATE TABLE IF NOT EXISTS page_revisions (id TEXT PRIMARY KEY, revision TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS members (task_kind TEXT, task_id TEXT, object_kind TEXT, object_id TEXT, position INTEGER, PRIMARY KEY(task_kind,task_id,object_kind,object_id));
         CREATE TABLE IF NOT EXISTS omissions (kind TEXT, id TEXT, reason TEXT, PRIMARY KEY(kind,id,reason));
     """)
@@ -68,7 +69,8 @@ def open_store(path, identity):
         db.execute("INSERT OR IGNORE INTO metadata VALUES ('capture_schema','2')")
         db.execute("INSERT OR IGNORE INTO metadata VALUES ('capture_id',?)", (str(uuid.uuid4()),))
         db.executemany("INSERT OR IGNORE INTO metadata VALUES (?,?)", identity.items())
-        enqueue(db, "search", "all")
+        for kind, task_id in initial_tasks:
+            enqueue(db, kind, task_id)
     return db
 
 
@@ -82,6 +84,16 @@ def sanitize_files(value):
     if isinstance(value, dict):
         return {key: ("[temporary signed file URL omitted]" if key == "url" and ("expiry_time" in value or "X-Amz-Signature=" in str(child) or "X-Amz-Credential=" in str(child)) else sanitize_files(child)) for key, child in value.items()}
     return value
+
+
+def valid_page_revision(value):
+    if not isinstance(value, str) or not value.strip() or SECRET.search(value):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return value if parsed.utcoffset() is not None else None
 
 
 def retain(db, item, task, position, *, follow_linked_pages=True):
@@ -116,6 +128,12 @@ def retain(db, item, task, position, *, follow_linked_pages=True):
             if block_type == "unsupported":
                 db.execute("INSERT OR IGNORE INTO omissions VALUES (?,?,?)", (kind, identity, "unsupported_block"))
     payload = json.dumps(sanitize_files(item), sort_keys=True, ensure_ascii=False)
+    if kind == "page" and task == ("page", identity) and not item.get("archived") and not item.get("in_trash"):
+        revision = valid_page_revision(item.get("last_edited_time"))
+        if revision:
+            db.execute("INSERT INTO page_revisions(id,revision) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision", (identity, revision))
+        else:
+            db.execute("DELETE FROM page_revisions WHERE id=?", (identity,))
     if SECRET.search(payload):
         db.execute("DELETE FROM objects WHERE kind=? AND id=?", (kind, identity))
         db.execute("INSERT OR IGNORE INTO omissions VALUES (?,?,?)", (kind, identity, "credential_pattern"))
