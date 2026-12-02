@@ -13,15 +13,29 @@ def test_old_parent_pagination_precision_privacy_and_deduplication():
                 return {"messages": [{"ts": "1.000000", "reply_count": 2, "latest_reply": "10.000001"}, {"ts": "10.000000", "text": "root", "reply_count": 2}], "response_metadata": {"next_cursor": "next"}}
             return {"messages": [{"ts": "1.000000", "reply_count": 2, "latest_reply": "10.000001"}, {"ts": "20.000000", "text": "excluded"}]}
         if params["ts"] == "1.000000":
-            return {"messages": [{"ts": "1.000000"}, {"ts": "10.000001", "thread_ts": "1.000000", "text": "reply", "files": [{"private": "data"}]}, {"ts": "11.000000", "text": "safe", "attachments": [{"token": "xoxb-" + "a" * 32}]}]}
+            return {"messages": [{"ts": "1.000000"}, {"ts": "10.000001", "thread_ts": "1.000000", "text": "reply", "edited": {"ts": "10.000002", "user": "U001"}, "files": [{"private": "data"}]}, {"ts": "11.000000", "text": "safe", "attachments": [{"token": "xoxb-" + "a" * 32}]}]}
         return {"messages": [{"ts": "10.000000", "text": "root", "reply_count": 2}]}
     result = capture_channel_range(fetch, "C001", 10, 20)
     assert {m["ts"] for m in result} == {"10.000000", "10.000001"}
-    assert next(m for m in result if m["ts"] == "10.000001") == {"ts": "10.000001", "thread_ts": "1.000000", "text": "reply"}
+    assert next(m for m in result if m["ts"] == "10.000001") == {"ts": "10.000001", "thread_ts": "1.000000", "text": "reply", "edited": {"ts": "10.000002"}}
     assert sum(method.endswith("replies") and params["ts"] == "1.000000" for method, params in calls) == 1
 
 
-@pytest.mark.parametrize("page", [{"messages": [], "has_more": True}, {"ok": False}, {"messages": "bad"}])
+def test_null_cursor_ends_capture_with_the_last_page():
+    message = {"ts": "12.000000", "text": "last page"}
+    page = {"messages": [message], "response_metadata": {"next_cursor": None}}
+    assert capture_channel_range(lambda *a, **kw: page, "C001", 10, 20) == [message]
+
+
+@pytest.mark.parametrize("page", [
+    {"messages": [], "has_more": True},
+    {"messages": [], "has_more": True, "response_metadata": {"next_cursor": None}},
+    {"messages": [], "response_metadata": []},
+    {"messages": [], "response_metadata": ""},
+    {"messages": [], "response_metadata": 0},
+    {"ok": False},
+    {"messages": "bad"},
+])
 def test_incomplete_pages_fail(page):
     with pytest.raises(IncompleteSlackCapture):
         capture_channel_range(lambda *a, **kw: page, "C001", 10, 20)

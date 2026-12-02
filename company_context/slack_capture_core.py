@@ -1,5 +1,3 @@
-"""Dependency-free Slack channel capture primitives."""
-
 from decimal import Decimal, InvalidOperation
 import json
 import re
@@ -31,10 +29,12 @@ def thread_candidate(message, since, until):
 def page_cursor(page):
     if not isinstance(page, dict) or page.get("ok") is False:
         raise IncompleteSlackCapture("Slack returned an incomplete page")
-    metadata = page.get("response_metadata") or {}
+    metadata = page.get("response_metadata", {})
     if not isinstance(metadata, dict):
         raise IncompleteSlackCapture("Invalid Slack pagination metadata")
-    cursor = metadata.get("next_cursor", "")
+    cursor = metadata.get("next_cursor")
+    if cursor is None:
+        cursor = ""
     if not isinstance(cursor, str) or (page.get("has_more") and not cursor):
         raise IncompleteSlackCapture("Incomplete Slack pagination without a cursor")
     return cursor
@@ -120,7 +120,6 @@ def capture_channel_range(fetch, channel, since, until):
             return
         safe = {key: value for key, value in message.items()
                 if key in _ALLOWED_FIELDS and (key == "edited" or isinstance(value, (str, int, float, bool)) or value is None)}
-        # Nested objects can carry arbitrary fields; preserve only the edited timestamp.
         if "edited" in safe:
             edited = safe["edited"]
             safe["edited"] = {"ts": edited["ts"]} if isinstance(edited, dict) and isinstance(edited.get("ts"), str) else {}

@@ -127,9 +127,9 @@ def test_resumes_saved_history_and_reply_pages_after_reopening_database(tmp_path
             assert not params.get("ts") or params["ts"] == "5"
             pages = {
                 ("conversations.history", ""): ([{"ts": "12"}], "history-page-2"),
-                ("conversations.history", "history-page-2"): ([{"ts": "5", "reply_count": 2, "latest_reply": "16"}], ""),
+                ("conversations.history", "history-page-2"): ([{"ts": "5", "reply_count": 2, "latest_reply": "16"}], None),
                 ("conversations.replies", ""): ([{"ts": "15", "thread_ts": "5"}], "reply-page-2"),
-                ("conversations.replies", "reply-page-2"): ([{"ts": "16", "thread_ts": "5"}], ""),
+                ("conversations.replies", "reply-page-2"): ([{"ts": "16", "thread_ts": "5"}], None),
             }
             if cursor == self.interrupt_at:
                 raise RuntimeError("interrupted")

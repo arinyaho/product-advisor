@@ -114,8 +114,8 @@ def save_messages(db, channel, messages, since, until):
         db.execute("INSERT INTO messages VALUES (?, ?, ?, ?) ON CONFLICT(channel, ts) DO UPDATE SET payload=excluded.payload, sha256=excluded.sha256", (channel, ts, payload, hashlib.sha256(payload.encode()).hexdigest()))
 
 
-class ExpiredSlackCursor(RuntimeError):
-    """Slack rejected a nonempty pagination cursor."""
+class _InvalidSlackCursor(RuntimeError):
+    pass
 
 
 def collect_channel(api, db, identity, since, until, previous=None, *, restarted=False):
@@ -130,7 +130,7 @@ def collect_channel(api, db, identity, since, until, previous=None, *, restarted
             return api.get(method, **params)
         except RuntimeError as error:
             if str(error) == "invalid_cursor" and params["cursor"] and not restarted:
-                raise ExpiredSlackCursor from error
+                raise _InvalidSlackCursor from error
             raise
 
     def next_pending_thread():
@@ -153,12 +153,12 @@ def collect_channel(api, db, identity, since, until, previous=None, *, restarted
                     db.execute("INSERT OR IGNORE INTO threads(channel, ts, revision) VALUES (?, ?, ?)", (identity, message["ts"], revision))
                     prior = previous.execute("SELECT revision,audited_at FROM threads WHERE channel=? AND ts=? AND done=1", (identity, message["ts"])).fetchone() if previous else None
                     if prior and prior[0] == revision and prior[1] and until - prior[1] < 86400 and message.get("latest_reply") and float(message["latest_reply"]) <= prior_until:
-                        # Slack has no edit cursor: unchanged replies are re-read at least daily.
+                        # Slack has no edit cursor, so reuse expires after one day.
                         rows = [json.loads(r[0]) for r in previous.execute("SELECT payload FROM messages WHERE channel=? AND json_extract(payload,'$.thread_ts')=? AND ts!=?", (identity, message["ts"], message["ts"]))]
                         save_messages(db, identity, rows, since, until)
                         db.execute("UPDATE threads SET done=1,audited_at=? WHERE channel=? AND ts=?", (prior[1], identity, message["ts"]))
                 db.execute("UPDATE channels SET info=?, cursor=?, history_done=? WHERE id=?", (json.dumps(info), following, int(not following), identity))
-    except ExpiredSlackCursor:
+    except _InvalidSlackCursor:
         reset_channel(db, identity)
         return collect_channel(api, db, identity, since, until, previous, restarted=True)
     except IncompleteSlackCapture as error:
