@@ -24,9 +24,15 @@ from company_context import context
 
 LIMIT = 20 * 1024 * 1024
 LOCAL_OLLAMA = "http://127.0.0.1:11434/v1"
+OPENROUTER = "https://openrouter.ai/api/v1"
 DEFAULT = {
     "chat_url": LOCAL_OLLAMA, "embedding_url": LOCAL_OLLAMA,
     "chat_model": "", "embedding_model": "", "dimensions": 0,
+}
+OPENROUTER_DEFAULT = {
+    "chat_url": OPENROUTER, "embedding_url": OPENROUTER,
+    "chat_model": "anthropic/claude-haiku-5.5",
+    "embedding_model": "qwen/qwen3-embedding-4b", "dimensions": 2560,
 }
 
 
@@ -44,11 +50,21 @@ def read(path, default):
     return json.loads(path.read_text()) if path.exists() else default
 
 
-def allowed(url):
+def model_bases():
     bases = os.environ.get("PRODUCT_ADVISOR_MODEL_BASES", LOCAL_OLLAMA).split(",")
+    return {value.strip().rstrip("/") for value in bases if value.strip()}
+
+
+def defaults():
+    return OPENROUTER_DEFAULT if OPENROUTER in model_bases() else DEFAULT
+
+
+def allowed(url):
     url = url.strip().rstrip("/") if isinstance(url, str) else None
-    if not url or url not in {value.strip().rstrip("/") for value in bases}:
+    if not url or url not in model_bases():
         raise ValueError('Model endpoint is not approved')
+    if url == OPENROUTER:
+        return context.validate_model_url(url, "openrouter")
     try:
         ipaddress.ip_address(urlsplit(url).hostname)
     except ValueError:
@@ -57,10 +73,14 @@ def allowed(url):
 
 
 def status(root):
-    settings = read(root / 'settings.json', DEFAULT.copy())
+    settings = read(root / 'settings.json', defaults())
     public = {k: settings.get(k, DEFAULT[k]) for k in DEFAULT}
     public.update({k + '_key_set': bool(settings.get(k + '_key')) for k in ('chat', 'embedding')})
-    return {'books': read(root / 'books.json', []), 'settings': public, 'active_version': read(root / 'active.json', {}).get('version')}
+    return {
+        "books": read(root / "books.json", []), "settings": public,
+        "active_version": read(root / "active.json", {}).get("version"),
+        "openrouter_enabled": OPENROUTER in model_bases(),
+    }
 
 
 def model_config(settings, directory):
@@ -68,6 +88,10 @@ def model_config(settings, directory):
     for kind in ('chat', 'embedding'):
         allowed(config[kind + '_url'])
         key = settings.get(kind + '_key')
+        if config[kind + "_url"] == OPENROUTER:
+            if not key:
+                raise ValueError("Set the OpenRouter key for each selected OpenRouter endpoint")
+            config["external_provider"] = "openrouter"
         if key:
             path = directory / (kind + '.key')
             path.write_text(key)
@@ -99,7 +123,12 @@ class TextExtractor(HTMLParser):
 
 class TextbookModels(context.Models):
     async def request(self, kind, endpoint, payload):
-        if kind == "chat" and self.config["chat_url"] == LOCAL_OLLAMA:
+        base = allowed(self.config[kind + "_url"])
+        if base == OPENROUTER:
+            payload = {**payload, "provider": {"zdr": True, "data_collection": "deny"}}
+            if kind == "chat" and payload["model"] == OPENROUTER_DEFAULT["chat_model"]:
+                payload["reasoning"] = {"enabled": False}
+        elif kind == "chat" and base == LOCAL_OLLAMA:
             payload = {**payload, "reasoning_effort": "none"}
         return await super().request(kind, endpoint, payload)
 
@@ -158,7 +187,7 @@ def records(root, books):
 
 async def build(root):
     books = read(root / 'books.json', [])
-    settings = read(root / 'settings.json', DEFAULT.copy())
+    settings = read(root / 'settings.json', defaults())
     if not books or not all(settings.get(key) for key in ("chat_model", "embedding_model", "dimensions")):
         raise ValueError("Register textbooks and configure models first")
     snapshot = records(root, books)
@@ -167,9 +196,10 @@ async def build(root):
     generation.mkdir(mode=0o700)
     try:
         config = model_config(settings, generation)
-        models = TextbookModels(config, max_calls=100000, budget=100000, ingestion=True)
+        budget = 5.0 if config.get("external_provider") == "openrouter" else 100000
+        models = TextbookModels(config, max_calls=100000, budget=budget, ingestion=True)
         await context.build(snapshot, generation / 'index', models)
-        corpus, rag = await context.open_index(generation / 'index', context.Models(config))
+        corpus, rag = await context.open_index(generation / 'index', TextbookModels(config))
         try:
             first = snapshot["records"][0]
             probe = " ".join(first["text"].split())[:160] or first["title"]
@@ -196,7 +226,7 @@ async def search(root, request):
     config = read(generation / 'config.json', {})
     for field in ('chat_url', 'embedding_url'):
         allowed(config[field])
-    corpus, rag = await context.open_index(generation / 'index', context.Models(config, max_calls=100000, budget=100000))
+    corpus, rag = await context.open_index(generation / 'index', TextbookModels(config))
     try:
         result = await context.search(corpus, rag, request.get('query', ''), request.get('mode', 'mix'), request.get('k', 5))
         return {
@@ -235,7 +265,8 @@ def main():
     if args.command == 'status':
         return status(root)
     if args.command == 'settings':
-        settings = read(root / 'settings.json', DEFAULT.copy())
+        settings = read(root / 'settings.json', defaults()).copy()
+        previous_urls = {kind: settings.get(kind + "_url") for kind in ("chat", "embedding")}
         for field in DEFAULT:
             if field not in request:
                 raise ValueError('Missing setting')
@@ -248,11 +279,14 @@ def main():
             elif not isinstance(value, str) or not value.strip() or len(value) > 512:
                 raise ValueError('Invalid model')
             settings[field] = value
-        for field in ('chat_key', 'embedding_key'):
+        for kind in ("chat", "embedding"):
+            field = kind + "_key"
             if field in request:
                 if not isinstance(request[field], str) or len(request[field]) > 8192:
                     raise ValueError('Invalid credential')
                 settings[field] = request[field]
+            elif settings[kind + "_url"] != previous_urls[kind]:
+                settings.pop(field, None)
         write(root / 'settings.json', settings)
         return status(root)
     if args.command == 'upload':

@@ -5,7 +5,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
@@ -69,6 +69,35 @@ def test_public_endpoint_rejected():
             pass
         else:
             raise AssertionError('Public model address accepted')
+
+
+def test_openrouter_is_an_explicit_default_with_zdr_for_both_roles(tmp_path):
+    with patch.dict("os.environ", {"PRODUCT_ADVISOR_MODEL_BASES": f"{private.LOCAL_OLLAMA},{private.OPENROUTER}"}):
+        state = private.status(tmp_path)
+        assert state["openrouter_enabled"]
+        assert state["settings"]["chat_model"] == "anthropic/claude-haiku-5.5"
+        assert state["settings"]["embedding_model"] == "qwen/qwen3-embedding-4b"
+        assert state["settings"]["dimensions"] == 2560
+        keys = {"chat_key": "synthetic-chat", "embedding_key": "synthetic-embedding"}
+        config = private.model_config(dict(private.defaults(), **keys), tmp_path)
+        assert config["external_provider"] == "openrouter"
+        models = private.TextbookModels(config)
+        with patch.object(private.context.Models, "request", new_callable=AsyncMock) as request:
+            for kind in ("chat", "embedding"):
+                asyncio.run(models.request(kind, "/test", {"model": config[kind + "_model"]}))
+                assert request.await_args.args[2]["provider"] == {"zdr": True, "data_collection": "deny"}
+    with patch.dict("os.environ", {"PRODUCT_ADVISOR_MODEL_BASES": private.LOCAL_OLLAMA}):
+        assert not private.status(tmp_path)["openrouter_enabled"]
+        assert private.defaults()["chat_url"] == private.LOCAL_OLLAMA
+
+
+def test_endpoint_change_does_not_reuse_existing_credential(tmp_path):
+    with patch.dict("os.environ", {"PRODUCT_ADVISOR_MODEL_BASES": f"{private.LOCAL_OLLAMA},{private.OPENROUTER}"}):
+        local = dict(private.OPENROUTER_DEFAULT, chat_url=private.LOCAL_OLLAMA, chat_key="synthetic-local")
+        assert json.loads(cli(tmp_path, "settings", local).stdout)["settings"]["chat_key_set"]
+        result = cli(tmp_path, "settings", private.OPENROUTER_DEFAULT)
+        assert result.returncode == 0
+        assert not json.loads(result.stdout)["settings"]["chat_key_set"]
 
 
 def test_epub_local_text_and_duplicate(tmp_path):
