@@ -35,6 +35,8 @@ CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
     "internal_server_error", "server_error", "overloaded_error",
 }
 CHUNK_CHARACTERS = 1600
+MAX_SNAPSHOT_RECORDS = 100_000
+MAX_SNAPSHOT_CHARACTERS = 100_000_000
 JIRA_TENANT = re.compile(r"[a-z0-9-]+\.atlassian\.net")
 JIRA_PROJECT = re.compile(r"[A-Z][A-Z0-9_]{0,29}")
 JIRA_ISSUE_ID = re.compile(r"[0-9]{1,32}")
@@ -104,9 +106,9 @@ class Corpus:
         if not isinstance(snapshot.get("principal"), str) or not snapshot["principal"].strip():
             raise ValueError("A snapshot must name its single authorized reader")
         rows = snapshot.get("records")
-        if not isinstance(rows, list) or len(rows) > 100_000:
+        if not isinstance(rows, list) or len(rows) > MAX_SNAPSHOT_RECORDS:
             raise ValueError("Provide at most 100000 authorized source records")
-        if sum(len(r.get("text", "")) for r in rows if isinstance(r.get("text"), str)) > 100_000_000:
+        if sum(len(r.get("text", "")) for r in rows if isinstance(r.get("text"), str)) > MAX_SNAPSHOT_CHARACTERS:
             raise ValueError("Snapshot exceeds the 100 million character memory bound")
         self.snapshot = snapshot
         self.principal = snapshot["principal"]

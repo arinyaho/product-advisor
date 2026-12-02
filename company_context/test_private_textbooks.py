@@ -4,9 +4,11 @@ import io
 import json
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
@@ -105,9 +107,18 @@ def test_build_with_short_first_page_publishes_and_preserves_citations(tmp_path,
     assert cli(tmp_path, 'upload', {
         'filename': 'book.pdf', 'title': 'Textbook', 'content': base64.b64encode(data).decode(),
     }).returncode == 0
-    monkeypatch.setattr(private, 'textbook_pages', lambda *_: iter([
-        ('1', None), ('A pilot tests customer willingness to pay.', None),
-    ]))
+    epub = epub_archive('<p>A pilot measures the result.</p>')
+    assert cli(tmp_path, 'upload', {
+        'filename': 'book.epub', 'title': 'EPUB', 'content': base64.b64encode(epub).decode(),
+    }).returncode == 0
+    extract = private.textbook_pages
+
+    def pages(filename, content):
+        if filename.endswith('.pdf'):
+            yield '1', None
+        yield from extract(filename, content)
+
+    monkeypatch.setattr(private, 'textbook_pages', pages)
     monkeypatch.setattr(private.context.Models, 'extract', SyntheticModels.extract)
     monkeypatch.setattr(private.context.Models, 'embed', SyntheticModels.embed)
 
@@ -115,21 +126,81 @@ def test_build_with_short_first_page_publishes_and_preserves_citations(tmp_path,
         built = await private.build(tmp_path)
         found = await private.search(tmp_path, {'query': 'pilot', 'mode': 'naive'})
         assert found['retrieval']['index_version'] == built['active_version']
-        assert {row['location']['pdf_page'] for row in found['results']} == {1, 2}
+        assert {(row['location']['pdf_page'], row['section']) for row in found['results']} == {
+            (1, None), (2, None), (None, 'chapter.xhtml'),
+        }
 
     asyncio.run(exercise())
 
 
-def test_epub_local_text_and_duplicate(tmp_path):
-    import zipfile
+def epub_archive(markup, *, include_mimetype=True):
     data = io.BytesIO()
-    with zipfile.ZipFile(data, 'w') as archive:
-        archive.writestr('chapter.xhtml', '<html><body><h1>Example</h1><p>Local text</p><script>hidden</script></body></html>')
-    request = {'filename': 'book.epub', 'title': 'Book', 'content': base64.b64encode(data.getvalue()).decode()}
+    with zipfile.ZipFile(data, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        if include_mimetype:
+            archive.writestr('mimetype', 'application/epub+zip', compress_type=zipfile.ZIP_STORED)
+        archive.writestr('chapter.xhtml', markup)
+    return data.getvalue()
+
+
+def test_epub_local_text_and_duplicate(tmp_path):
+    content = epub_archive(
+        '<html><head><title>Example</title></head><body>Intro<h3>Chapter</h3>'
+        '<p>Local text<br/>Second line</p><script>hidden</script></body></html>'
+    )
+    request = {'filename': 'book.epub', 'title': 'Book', 'content': base64.b64encode(content).decode()}
     first = cli(tmp_path, 'upload', request)
     books = json.loads(first.stdout)['books']
     snapshot = private.records(tmp_path, books)
-    assert 'Local text' in snapshot['records'][0]['text']
+    assert snapshot['records'][0]['text'].splitlines() == ['Example', 'Intro', 'Chapter', 'Local text', 'Second line']
     assert 'hidden' not in snapshot['records'][0]['text']
     assert snapshot['records'][0]['section'] == 'chapter.xhtml'
     assert json.loads(cli(tmp_path, 'upload', request).stdout)['error'] == 'duplicate_book'
+
+
+def test_upload_rejects_a_zip_without_an_epub_signature(tmp_path):
+    content = epub_archive('<p>Some content</p>', include_mimetype=False)
+    response = cli(tmp_path, 'upload', {
+        'filename': 'archive.epub', 'title': 'Archive', 'content': base64.b64encode(content).decode(),
+    })
+    assert response.returncode == 1
+    assert json.loads(response.stdout) == {'error': 'invalid_book'}
+
+
+def test_epub_records_skip_whitespace_only_slices(tmp_path):
+    content = epub_archive('<p>Visible text' + ' ' * 1_900_000 + '</p>')
+    response = cli(tmp_path, 'upload', {
+        'filename': 'book.epub', 'title': 'Book', 'content': base64.b64encode(content).decode(),
+    })
+    assert response.returncode == 0
+    books = json.loads(response.stdout)['books']
+    snapshot = private.records(tmp_path, books)
+    assert len(snapshot['records']) == 1
+    assert snapshot['records'][0]['text'].strip() == 'Visible text'
+
+
+def test_epub_preserves_utf16_xhtml():
+    markup = '<?xml version="1.0" encoding="UTF-16"?><p>교과서 본문</p>'
+    content = epub_archive(markup.encode('utf-16'))
+    assert list(private.textbook_pages('book.epub', content)) == [('교과서 본문\n', 'chapter.xhtml')]
+
+
+@pytest.mark.parametrize('limit,threshold', [('MAX_SNAPSHOT_CHARACTERS', 15), ('MAX_SNAPSHOT_RECORDS', 1)])
+@pytest.mark.parametrize('legacy', [False, True])
+def test_upload_rejects_catalog_growth_past_corpus_limits(tmp_path, monkeypatch, limit, threshold, legacy):
+    monkeypatch.setattr(private.context, limit, threshold, raising=False)
+    monkeypatch.setattr(private.os, 'umask', lambda _: None)
+    monkeypatch.setattr(sys, 'argv', ['private_textbooks.py', '--root', str(tmp_path), 'upload'])
+
+    def upload(text):
+        data = base64.b64encode(epub_archive(f'<p>{text}</p>')).decode()
+        request = {'filename': 'book.epub', 'title': 'Book', 'content': data}
+        monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps(request)))
+        return private.main()
+
+    first = upload('First text')
+    if legacy:
+        private.write(tmp_path / 'books.json', first['books'])
+    with pytest.raises(ValueError, match='Textbook catalog exceeds'):
+        upload('Second text')
+    assert private.status(tmp_path) == first
+    assert len(list((tmp_path / 'uploads').iterdir())) == 1

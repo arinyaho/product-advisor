@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import base64
+from codecs import BOM_UTF16_BE, BOM_UTF16_LE
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
@@ -24,6 +25,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from company_context import context
 
 LIMIT = 20 * 1024 * 1024
+MAX_BOOK_CHARACTERS = 50_000_000
+RECORD_CHARACTERS = 1_900_000
+EPUB_MIMETYPE = b"application/epub+zip"
 LOCAL_OLLAMA = "http://127.0.0.1:11434/v1"
 DEFAULT = {
     "chat_url": LOCAL_OLLAMA, "embedding_url": LOCAL_OLLAMA,
@@ -61,7 +65,11 @@ def status(root):
     settings = read(root / 'settings.json', DEFAULT.copy())
     public = {k: settings.get(k, DEFAULT[k]) for k in DEFAULT}
     public.update({k + '_key_set': bool(settings.get(k + '_key')) for k in ('chat', 'embedding')})
-    return {'books': read(root / 'books.json', []), 'settings': public, 'active_version': read(root / 'active.json', {}).get('version')}
+    books = [
+        {key: book[key] for key in ('id', 'title', 'filename', 'sha256')}
+        for book in read(root / 'books.json', [])
+    ]
+    return {'books': books, 'settings': public, 'active_version': read(root / 'active.json', {}).get('version')}
 
 
 def model_config(settings, directory):
@@ -78,19 +86,32 @@ def model_config(settings, directory):
 
 
 class TextExtractor(HTMLParser):
+    block_tags = {
+        'title', 'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li',
+        'article', 'section', 'blockquote', 'pre', 'td', 'th',
+    }
+
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts = []
         self.hidden = 0
 
     def handle_starttag(self, tag, attrs):
-        if tag.lower() in ('script', 'style'):
+        if tag in ('script', 'style'):
             self.hidden += 1
+        elif tag == 'br':
+            self.parts.append('\n')
+        elif tag in self.block_tags:
+            self.end_line()
 
     def handle_endtag(self, tag):
-        if tag.lower() in ('script', 'style') and self.hidden:
+        if tag in ('script', 'style') and self.hidden:
             self.hidden -= 1
-        if tag.lower() in ('p', 'div', 'h1', 'h2', 'li', 'br'):
+        if tag in self.block_tags:
+            self.end_line()
+
+    def end_line(self):
+        if self.parts and not self.parts[-1].endswith('\n'):
             self.parts.append('\n')
 
     def handle_data(self, data):
@@ -105,8 +126,15 @@ class TextbookModels(context.Models):
         return await super().request(kind, endpoint, payload)
 
 
+def validate_epub_signature(data):
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        mime = archive.getinfo("mimetype")
+        if (mime.header_offset != 0 or mime.compress_type != zipfile.ZIP_STORED
+                or mime.file_size != len(EPUB_MIMETYPE) or archive.read(mime) != EPUB_MIMETYPE):
+            raise ValueError("Invalid EPUB media type")
+
+
 def textbook_pages(filename, data):
-    from pypdf import PdfReader
     if filename.endswith(".epub"):
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             entries = archive.infolist()
@@ -115,10 +143,14 @@ def textbook_pages(filename, data):
             for entry in entries:
                 if entry.filename.lower().endswith((".xhtml", ".html", ".htm")):
                     parser = TextExtractor()
-                    parser.feed(archive.read(entry).decode("utf-8", errors="replace"))
+                    content = archive.read(entry)
+                    encoding = "utf-16" if content.startswith((BOM_UTF16_BE, BOM_UTF16_LE)) else "utf-8-sig"
+                    parser.feed(content.decode(encoding, errors="replace"))
                     parser.close()
                     yield "".join(parser.parts), entry.filename
     else:
+        from pypdf import PdfReader
+
         pdf = PdfReader(io.BytesIO(data))
         if pdf.is_encrypted:
             raise ValueError("Encrypted PDF")
@@ -126,32 +158,52 @@ def textbook_pages(filename, data):
             yield page.extract_text() or "", None
 
 
+def textbook_parts(filename, data):
+    for number, (text, section) in enumerate(textbook_pages(filename.lower(), data), 1):
+        for part, start in enumerate(range(0, len(text), RECORD_CHARACTERS)):
+            passage = text[start:start + RECORD_CHARACTERS]
+            if passage.strip():
+                yield number, section, part, passage
+
+
+def book_path(root, book):
+    return root / 'uploads' / (book['id'] + Path(book['filename']).suffix.lower())
+
+
+def read_original(root, book):
+    data = book_path(root, book).read_bytes()
+    if hashlib.sha256(data).hexdigest() != book["sha256"]:
+        raise ValueError("Textbook differs from its registered original")
+    return data
+
+
+def index_size(filename, data):
+    count = characters = 0
+    for _, _, _, passage in textbook_parts(filename, data):
+        count += 1
+        characters += len(passage)
+    return {"index_records": count, "index_characters": characters}
+
+
 def records(root, books):
     rows = []
     now = datetime.now(timezone.utc).isoformat()
     for book in books:
-        path = root / 'uploads' / (book['id'] + Path(book['filename']).suffix.lower())
-        data = path.read_bytes()
-        if hashlib.sha256(data).hexdigest() != book["sha256"]:
-            raise ValueError("Textbook differs from its registered original")
-        for number, (text, section) in enumerate(textbook_pages(path.name, data), 1):
-            if not text.strip():
-                continue
-            for part, start in enumerate(range(0, len(text), 1_900_000)):
-                rows.append({
-                    "source_id": f"{book['id']}:{number}:{part}",
-                    "source_type": "docs",
-                    "url": f"https://private.invalid/textbooks/{book['id']}/page/{number}",
-                    "title": book["title"],
-                    "text": text[start:start + 1_900_000],
-                    "author": None,
-                    "record_kind": "source",
-                    "collected_at": now,
-                    "updated_at": None,
-                    "occurred_at": None,
-                    "pdf_page": number if section is None else None,
-                    "section": section,
-                })
+        for number, section, part, passage in textbook_parts(book['filename'], read_original(root, book)):
+            rows.append({
+                "source_id": f"{book['id']}:{number}:{part}",
+                "source_type": "docs",
+                "url": f"https://private.invalid/textbooks/{book['id']}/page/{number}",
+                "title": book["title"],
+                "text": passage,
+                "author": None,
+                "record_kind": "source",
+                "collected_at": now,
+                "updated_at": None,
+                "occurred_at": None,
+                "pdf_page": number if section is None else None,
+                "section": section,
+            })
     if not rows:
         raise ValueError('No extractable textbook text')
     return {'principal': 'private-textbook-owner', 'records': rows}
@@ -270,21 +322,29 @@ def main():
         if not isinstance(encoded, str) or len(encoded) > (LIMIT + 2) // 3 * 4:
             raise ValueError("Invalid textbook size")
         data = base64.b64decode(encoded, validate=True)
-        format_matches = (data.startswith(b"%PDF-") if filename.lower().endswith(".pdf")
-                          else zipfile.is_zipfile(io.BytesIO(data)))
-        if len(data) > LIMIT or not format_matches:
+        if len(data) > LIMIT:
             raise ValueError("Invalid textbook format")
-        text_size = sum(len(text) for text, _ in textbook_pages(filename.lower(), data) if text.strip())
-        if not 0 < text_size <= 50_000_000:
+        if filename.lower().endswith(".epub"):
+            validate_epub_signature(data)
+        elif not data.startswith(b"%PDF-"):
+            raise ValueError("Invalid textbook format")
+        size = index_size(filename, data)
+        if not 0 < size["index_characters"] <= MAX_BOOK_CHARACTERS:
             raise ValueError("Textbook must contain extractable text within the size limit")
         books = read(root / 'books.json', [])
         digest = hashlib.sha256(data).hexdigest()
         if any(book.get("sha256") == digest for book in books):
             raise FileExistsError("Duplicate textbook")
-        identity = uuid4().hex
-        path = root / 'uploads' / (identity + Path(filename).suffix.lower())
+        for book in books:
+            if "index_records" not in book or "index_characters" not in book:
+                book.update(index_size(book["filename"], read_original(root, book)))
+        if (size["index_records"] + sum(book["index_records"] for book in books) > context.MAX_SNAPSHOT_RECORDS
+                or size["index_characters"] + sum(book["index_characters"] for book in books) > context.MAX_SNAPSHOT_CHARACTERS):
+            raise ValueError("Textbook catalog exceeds the index size limits")
+        book = {"id": uuid4().hex, "title": title.strip(), "filename": filename, "sha256": digest, **size}
+        path = book_path(root, book)
         path.write_bytes(data)
-        books.append({"id": identity, "title": title.strip(), "filename": filename, "sha256": digest})
+        books.append(book)
         try:
             write(root / 'books.json', books)
         except OSError:
