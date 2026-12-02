@@ -35,6 +35,7 @@ LIMIT = 20 * 1024 * 1024
 MAX_BOOK_CHARACTERS = 50_000_000
 RECORD_CHARACTERS = 1_900_000
 EPUB_MIMETYPE = b"application/epub+zip"
+EPUB_EXTRACT_LIMIT = 80 * 1024 * 1024
 LOCAL_OLLAMA = "http://127.0.0.1:11434/v1"
 OPENROUTER = "https://openrouter.ai/api/v1"
 MODEL_ROLES = ("chat", "embedding", "embedding_backup")
@@ -316,21 +317,25 @@ def epub_path(base, reference):
     return resolved
 
 
-def epub_spine(archive, names):
+def epub_spine(archive, members):
     ns = {
         'c': 'urn:oasis:names:tc:opendocument:xmlns:container',
         'o': 'http://www.idpf.org/2007/opf',
     }
-    if archive.getinfo('META-INF/container.xml').file_size > 256 * 1024:
-        raise ValueError('EPUB metadata exceeds the size limit')
-    container = ET.fromstring(archive.read('META-INF/container.xml'))
+    container_entry = members['META-INF/container.xml']
+    metadata_size = container_entry.file_size
+    if metadata_size > EPUB_EXTRACT_LIMIT:
+        raise ValueError('EPUB exceeds extraction limits')
+    container = ET.fromstring(archive.read(container_entry))
     rootfile = container.find('./c:rootfiles/c:rootfile[@media-type="application/oebps-package+xml"]', ns)
     if container.tag != f"{{{ns['c']}}}container" or rootfile is None:
         raise ValueError("Missing EPUB package")
     package_path = epub_path('', rootfile.attrib['full-path'])
-    if archive.getinfo(package_path).file_size > 256 * 1024:
-        raise ValueError('EPUB metadata exceeds the size limit')
-    package = ET.fromstring(archive.read(package_path))
+    package_entry = members[package_path]
+    metadata_size += package_entry.file_size
+    if metadata_size > EPUB_EXTRACT_LIMIT:
+        raise ValueError('EPUB exceeds extraction limits')
+    package = ET.fromstring(archive.read(package_entry))
     manifest = package.find('o:manifest', ns)
     spine = package.find('o:spine', ns)
     if package.tag != f"{{{ns['o']}}}package" or manifest is None or spine is None:
@@ -347,19 +352,18 @@ def epub_spine(archive, names):
         media = item.attrib['media-type']
         if 'nav' not in item.get('properties', '').split() and media in ('application/xhtml+xml', 'image/svg+xml'):
             path = epub_path(package_path, item.attrib['href'])
-            if path not in names:
+            if path not in members:
                 raise ValueError("Missing EPUB spine member")
-            selected.append((path, media))
-    return selected
+            selected.append((members[path], media))
+    return selected, metadata_size
 
 
-def epub_entry_pages(archive, entries, include_metadata_only=False):
-    total = 0
-    for path, media in entries:
-        total += archive.getinfo(path).file_size
-        if total > 80 * 1024 * 1024:
+def epub_entry_pages(archive, entries, total=0, *, include_metadata_only=False):
+    for entry, media in entries:
+        total += entry.file_size
+        if total > EPUB_EXTRACT_LIMIT:
             raise ValueError('EPUB exceeds extraction limits')
-        content = archive.read(path)
+        content = archive.read(entry)
         if media == 'image/svg+xml':
             svg = ET.fromstring(content)
 
@@ -385,7 +389,7 @@ def epub_entry_pages(archive, entries, include_metadata_only=False):
             parser.feed(content.decode(encoding, errors='replace'))
             parser.close()
             text = ''.join(parser.parts) if parser.has_body_text or include_metadata_only else ''
-        yield text, path
+        yield text, entry.filename
 
 
 def epub_pages(data, legacy=False):
@@ -395,25 +399,30 @@ def epub_pages(data, legacy=False):
         entries = archive.infolist()
         if len(entries) > 10_000:
             raise ValueError("EPUB exceeds extraction limits")
-        names = {row.filename for row in entries}
-        if len(names) != len(entries):
-            raise ValueError("Duplicate EPUB member")
+        members = {row.filename: row for row in entries}
+        duplicate_members = len(members) != len(entries)
         if not legacy:
-            mime = archive.getinfo('mimetype')
+            if duplicate_members:
+                raise ValueError("Duplicate EPUB member")
+            mime = members['mimetype']
             if (mime.header_offset != 0 or mime.compress_type != zipfile.ZIP_STORED
                     or mime.file_size != len(EPUB_MIMETYPE) or archive.read(mime) != EPUB_MIMETYPE):
                 raise ValueError("Invalid EPUB media type")
-            yield from epub_entry_pages(archive, epub_spine(archive, names))
+            selected, metadata_size = epub_spine(archive, members)
+            yield from epub_entry_pages(archive, selected, metadata_size)
             return
-        try:
-            pages = list(epub_entry_pages(archive, epub_spine(archive, names)))
-        except (ET.ParseError, KeyError, ValueError):
-            pages = []
+        pages = []
+        if not duplicate_members:
+            try:
+                selected, metadata_size = epub_spine(archive, members)
+                pages = list(epub_entry_pages(archive, selected, metadata_size))
+            except (ET.ParseError, KeyError, ValueError):
+                pass
         if any(text.strip() for text, _ in pages):
             yield from pages
             return
         html_entries = (
-            (entry.filename, 'application/xhtml+xml') for entry in entries
+            (entry, 'application/xhtml+xml') for entry in entries
             if entry.filename.lower().endswith(('.xhtml', '.html', '.htm'))
         )
         yield from epub_entry_pages(archive, html_entries, include_metadata_only=True)
@@ -549,11 +558,13 @@ def read_original(root, book):
         yield data
 
 
-def index_size(filename, data, legacy=False):
+def index_size(filename, data, legacy=False, *, max_characters=None):
     count = characters = 0
     for _, _, _, passage in textbook_parts(filename, data, legacy=legacy):
         count += 1
         characters += len(passage)
+        if max_characters is not None and characters > max_characters:
+            raise ValueError("Textbook must contain extractable text within the size limit")
     return {"index_records": count, "index_characters": characters}
 
 
@@ -754,8 +765,8 @@ def main():
             data.seek(0)
             if filename.lower().endswith('.pdf') and data.read(5) != b'%PDF-':
                 raise ValueError("Invalid textbook format")
-            size = index_size(filename, data)
-            if not 0 < size['index_characters'] <= MAX_BOOK_CHARACTERS:
+            size = index_size(filename, data, max_characters=MAX_BOOK_CHARACTERS)
+            if not size['index_characters']:
                 raise ValueError("Textbook must contain extractable text within the size limit")
             books = read(root / 'books.json', [])
             data.seek(0)

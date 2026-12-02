@@ -42,6 +42,22 @@ def test_rejected_textbook_metadata_leaves_no_unregistered_files(tmp_path):
     assert private.status(tmp_path)['books'] == []
 
 
+def test_oversized_upload_stops_reading_after_the_text_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(private, 'MAX_BOOK_CHARACTERS', 10)
+    monkeypatch.setattr(private.os, 'umask', lambda _: None)
+    monkeypatch.setattr(sys, 'argv', ['private_textbooks.py', '--root', str(tmp_path), 'upload'])
+    monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps(book_payload())))
+
+    def sections(*args, **kwargs):
+        yield 1, None, 0, 'Eleven chars'
+        pytest.fail('Upload continued extracting after the text limit')
+
+    monkeypatch.setattr(private, 'textbook_parts', sections)
+    with pytest.raises(ValueError, match='extractable text within the size limit'):
+        private.main()
+    assert not list((tmp_path / 'uploads').iterdir())
+
+
 def test_failed_atomic_write_removes_its_temporary_file(tmp_path, monkeypatch):
     path = tmp_path / 'catalog.json'
     private.write(path, {'name': 'old'})

@@ -451,14 +451,14 @@ def test_upload_rejects_catalog_growth_past_corpus_limits(tmp_path, monkeypatch,
     assert len(list((tmp_path / 'uploads').iterdir())) == 1
 
 
-def packaged_epub(items, spine):
+def packaged_epub(items, spine, package_padding=''):
     data = io.BytesIO()
     with zipfile.ZipFile(data, 'w') as archive:
         archive.writestr('mimetype', 'application/epub+zip', compress_type=zipfile.ZIP_STORED)
         archive.writestr('META-INF/container.xml', '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
         manifest = ''.join(f'<item id="{i}" href="{href}" media-type="{media}" {props}/>' for i, href, media, props, _ in items)
         refs = ''.join(f'<itemref idref="{i}"/>' for i in spine)
-        archive.writestr('OPS/book.opf', f'<package xmlns="http://www.idpf.org/2007/opf"><manifest>{manifest}</manifest><spine>{refs}</spine></package>')
+        archive.writestr('OPS/book.opf', f'<package xmlns="http://www.idpf.org/2007/opf">{package_padding}<manifest>{manifest}</manifest><spine>{refs}</spine></package>')
         from urllib.parse import unquote
         for _, href, _, _, content in items:
             if not href.startswith(('http:', 'https:', '../')):
@@ -560,3 +560,26 @@ def test_staged_epub_requires_valid_package(tmp_path):
     assert json.loads(result.stdout)['error'] == 'invalid_book'
     assert staged.exists()
     assert not list((tmp_path / 'uploads').iterdir())
+
+
+def test_epub_spine_accepts_metadata_larger_than_the_optional_title_limit():
+    content = packaged_epub(
+        [('chapter', 'chapter.xhtml', 'application/xhtml+xml', '', '<p>Chapter body</p>')],
+        ['chapter'],
+        package_padding='\n' * (256 * 1024),
+    )
+    assert list(private.textbook_pages('book.epub', content)) == [('Chapter body\n', 'OPS/chapter.xhtml')]
+
+
+def test_legacy_epub_duplicate_members_keep_their_separate_text():
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, 'w') as archive:
+        archive.writestr('chapter.xhtml', '<p>First chapter body</p>')
+        with pytest.warns(UserWarning, match='Duplicate name'):
+            archive.writestr('chapter.xhtml', '<p>Second chapter body</p>')
+    contents = data.getvalue()
+    assert list(private.textbook_pages('book.epub', contents, legacy=True)) == [
+        ('First chapter body\n', 'chapter.xhtml'), ('Second chapter body\n', 'chapter.xhtml'),
+    ]
+    with pytest.raises(ValueError, match='Duplicate EPUB member'):
+        list(private.textbook_pages('book.epub', contents))
