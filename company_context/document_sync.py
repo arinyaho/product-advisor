@@ -12,8 +12,11 @@ from types import SimpleNamespace
 
 from company_context.collect_slack import Slack
 from company_context.context import Corpus, digest, timestamp
-from company_context.document_sources import IncompleteCapture, export_capture, merge_records, refresh_document_access, resource_identity
-from company_context.sync import publish_snapshot, refresh_access, reported_coverage, require_access, withdraw_changed, write_json
+from company_context.document_sources import (
+    IncompleteCapture, document_record_status, export_capture, merge_records, refresh_document_access,
+    refresh_notion_records, resource_identity,
+)
+from company_context.sync import publish_snapshot, refresh_access, reported_coverage, require_access, reviewed_checkpoint, withdraw_changed, write_json
 
 
 def snapshots_in_use(root):
@@ -61,6 +64,11 @@ async def _synchronize(root, settings, slack_batch):
     resuming = bool(state.get("resume_candidate"))
     if resuming and not slack_batch:
         raise ValueError("Recovery requires the reviewed Slack batch")
+    checkpoint = None
+    if resuming and "notion" in settings["providers"]:
+        checkpoint = json.loads((reviewed_checkpoint(root, state) / "snapshot.json").read_text())
+        if digest(checkpoint) != state["resume_candidate"]["snapshot"]:
+            raise ValueError("The recovery snapshot differs from the checkpoint")
     verified_collection = reported_coverage(old, digest(old), state_path)
     snapshot = {"principal": settings["principal"], "records": list(old["records"]), "collection": dict(verified_collection) if isinstance(verified_collection, dict) else {}}
     slack_updates = {}
@@ -71,6 +79,7 @@ async def _synchronize(root, settings, slack_batch):
     coverage = dict(snapshot["collection"].get("managed_sources", {}))
     imports = dict(state.get("document_imports", {}))
     deferred = dict(state.get("document_access_deferred", {}))
+    recapture_attempts = dict(state.get("notion_recapture_attempts", {}))
     selected_ids = set()
     status = {}
     changed = slack_batch is not None
@@ -80,16 +89,46 @@ async def _synchronize(root, settings, slack_batch):
     start = providers.index(state["next_document_provider"]) if state.get("next_document_provider") in providers else 0
     providers = providers[start:] + providers[:start]
     next_provider = providers[0] if providers else None
+    access_path = root / "document-access.json"
+    cached_access = json.loads(access_path.read_text()) if access_path.exists() else {}
     for provider in providers:
         if slack_batch:
             # Each provider gets a bounded window in the shared candidate.
             remaining, remaining_characters = batch_sources, batch_characters
         config = settings["providers"][provider]
+        if provider == "notion" and checkpoint:
+            rows = [r for r in checkpoint["records"] if r.get("provider_scope", {}).get("provider") == "notion"]
+            snapshot["records"] = merge_records(snapshot["records"], rows, provider)
+            if notion_coverage := checkpoint["collection"].get("managed_sources", {}).get("notion"):
+                coverage[provider] = dict(notion_coverage)
+            else:
+                coverage.pop(provider, None)
+            imports.pop(provider, None)
+            continue
         try:
             incoming = export_capture(provider, config, settings["principal"])
         except IncompleteCapture as error:
             status[provider] = {"phase": str(error)}
             continue
+        if provider == "notion" and cached_access.get("principal") == settings["principal"]:
+            verified = cached_access["providers"].get("notion", {})
+            if verified.get("page_revisions") and 0 <= (
+                datetime.now(timezone.utc) - timestamp(verified["checked_at"])
+            ).total_seconds() <= 7200:
+                rows, attempted = refresh_notion_records(
+                    root, config, incoming["records"], old["records"], verified, recapture_attempts, min(batch_sources, 4),
+                )
+                incoming = {**incoming, "records": rows}
+                visible = set(verified["resource_ids"])
+                attempted_at = datetime.now(timezone.utc).isoformat()
+                for row in rows:
+                    if row["provider_scope"]["resource_id"] in attempted:
+                        recapture_attempts[row["source_id"]] = attempted_at
+                        if document_record_status(row, verified, visible) == "ready":
+                            deferred.pop(row["source_id"], None)
+                if recapture_attempts != state.get("notion_recapture_attempts", {}):
+                    state["notion_recapture_attempts"] = recapture_attempts
+                    write_json(state_path, state)
         if provider == "jira":
             has_managed_jira = any(
                 row.get("provider_scope", {}).get("provider") == "jira" for row in old["records"]
@@ -130,6 +169,9 @@ async def _synchronize(root, settings, slack_batch):
         if count == len(incoming["records"]): imports[provider] = identity
         else: imports.pop(provider, None)
         changed = True
+    if checkpoint:
+        checkpoint_order = {row["source_id"]: index for index, row in enumerate(checkpoint["records"])}
+        snapshot["records"].sort(key=lambda row: checkpoint_order.get(row["source_id"], len(checkpoint_order)))
     write_json(root / "document-ingestion.json", status)
     withdraw_changed(old if previous else None, snapshot, state, state_path)
     # Independent ACL scans must see candidate scopes before the paid build exists.
@@ -146,7 +188,10 @@ async def _synchronize(root, settings, slack_batch):
             verified = access["providers"][provider]
             if scope["connection"] != verified["connection"]:
                 raise ValueError("Document connection changed")
-            if not {scope["resource_id"], *scope.get("dependencies", [])} <= set(verified["resource_ids"]):
+            record_status = document_record_status(row, verified, set(verified["resource_ids"]))
+            if record_status != "ready":
+                if resuming:
+                    raise ValueError("The reviewed recovery snapshot no longer passes document access checks")
                 deferred[row["source_id"]] = verified["checked_at"]
                 imports.pop(provider, None)
                 changed = True
@@ -160,16 +205,20 @@ async def _synchronize(root, settings, slack_batch):
                 entry.setdefault("batch_sources", 0)
                 entry.setdefault("remaining_sources", max(0, coverage[provider]["available_sources"] - count))
                 entry["phase"] = "ready_to_index"
-                entry["access_deferred_sources"] = entry.get("access_deferred_sources", 0) + 1
+                field = "revision_deferred_sources" if record_status == "blocked_document_revision_changed" else "access_deferred_sources"
+                entry[field] = entry.get(field, 0) + 1
                 entry["batch_sources" if row["source_id"] in selected_ids else "indexed_sources"] -= 1
                 if row["source_id"] not in selected_ids: entry["remaining_sources"] += 1
                 continue
             deferred.pop(row["source_id"], None)
+            recapture_attempts.pop(row["source_id"], None)
         admitted.append(row)
     snapshot["records"] = admitted
     if not changed:
         return
     state["document_access_deferred"] = deferred
+    if "notion_recapture_attempts" in state:
+        state["notion_recapture_attempts"] = recapture_attempts
     write_json(state_path, state)
     write_json(root / "document-ingestion.json", status)
     collection = snapshot["collection"]

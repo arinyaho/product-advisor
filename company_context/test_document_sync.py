@@ -255,3 +255,152 @@ def test_document_fallback_keeps_previous_slack_completion_timestamp(tmp_path, m
     [(timestamp, pending, updates)] = observed
     assert timestamp == completed
     assert pending == "unfinished" and "last_database" not in updates
+
+
+def test_observed_notion_edit_blocks_the_previous_snapshot(tmp_path):
+    old = {**doc(), "updated_at": "2026-01-01T00:00:00Z"}
+    new = {**old, "updated_at": "2026-01-02T00:00:00Z"}
+    cache(tmp_path)
+    path = tmp_path / "document-access.json"
+    access = json.loads(path.read_text())
+    access["providers"]["notion"]["page_revisions"] = {"p1": "2026-01-02T09:00:00+09:00"}
+    sync.write_json(path, access)
+    assert sync.availability(Corpus({"principal": READER, "records": [old]}), tmp_path / "access.json") == "blocked_document_revision_changed"
+    assert sync.availability(Corpus({"principal": READER, "records": [new]}), tmp_path / "access.json") == "ready"
+
+
+def test_notion_refresh_reuses_current_version_and_recaptures_only_stale_pages(tmp_path, monkeypatch):
+    original = "2026-01-01T00:00:00Z"
+    edited = "2026-01-02T00:00:00Z"
+    rows = [{**doc("notion", identity), "updated_at": original} for identity in ["p1", "p2", "p3"]]
+    published = [{**rows[0], "updated_at": edited, "text": "Already published."}]
+    refreshed = {**rows[1], "updated_at": edited, "text": "Fresh capture."}
+    reveals = {"connection": "bot1", "resource_ids": ["p1", "p2"], "page_revisions": {"p1": edited, "p2": edited}}
+    calls = []
+    def capture(root, config, ids):
+        calls.append(ids)
+        return [refreshed]
+    monkeypatch.setattr(document_sources, "recapture_notion_pages", capture)
+    records, attempts = document_sources.refresh_notion_records(tmp_path, {}, rows, published, reveals, {}, 1)
+    assert calls == [["p2"]]
+    assert records == [published[0], refreshed, rows[2]]
+    assert attempts == ["p2"]
+
+
+def test_access_scan_keeps_unpublished_revisions_queued_and_withholds_missing_timestamp(tmp_path, monkeypatch):
+    observed = "2026-01-02T00:00:00Z"
+    class Notion:
+        client = SimpleNamespace(close=lambda: None)
+        revision = observed
+        def __init__(self, *_): pass
+        def request(self, method, path, **kwargs):
+            if path == "users/me":
+                return {"id": "bot1", "bot": {"workspace_id": "W"}}
+            assert path == "pages/p1"
+            return {"id": "p1", "last_edited_time": self.revision}
+
+    monkeypatch.setattr(document_sources, "Notion", Notion)
+    settings = {"principal": READER, "providers": {
+        "notion": {"token_file": "synthetic", "workspace_id": "W", "connection_id": "bot1"},
+    }}
+    old = {**doc(), "updated_at": "2026-01-01T00:00:00Z"}
+    access = document_sources.refresh_document_access(tmp_path, settings, [{"records": [old]}])
+    assert access["providers"]["notion"]["revision_pending_ids"] == ["p1"]
+    access = document_sources.refresh_document_access(tmp_path, settings, [])
+    assert access["providers"]["notion"]["page_revisions"] == {"p1": observed}
+    Notion.revision = None
+    access = document_sources.refresh_document_access(tmp_path, settings, [])
+    notion = access["providers"]["notion"]
+    assert notion["revision_pending_ids"] == ["p1"]
+    assert document_sources.document_record_status(old, notion, set(notion["resource_ids"])) == "blocked_document_revision_changed"
+
+
+def test_targeted_notion_recapture_keeps_nested_text_without_opening_linked_pages(tmp_path, monkeypatch):
+    class Notion(NotionAPI):
+        client = SimpleNamespace(close=lambda: None)
+        def __init__(self, *_): super().__init__()
+        def request(self, method, path, **kwargs):
+            if path == "users/me":
+                return {"id": "bot1", "bot": {"workspace_id": "W"}}
+            assert path not in ("search", "pages/linked", "databases/related", "blocks/linked/children")
+            result = super().request(method, path, **kwargs)
+            if path == "blocks/p1/children":
+                result["results"].append({"object": "block", "id": "linked", "type": "child_page", "has_children": True})
+                result["results"].append({"object": "block", "id": "related", "type": "child_database"})
+            return result
+
+    monkeypatch.setattr(document_sources, "Notion", Notion)
+    rows = document_sources.recapture_notion_pages(tmp_path, {
+        "token_file": "synthetic", "connection_id": "bot1", "workspace_id": "W",
+    }, ["p1"])
+    assert [row["source_id"] for row in rows] == ["notion:W:p1"]
+    assert "Nested text" in rows[0]["text"]
+
+
+def test_document_sync_replaces_edited_page_and_records_deleted_page_withdrawal(tmp_path, monkeypatch):
+    settings, _ = setup_publication(tmp_path, monkeypatch)
+    settings["providers"] = {"notion": {}}
+    original = "2026-01-01T00:00:00Z"
+    edited = "2026-01-02T00:00:00Z"
+    old = [{**doc("notion", identity), "updated_at": original} for identity in ["p1", "p2"]]
+    fresh = {**old[0], "updated_at": edited, "text": "Updated synthetic text."}
+    snapshot = {"principal": READER, "records": old}
+    previous = tmp_path / "old"
+    previous.mkdir()
+    sync.write_json(previous / "snapshot.json", snapshot)
+    (tmp_path / "current").symlink_to(previous)
+
+    def refresh(*_):
+        path = tmp_path / "document-access.json"
+        access = json.loads(path.read_text())
+        access["providers"]["notion"].update(resource_ids=["p1"], page_revisions={"p1": edited})
+        sync.write_json(path, access)
+
+    refresh()
+    monkeypatch.setattr(document_sync, "refresh_document_access", refresh)
+    monkeypatch.setattr(document_sync, "refresh_access", lambda *_: {"principal": READER})
+    monkeypatch.setattr(document_sync, "export_capture", lambda *_: {
+        "principal": READER, "records": old, "collection": {"completed_at": original},
+    })
+    monkeypatch.setattr(document_sources, "recapture_notion_pages", lambda *a: [fresh])
+    published = []
+
+    async def publish(_args, candidate, state, *_):
+        published.extend(candidate["records"])
+        assert set(state["withdrawn_sources"][sync.digest(snapshot)]) == {"p1", "p2"}
+
+    monkeypatch.setattr(document_sync, "publish_snapshot", publish)
+    asyncio.run(document_sync.synchronize(tmp_path, settings))
+    assert published == [fresh]
+
+
+def test_confirmed_notion_edit_survives_incomplete_access_scan(tmp_path, monkeypatch):
+    cache(tmp_path, ["p1", "p2"])
+    path = tmp_path / "document-access.json"
+    previous = json.loads(path.read_text())["providers"]["notion"]
+    original = "2026-01-01T00:00:00Z"
+    edited = "2026-01-02T00:00:00Z"
+    rows = [{**doc("notion", identity), "updated_at": original} for identity in ["p1", "p2"]]
+
+    class Notion:
+        client = SimpleNamespace(close=lambda: None)
+        def __init__(self, *_): pass
+        def request(self, method, path, **kwargs):
+            if path == "users/me":
+                return {"id": "bot1", "bot": {"workspace_id": "W"}}
+            if path == "pages/p1":
+                return {"id": "p1", "last_edited_time": edited}
+            raise RuntimeError("transient fixture failure")
+
+    monkeypatch.setattr(document_sources, "Notion", Notion)
+    settings = {"principal": READER, "providers": {
+        "notion": {"token_file": "synthetic", "workspace_id": "W", "connection_id": "bot1"},
+    }}
+    with pytest.raises(RuntimeError, match="transient fixture"):
+        document_sources.refresh_document_access(tmp_path, settings, [{"records": rows}])
+    state = json.loads(path.read_text())["providers"]["notion"]
+    assert state["checked_at"] == previous["checked_at"]
+    assert state["resource_ids"] == previous["resource_ids"]
+    assert state["revision_pending_ids"] == ["p1"]
+    corpus = Corpus({"principal": READER, "records": rows})
+    assert sync.availability(corpus, tmp_path / "access.json") == "blocked_document_revision_changed"

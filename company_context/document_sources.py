@@ -1,5 +1,6 @@
 """Export completed document captures and revalidate their provider access."""
 
+from contextlib import closing
 from datetime import date, datetime, timezone
 import fcntl
 import hashlib
@@ -8,12 +9,13 @@ import os
 import re
 from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
 
 import httpx
 
 from company_context.collect_drive import Drive
 from company_context.collect_jira import OMITTED_FIELDS as JIRA_OMITTED_FIELDS, jira_cutoff, mien_access
-from company_context.collect_notion import Notion
+from company_context.collect_notion import Notion, collect as collect_notion, open_store
 from company_context.collect_slack import SECRET
 from company_context.context import Corpus, JIRA_CONNECTION, JIRA_PROJECT, JIRA_TENANT, digest, jira_link, timestamp
 
@@ -43,6 +45,8 @@ def plain(value):
 
 def notion_records(db, settings, finished):
     tasks = {(kind, identity): bool(done) and error is None for kind, identity, done, error in db.execute("SELECT kind,id,done,error FROM tasks")}
+    has_revisions = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='page_revisions'").fetchone()
+    revisions = dict(db.execute("SELECT id,revision FROM page_revisions")) if has_revisions else {}
     properties_by_page = {}
     for kind, identity in tasks:
         if kind == "property": properties_by_page.setdefault(identity.split("/", 1)[0], []).append(identity)
@@ -119,7 +123,7 @@ def notion_records(db, settings, finished):
         if omission:
             omissions.setdefault(omission, []).append(identity)
             continue
-        records.append({"source_id": "notion:" + settings["workspace_id"] + ":" + identity, "source_type": "notion", "url": page.get("url") or "https://www.notion.so/" + identity.replace("-", ""), "title": title, "text": text, "author": page.get("created_by", {}).get("id"), "occurred_at": page.get("created_time"), "updated_at": page.get("last_edited_time"), "collected_at": max(captured, default=finished), "record_kind": "source", "coverage": "Captured page properties and ordered block text; formatting normalized. Files, unsupported blocks, credential-pattern payloads and comments are excluded from indexing. Page metadata can be withheld independently of safe descendant text.", "provider_scope": {"provider": "notion", "connection": settings["connection_id"], "resource_id": identity, "dependencies": sorted(dependencies)}})
+        records.append({"source_id": "notion:" + settings["workspace_id"] + ":" + identity, "source_type": "notion", "url": page.get("url") or "https://www.notion.so/" + identity.replace("-", ""), "title": title, "text": text, "author": page.get("created_by", {}).get("id"), "occurred_at": page.get("created_time"), "updated_at": revisions.get(identity, page.get("last_edited_time")), "collected_at": max(captured, default=finished), "record_kind": "source", "coverage": "Captured page properties and ordered block text; formatting normalized. Files, unsupported blocks, credential-pattern payloads and comments are excluded from indexing. Page metadata can be withheld independently of safe descendant text.", "provider_scope": {"provider": "notion", "connection": settings["connection_id"], "resource_id": identity, "dependencies": sorted(dependencies)}})
     return records, omissions
 
 
@@ -247,6 +251,70 @@ def merge_records(previous, incoming, provider):
     return [r for r in previous if r.get("provider_scope", {}).get("provider") != provider and resource_identity(r, provider) not in resources] + incoming
 
 
+def notion_revision_matches(row, observed):
+    captured = row.get("updated_at")
+    return bool(captured and timestamp(captured) == timestamp(observed))
+
+
+def document_record_status(row, access, visible):
+    scope = row["provider_scope"]
+    identity = scope["resource_id"]
+    if scope["connection"] != access["connection"] or not {identity, *scope.get("dependencies", [])} <= visible:
+        return "blocked_document_access_changed"
+    revisions = access.get("page_revisions", {})
+    if scope["provider"] == "notion" and identity in revisions:
+        observed = revisions[identity]
+        if not observed or not notion_revision_matches(row, observed):
+            return "blocked_document_revision_changed"
+    return "ready"
+
+
+def recapture_notion_pages(root, settings, identities):
+    api = Notion(settings["token_file"])
+    try:
+        reader = api.request("GET", "users/me")
+        if reader.get("id") != settings["connection_id"] or reader.get("bot", {}).get("workspace_id") != settings["workspace_id"]:
+            raise ValueError("Notion integration identity changed")
+        with TemporaryDirectory(prefix="notion-revisions-", dir=root) as directory:
+            with closing(open_store(Path(directory) / "pages.sqlite", {
+                "workspace_id": settings["workspace_id"], "connection_id": settings["connection_id"],
+                "api_version": "2025-09-03",
+            }, initial_tasks=[("page", identity) for identity in identities])) as db:
+                collect_notion(api, db, follow_linked_pages=False)
+                finished = db.execute("SELECT value FROM metadata WHERE key='finished_at'").fetchone()[0]
+                records, _ = notion_records(db, settings, finished)
+                return records
+    finally:
+        api.client.close()
+
+
+def refresh_notion_records(root, settings, rows, published, access, deferred, limit):
+    observed = access.get("page_revisions", {})
+    visible = set(access["resource_ids"])
+    previous = {row["source_id"]: row for row in published if row.get("provider_scope", {}).get("provider") == "notion"}
+    current = {}
+    pending = {}
+    for row in rows:
+        scope = row["provider_scope"]
+        identity = scope["resource_id"]
+        if not observed.get(identity) or identity not in visible or scope["connection"] != access["connection"]:
+            continue
+        prior = previous.get(row["source_id"])
+        if notion_revision_matches(row, observed[identity]):
+            continue
+        if prior and document_record_status(prior, access, visible) == "ready":
+            current[identity] = prior
+        else:
+            pending[identity] = row
+    targets = sorted(pending, key=lambda identity: (deferred.get(pending[identity]["source_id"], ""), identity))[:limit]
+    if targets:
+        for row in recapture_notion_pages(root, settings, targets):
+            identity = row["provider_scope"]["resource_id"]
+            if identity in targets and notion_revision_matches(row, observed[identity]):
+                current[identity] = row
+    return [current.get(row["provider_scope"]["resource_id"], row) for row in rows], targets
+
+
 def refresh_document_access(root, settings, snapshots):
     from company_context.sync import write_json
     root = Path(root)
@@ -262,31 +330,55 @@ def refresh_document_access(root, settings, snapshots):
                 previous = result["providers"].get(provider)
                 if previous:
                     previous["resource_ids"] = [v for v in previous["resource_ids"] if identity is not None and v != identity]
+                    if "page_revisions" in previous:
+                        if identity is None:
+                            previous["page_revisions"].clear()
+                        else:
+                            previous["page_revisions"].pop(identity, None)
+                    if "revision_pending_ids" in previous:
+                        previous["revision_pending_ids"] = [v for v in previous["revision_pending_ids"] if identity is not None and v != identity]
                     write_json(path, result)
             rows = [r for snapshot in snapshots for r in snapshot.get("records", []) if r.get("provider_scope", {}).get("provider") == provider]
             scopes = [r["provider_scope"] for r in rows]
             required = {identity for scope in scopes for identity in [scope["resource_id"], *scope.get("dependencies", [])]}
+            waiting = set(result["providers"].get(provider, {}).get("revision_pending_ids", [])) if provider == "notion" else set()
+            required.update(waiting)
             if not required: continue
             checked = datetime.now(timezone.utc).isoformat()
+            revisions = {}
             if provider == "notion":
+                previous = result["providers"].get(provider)
+                indexed = {}
+                for row in rows:
+                    indexed.setdefault(row["provider_scope"]["resource_id"], []).append(row)
+                previously_visible = set(previous["resource_ids"]) if previous else set()
                 api = Notion(config["token_file"])
                 try:
                     identity = api.request("GET", "users/me")
                     if identity.get("id") != config["connection_id"] or identity.get("bot", {}).get("workspace_id") != config["workspace_id"]:
                         revoke(); raise ValueError("Notion integration identity changed")
-                    visible, cursor = set(), ""
-                    # Small batches need only direct reads of their exact dependencies.
-                    while len(required) > 100:
-                        page = api.request("POST", "search", json={"page_size": 100, "filter": {"value": "page", "property": "object"}, **({"start_cursor": cursor} if cursor else {})})
-                        visible.update(v["id"] for v in page.get("results", []) if not v.get("archived") and not v.get("in_trash"))
-                        following = page.get("next_cursor") or ""
-                        if not following: break
-                        if following == cursor: raise ValueError("Notion access pagination did not advance")
-                        cursor = following
-                    for identity in required - visible:
+                    visible = set()
+                    roots = {scope["resource_id"] for scope in scopes} | waiting
+                    def observe(item, identity):
+                        visible.add(identity)
+                        revision = item.get("last_edited_time")
+                        if identity in roots:
+                            if revision:
+                                timestamp(revision)
+                            revisions[identity] = revision
+                            if identity in previously_visible and any(
+                                not revision or not notion_revision_matches(row, revision)
+                                for row in indexed.get(identity, [])
+                            ):
+                                known = previous.setdefault("page_revisions", {})
+                                if identity not in known or known[identity] != revision:
+                                    known[identity] = revision
+                                    previous["revision_pending_ids"] = sorted(set(previous.get("revision_pending_ids", [])) | {identity})
+                                    write_json(path, result)
+                    for identity in sorted(required):
                         try:
                             page = api.request("GET", "blocks/" + identity[6:] if identity.startswith("block:") else "pages/" + identity)
-                            if not page.get("archived") and not page.get("in_trash"): visible.add(identity)
+                            if not page.get("archived") and not page.get("in_trash"): observe(page, identity)
                             else: revoke(identity)
                         except httpx.HTTPStatusError as error:
                             if error.response.status_code not in (403, 404): raise
@@ -335,6 +427,15 @@ def refresh_document_access(root, settings, snapshots):
                     raise RuntimeError("Jira ACL refresh failed: " + failure)
             else: raise ValueError("Unknown document provider")
             result["providers"][provider] = {"connection": connection, "checked_at": checked, "resource_ids": sorted(visible)}
+            if provider == "notion":
+                result["providers"][provider]["page_revisions"] = revisions
+                scoped = {scope["resource_id"] for scope in scopes}
+                stale = {
+                    row["provider_scope"]["resource_id"] for row in rows
+                    if (identity := row["provider_scope"]["resource_id"]) in revisions
+                    and (not revisions[identity] or not notion_revision_matches(row, revisions[identity]))
+                }
+                result["providers"][provider]["revision_pending_ids"] = sorted((stale | (waiting - scoped)) & visible)
             write_json(path, result)
         if not path.exists():
             write_json(path, result)
@@ -342,14 +443,16 @@ def refresh_document_access(root, settings, snapshots):
 
 
 def document_availability(corpus, path):
-    sources = [r["provider_scope"] for r in corpus.records.values() if "provider_scope" in r]
+    sources = [r for r in corpus.records.values() if "provider_scope" in r]
     if not sources: return "ready"
     state = json.loads(Path(path).read_text())
     if state["principal"] != corpus.principal: return "blocked_document_reader_mismatch"
-    for provider in {s["provider"] for s in sources}:
+    for provider in {s["provider_scope"]["provider"] for s in sources}:
         access = state["providers"][provider]
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(access["checked_at"])).total_seconds()
         if not 0 <= age <= 7200: return "blocked_document_access_expired"
         visible = set(access["resource_ids"])
-        if any(s["connection"] != access["connection"] or not {s["resource_id"], *s.get("dependencies", [])} <= visible for s in sources if s["provider"] == provider): return "blocked_document_access_changed"
+        statuses = {document_record_status(row, access, visible) for row in sources if row["provider_scope"]["provider"] == provider}
+        if "blocked_document_access_changed" in statuses: return "blocked_document_access_changed"
+        if "blocked_document_revision_changed" in statuses: return "blocked_document_revision_changed"
     return "ready"

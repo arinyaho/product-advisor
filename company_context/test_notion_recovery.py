@@ -58,7 +58,7 @@ def test_small_notion_access_check_reads_each_required_page_and_synced_block(tmp
     assert set(result['providers']['notion']['resource_ids']) == {'p1','block:origin'}
 
 
-def test_large_notion_access_check_keeps_paginated_search_and_missing_page_reads(tmp_path, monkeypatch):
+def test_large_notion_access_check_directly_reads_all_101_required_pages(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from company_context import document_sources
     calls = []
@@ -69,15 +69,18 @@ def test_large_notion_access_check_keeps_paginated_search_and_missing_page_reads
             calls.append((method,path))
             if path == 'users/me': return {'id':'bot1','bot':{'workspace_id':'W'}}
             if path == 'search':
-                cursor = kwargs['json'].get('start_cursor')
-                return {'results':[{'id':'p'+str(i)} for i in range(50 if cursor else 0, 100 if cursor else 50)], 'next_cursor':None if cursor else 'next'}
-            assert path == 'pages/p100'
-            return {'archived':True}
+                return {'results':[{'id':'p0','last_edited_time':'2026-01-01T00:00:00Z'}]}
+            assert method == 'GET' and path.startswith('pages/p')
+            return {'archived':path == 'pages/p100', 'last_edited_time':'2026-11-26T00:00:00Z'}
     monkeypatch.setattr(document_sources,'Notion',API)
     settings = {'principal':READER,'providers':{'notion':{'token_file':'synthetic','workspace_id':'W','connection_id':'bot1'}}}
+    (tmp_path/'document-access.json').write_text(json.dumps({'principal':READER,'providers':{'notion':{'connection':'bot1','checked_at':'2026-11-25T00:00:00Z','resource_ids':['p0'],'page_revisions':{'p0':'2026-11-25T00:00:00Z'},'revision_pending_ids':['p0']}}}))
     result = document_sources.refresh_document_access(tmp_path,settings,[{'records':[doc(identity='p'+str(i)) for i in range(101)]}])
-    assert calls == [('GET','users/me'),('POST','search'),('POST','search'),('GET','pages/p100')]
-    assert set(result['providers']['notion']['resource_ids']) == {'p'+str(i) for i in range(100)}
+    assert calls == [('GET','users/me'), *[('GET','pages/'+identity) for identity in sorted('p'+str(i) for i in range(101))]]
+    provider = result['providers']['notion']
+    assert set(provider['resource_ids']) == {'p'+str(i) for i in range(100)}
+    assert provider['page_revisions']['p0'] == '2026-11-26T00:00:00Z'
+    assert 'p0' in provider['revision_pending_ids']
 
 
 def test_partial_export_requires_every_rendered_dependency_and_stable_source_time(tmp_path):
@@ -208,7 +211,8 @@ def test_withheld_page_metadata_needs_retained_body_not_a_generated_title(tmp_pa
     db = open_store(path, {'workspace_id':'W','connection_id':'bot1'})
     with db:
         for identity in ('empty','blank-row','unsupported','cyclic','safe'):
-            retain(db, {'object':'page','id':identity,'properties':{},'text':'sk-'+'s'*24}, ('search','all'), 0)
+            page = {'object':'page','id':identity,'last_edited_time':'2026-11-26T12:34:56.000Z','properties':{'title':{'type':'title','title':[{'plain_text':'sk-'+'s'*24}]}}}
+            retain(db, page, ('page',identity), 0)
             retain(db, {'object':'response_metadata','id':'children:'+identity+':','response':{'object':'list'}}, ('children',identity), -1)
         retain(db, {'object':'block','id':'blank','type':'table_row','table_row':{'cells':[[], []]}}, ('children','blank-row'), 0)
         db.execute("INSERT INTO omissions VALUES ('children','unsupported','api_unsupported_block')")
@@ -218,8 +222,50 @@ def test_withheld_page_metadata_needs_retained_body_not_a_generated_title(tmp_pa
     result = export_capture('notion', {'database':str(path),'workspace_id':'W','connection_id':'bot1','allow_partial':True}, READER)
     assert {r['source_id'] for r in result['records']} == {'notion:W:safe'}
     assert 'Safe retained decision' in result['records'][0]['text']
+    assert result['records'][0]['updated_at'] == '2026-11-26T12:34:56.000Z'
     assert result['collection']['empty_withheld_pages'] == 4
     assert 'no_retained_content' not in result['collection']['export_omissions']
+    assert db.execute("SELECT revision FROM page_revisions WHERE id='safe'").fetchone() == ('2026-11-26T12:34:56.000Z',)
+    assert db.execute("SELECT 1 FROM objects WHERE kind='page' AND id='safe'").fetchone() is None
+    db.close()
+
+
+def test_page_revision_requires_direct_valid_page_fetch_and_seeded_store(tmp_path):
+    db = open_store(tmp_path / 'direct.sqlite', {'workspace_id':'W'}, initial_tasks=(('page','p'),))
+    assert db.execute("SELECT kind,id FROM tasks").fetchall() == [('page','p')]
+    with db:
+        retain(db, {'object':'page','id':'p','last_edited_time':'2026-11-25T00:00:00Z','properties':{}}, ('page','p'), 0)
+        retain(db, {'object':'page','id':'p','last_edited_time':'2026-11-20T00:00:00Z','properties':{}}, ('search','all'), 0)
+        retain(db, {'object':'page','id':'invalid','last_edited_time':'not-a-time','properties':{}}, ('page','invalid'), 0)
+        retain(db, {'object':'page','id':'secret','last_edited_time':'2026-11-26T00:00:00Z','properties':{'title':{'title':[{'plain_text':'sk-'+'s'*24}]}}}, ('page','secret'), 0)
+    assert db.execute("SELECT revision FROM page_revisions WHERE id='p'").fetchone() == ('2026-11-25T00:00:00Z',)
+    assert db.execute("SELECT revision FROM page_revisions WHERE id='secret'").fetchone() == ('2026-11-26T00:00:00Z',)
+    assert db.execute("SELECT count(*) FROM page_revisions WHERE id='not-present'").fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM page_revisions WHERE id='invalid'").fetchone() == (0,)
+    db.close()
+
+
+def test_collector_exports_safe_body_with_timestamp_from_direct_read(tmp_path):
+    class API:
+        def request(self, method, path, **kwargs):
+            if path == 'search':
+                return {'object':'list','results':[{'object':'page','id':'p','last_edited_time':'2026-11-20T00:00:00Z','properties':{}}], 'has_more':False}
+            if path == 'pages/p':
+                return {'object':'page','id':'p','last_edited_time':'2026-11-26T12:34:56.000Z','properties':{'title':{'type':'title','title':[{'plain_text':'sk-'+'s'*24}]}}}
+            if path == 'blocks/p/children':
+                return {'object':'list','results':[{'object':'block','id':'body','type':'paragraph','paragraph':{'rich_text':[{'plain_text':'Safe retained decision'}]}}], 'has_more':False}
+            if path == 'comments':
+                return {'object':'list','results':[], 'has_more':False}
+            raise AssertionError(path)
+    path = tmp_path/'capture.sqlite'
+    db = open_store(path, {'workspace_id':'W','connection_id':'bot1'})
+    collect(API(), db)
+    snapshot = export_capture('notion', {'database':str(path),'workspace_id':'W','connection_id':'bot1','allow_partial':True}, READER)
+    assert len(snapshot['records']) == 1
+    assert snapshot['records'][0]['text'].endswith('Safe retained decision')
+    assert snapshot['records'][0]['updated_at'] == '2026-11-26T12:34:56.000Z'
+    assert db.execute("SELECT revision FROM page_revisions WHERE id='p'").fetchone() == ('2026-11-26T12:34:56.000Z',)
+    assert db.execute("SELECT 1 FROM objects WHERE kind='page' AND id='p'").fetchone() is None
     db.close()
 
 
