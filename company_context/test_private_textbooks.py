@@ -232,3 +232,56 @@ def test_epub_local_text_and_duplicate(tmp_path):
     assert 'hidden' not in snapshot['records'][0]['text']
     assert snapshot['records'][0]['section'] == 'chapter.xhtml'
     assert json.loads(cli(tmp_path, 'upload', request).stdout)['error'] == 'duplicate_book'
+
+
+def test_staged_large_epub_and_records(tmp_path):
+    import uuid
+    import zipfile
+    incoming = tmp_path / '.bizmap-incoming'
+    incoming.mkdir()
+    transfer = str(uuid.uuid4())
+    source = incoming / transfer
+    with zipfile.ZipFile(source, 'w', compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr('chapter.xhtml', '<p>Extractable textbook text.</p>')
+        with archive.open('image.bin', 'w') as image:
+            for _ in range(21):
+                image.write(b'x' * (1024 * 1024))
+    result = cli(tmp_path, 'upload', {'filename': 'large.epub', 'transfer': transfer})
+    assert result.returncode == 0, result.stdout
+    book = json.loads(result.stdout)['books'][0]
+    assert not source.exists()
+    assert 'Extractable textbook text' in private.records(tmp_path, [book])['records'][0]['text']
+
+
+def test_staged_upload_rejects_paths_and_symlinks(tmp_path):
+    import uuid
+    incoming = tmp_path / '.bizmap-incoming'
+    incoming.mkdir()
+    target = tmp_path / 'outside.pdf'
+    target.write_bytes(synthetic_pdf())
+    transfer = str(uuid.uuid4())
+    (incoming / transfer).symlink_to(target)
+    for value in (transfer, '../outside.pdf', str(target), transfer.upper()):
+        result = cli(tmp_path, 'upload', {'filename': 'book.pdf', 'transfer': value})
+        assert json.loads(result.stdout)['error'] == 'invalid_book'
+
+
+def test_staged_upload_rejects_fifo_and_oversized_chapter(tmp_path):
+    import os
+    import uuid
+    import zipfile
+    incoming = tmp_path / '.bizmap-incoming'
+    incoming.mkdir()
+    transfer = str(uuid.uuid4())
+    os.mkfifo(incoming / transfer)
+    result = cli(tmp_path, 'upload', {'filename': 'book.pdf', 'transfer': transfer})
+    assert json.loads(result.stdout)['error'] == 'invalid_book'
+    assert (incoming / transfer).exists()
+    (incoming / transfer).unlink()
+    with zipfile.ZipFile(incoming / transfer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        with archive.open('chapter.xhtml', 'w') as chapter:
+            for _ in range(81):
+                chapter.write(b'x' * (1024 * 1024))
+    result = cli(tmp_path, 'upload', {'filename': 'book.epub', 'transfer': transfer})
+    assert json.loads(result.stdout)['error'] == 'invalid_book'
+    assert (incoming / transfer).exists()

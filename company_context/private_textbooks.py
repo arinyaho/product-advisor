@@ -9,6 +9,7 @@ import io
 import ipaddress
 import hashlib
 import shutil
+import stat
 import zipfile
 from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit
@@ -17,7 +18,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from uuid import uuid4
+from uuid import UUID, uuid4
 from xml.etree import ElementTree
 
 import httpx
@@ -223,20 +224,21 @@ async def test_connection(root, request):
 
 
 def textbook_pages(filename, data):
+    data.seek(0)
     from pypdf import PdfReader
     if filename.endswith(".epub"):
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        with zipfile.ZipFile(data) as archive:
             entries = archive.infolist()
-            if len(entries) > 10_000 or sum(row.file_size for row in entries) > 80 * 1024 * 1024:
+            chapters = [entry for entry in entries if entry.filename.lower().endswith((".xhtml", ".html", ".htm"))]
+            if len(entries) > 10_000 or sum(entry.file_size for entry in chapters) > 80 * 1024 * 1024:
                 raise ValueError("EPUB exceeds extraction limits")
-            for entry in entries:
-                if entry.filename.lower().endswith((".xhtml", ".html", ".htm")):
-                    parser = TextExtractor()
-                    parser.feed(archive.read(entry).decode("utf-8", errors="replace"))
-                    parser.close()
-                    yield "".join(parser.parts), entry.filename
+            for entry in chapters:
+                parser = TextExtractor()
+                parser.feed(archive.read(entry).decode("utf-8", errors="replace"))
+                parser.close()
+                yield "".join(parser.parts), entry.filename
     else:
-        pdf = PdfReader(io.BytesIO(data))
+        pdf = PdfReader(data)
         if pdf.is_encrypted:
             raise ValueError("Encrypted PDF")
         for page in pdf.pages:
@@ -244,7 +246,8 @@ def textbook_pages(filename, data):
 
 
 def epub_title(data):
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+    data.seek(0)
+    with zipfile.ZipFile(data) as archive:
         def metadata_xml(name):
             info = archive.getinfo(name)
             if info.file_size > 256 * 1024:
@@ -265,10 +268,11 @@ def textbook_title(filename, data):
     from pypdf.errors import PdfReadError
 
     try:
+        data.seek(0)
         if filename.lower().endswith(".epub"):
             title = epub_title(data)
         else:
-            metadata = PdfReader(io.BytesIO(data)).metadata
+            metadata = PdfReader(data).metadata
             title = metadata.title if metadata else ""
     except (KeyError, ValueError, ElementTree.ParseError, PdfReadError, zipfile.BadZipFile):
         title = ""
@@ -339,30 +343,30 @@ def records(root, books):
     now = datetime.now(timezone.utc).isoformat()
     for book in books:
         path = root / 'uploads' / (book['id'] + Path(book['filename']).suffix.lower())
-        data = path.read_bytes()
-        if hashlib.sha256(data).hexdigest() != book["sha256"]:
-            raise ValueError("Textbook differs from its registered original")
-        for number, (text, section) in enumerate(textbook_pages(path.name, data), 1):
-            if not text.strip():
-                continue
-            for part, start in enumerate(range(0, len(text), 1_900_000)):
-                rows.append({
-                    "source_id": f"{book['id']}:{number}:{part}",
-                    "source_type": "docs",
-                    "url": f"https://private.invalid/textbooks/{book['id']}/page/{number}",
-                    "title": book["title"],
-                    "text": text[start:start + 1_900_000],
-                    "author": None,
-                    "record_kind": "source",
-                    "collected_at": now,
-                    "updated_at": None,
-                    "occurred_at": None,
-                    "pdf_page": number if section is None else None,
-                    "section": section,
-                    **({"doi": book["doi"]} if book.get("doi") else {}),
-                    **({"isbn": book["isbn"]} if book.get("isbn") else {}),
-                    **({"authors": book["authors"]} if book.get("authors") else {}),
-                })
+        with path.open("rb") as data:
+            if hashlib.file_digest(data, "sha256").hexdigest() != book["sha256"]:
+                raise ValueError("Textbook differs from its registered original")
+            for number, (text, section) in enumerate(textbook_pages(path.name, data), 1):
+                if not text.strip():
+                    continue
+                for part, start in enumerate(range(0, len(text), 1_900_000)):
+                    rows.append({
+                        "source_id": f"{book['id']}:{number}:{part}",
+                        "source_type": "docs",
+                        "url": f"https://private.invalid/textbooks/{book['id']}/page/{number}",
+                        "title": book["title"],
+                        "text": text[start:start + 1_900_000],
+                        "author": None,
+                        "record_kind": "source",
+                        "collected_at": now,
+                        "updated_at": None,
+                        "occurred_at": None,
+                        "pdf_page": number if section is None else None,
+                        "section": section,
+                        **({"doi": book["doi"]} if book.get("doi") else {}),
+                        **({"isbn": book["isbn"]} if book.get("isbn") else {}),
+                        **({"authors": book["authors"]} if book.get("authors") else {}),
+                    })
     if not rows:
         raise ValueError('No extractable textbook text')
     return {'principal': 'private-textbook-owner', 'records': rows}
@@ -490,31 +494,68 @@ def main():
                 or Path(filename).name != filename or len(filename) > 255
                 or not isinstance(title, str) or len(title) > 512):
             raise ValueError("Invalid textbook metadata")
-        encoded = request.get('content')
-        if not isinstance(encoded, str) or len(encoded) > (LIMIT + 2) // 3 * 4:
-            raise ValueError("Invalid textbook size")
-        data = base64.b64decode(encoded, validate=True)
-        format_matches = (data.startswith(b"%PDF-") if filename.lower().endswith(".pdf")
-                          else zipfile.is_zipfile(io.BytesIO(data)))
-        if len(data) > LIMIT or not format_matches:
-            raise ValueError("Invalid textbook format")
-        text_size = sum(len(text) for text, _ in textbook_pages(filename.lower(), data) if text.strip())
-        if not 0 < text_size <= 50_000_000:
-            raise ValueError("Textbook must contain extractable text within the size limit")
-        books = read(root / 'books.json', [])
-        digest = hashlib.sha256(data).hexdigest()
-        if any(book.get("sha256") == digest for book in books):
-            raise FileExistsError("Duplicate textbook")
-        title = title.strip() or textbook_title(filename, data)
         identity = uuid4().hex
         path = root / 'uploads' / (identity + Path(filename).suffix.lower())
-        path.write_bytes(data)
-        books.append({"id": identity, "title": title, "filename": filename, "sha256": digest})
+        directory = None
+        moved = False
         try:
+            if "transfer" in request:
+                transfer = request["transfer"]
+                if not isinstance(transfer, str) or str(UUID(transfer)) != transfer:
+                    raise ValueError("Invalid transfer")
+                directory = os.open(root / '.bizmap-incoming', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                fd = os.open(transfer, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                data = os.fdopen(fd, 'rb')
+                if not stat.S_ISREG(os.fstat(data.fileno()).st_mode):
+                    data.close()
+                    raise ValueError("Invalid transfer")
+            else:
+                encoded = request.get('content')
+                if not isinstance(encoded, str) or len(encoded) > (LIMIT + 2) // 3 * 4:
+                    raise ValueError("Invalid textbook size")
+                content = base64.b64decode(encoded, validate=True)
+                if len(content) > LIMIT:
+                    raise ValueError("Invalid textbook size")
+                data = io.BytesIO(content)
+            with data:
+                digest = hashlib.file_digest(data, 'sha256').hexdigest()
+                data.seek(0)
+                format_matches = (data.read(5) == b"%PDF-" if filename.lower().endswith(".pdf")
+                                  else zipfile.is_zipfile(data))
+                if not format_matches:
+                    raise ValueError("Invalid textbook format")
+                text_size = 0
+                for text, _ in textbook_pages(filename.lower(), data):
+                    if text.strip():
+                        text_size += len(text)
+                    if text_size > 50_000_000:
+                        raise ValueError("Textbook must contain extractable text within the size limit")
+                if not text_size:
+                    raise ValueError("Textbook must contain extractable text within the size limit")
+                books = read(root / 'books.json', [])
+                if any(book.get("sha256") == digest for book in books):
+                    raise FileExistsError("Duplicate textbook")
+                title = title.strip() or textbook_title(filename, data)
+                if directory is not None:
+                    original = os.fstat(data.fileno())
+                    os.rename(transfer, path, src_dir_fd=directory)
+                    moved = True
+                    final = path.stat(follow_symlinks=False)
+                    if (original.st_dev, original.st_ino) != (final.st_dev, final.st_ino):
+                        raise ValueError("Transfer changed during upload")
+                else:
+                    with path.open('xb') as output:
+                        moved = True
+                        output.write(content)
+            books.append({"id": identity, "title": title, "filename": filename, "sha256": digest})
             write(root / 'books.json', books)
-        except OSError:
-            path.unlink(missing_ok=True)
+        except Exception:
+            if moved:
+                path.unlink(missing_ok=True)
             raise
+        finally:
+            if directory is not None:
+                os.close(directory)
         return status(root)
     if args.command == 'build':
         return asyncio.run(build(root))
