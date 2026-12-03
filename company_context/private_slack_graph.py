@@ -1,18 +1,20 @@
-"""Private, fixed-model Slack graph index for an already authorized snapshot."""
+"""Private Slack graph index for an already authorized snapshot."""
 import argparse
 import asyncio
 from contextlib import redirect_stderr, redirect_stdout
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from company_context import context
+from company_context import context, private_textbooks
 
 CONFIG = {
     "chat_url": "http://127.0.0.1:11434/v1",
@@ -23,17 +25,12 @@ CONFIG = {
 }
 
 
-class LocalModels(context.Models):
+class FailureDiagnostics:
     failure_code = None
-
-    async def request(self, kind, endpoint, payload):
-        if kind == "chat":
-            payload = {**payload, "reasoning_effort": "none"}
-        return await super().request(kind, endpoint, payload)
 
     def record_receipt(self, receipt):
         super().record_receipt(receipt)
-        if receipt["status"] == "completed" or self.failure_code:
+        if receipt["status"] == "completed" or receipt.get("embedding_backup") == "completed" or self.failure_code:
             return
         status, error = receipt.get("http_status"), receipt.get("error_type")
         if error in ("ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout"):
@@ -48,6 +45,23 @@ class LocalModels(context.Models):
             self.failure_code = "local_extraction_failed"
 
 
+class LocalModels(FailureDiagnostics, context.Models):
+    async def request(self, kind, endpoint, payload):
+        if kind == "chat":
+            payload = {**payload, "reasoning_effort": "none"}
+        return await super().request(kind, endpoint, payload)
+
+
+class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
+    pass
+
+
+class ModelSettingsFailure(ValueError):
+    def __init__(self, code="graph_model_settings_invalid"):
+        super().__init__(code)
+        self.code = code
+
+
 class BuildFailure(RuntimeError):
     def __init__(self, code, index):
         super().__init__(code)
@@ -59,6 +73,116 @@ class BuildFailure(RuntimeError):
                 self.result.update(processed_count=processed, total_count=total)
         except (OSError, ValueError, KeyError, TypeError):
             pass
+
+
+def private_path(path, expected):
+    check_private(path.lstat(), expected)
+
+
+def check_private(info, expected):
+    if not expected(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ModelSettingsFailure()
+
+
+def approved_model_fields(values, permit_external):
+    fields = {}
+    try:
+        for role in private_textbooks.MODEL_ROLES:
+            key = role + "_url"
+            value = values.get(key, "") if role == "embedding_backup" else values[key]
+            if role == "embedding_backup" and not value:
+                fields[key] = ""
+                continue
+            endpoint = private_textbooks.allowed(value)
+            host = urlsplit(endpoint).hostname
+            if not permit_external and (endpoint == private_textbooks.OPENROUTER or not ipaddress.ip_address(host).is_loopback):
+                raise ModelSettingsFailure("graph_external_models_disabled")
+            fields[key] = endpoint
+        for key in ("chat_model", "embedding_model"):
+            model = values[key]
+            if not isinstance(model, str) or not model.strip() or len(model) > 512:
+                raise ModelSettingsFailure()
+            fields[key] = model
+        dimensions = values["dimensions"]
+        if type(dimensions) is not int or not 1 <= dimensions <= 16384:
+            raise ModelSettingsFailure()
+        fields["dimensions"] = dimensions
+        if fields["embedding_backup_url"] == fields["embedding_url"]:
+            raise ModelSettingsFailure()
+        return fields
+    except ModelSettingsFailure:
+        raise
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        raise ModelSettingsFailure() from None
+
+
+def configured_profile(settings_root, permit_external):
+    try:
+        path = Path(settings_root)
+        if not path.is_absolute():
+            raise ModelSettingsFailure()
+        private_path(path, stat.S_ISDIR)
+        settings_file = path / "settings.json"
+        try:
+            descriptor = os.open(settings_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            revision, settings = "defaults", private_textbooks.defaults()
+        else:
+            with os.fdopen(descriptor) as stream:
+                info = os.fstat(stream.fileno())
+                check_private(info, stat.S_ISREG)
+                revision = f"{info.st_ino}:{info.st_mtime_ns}"
+                settings = json.load(stream)
+        fields = approved_model_fields(settings, permit_external)
+        keys = {}
+        for role in private_textbooks.MODEL_ROLES:
+            key = settings.get(role + "_key")
+            if fields[role + "_url"] == private_textbooks.OPENROUTER and not key:
+                raise ModelSettingsFailure()
+            if key is not None:
+                if not isinstance(key, str) or len(key) > 8192:
+                    raise ModelSettingsFailure()
+                if key:
+                    keys[role + "_key"] = key
+        return context.digest({"models": fields, "settings_revision": revision}), {**fields, **keys}, revision
+    except ModelSettingsFailure:
+        raise
+    except (AttributeError, OSError, TypeError, ValueError):
+        raise ModelSettingsFailure() from None
+
+
+def require_profile(request, profile):
+    if "profile_id" in request and (profile is None or request["profile_id"] != profile[0]):
+        raise ModelSettingsFailure("graph_model_profile_changed")
+
+
+def frozen_model(root, ready, permit_external):
+    field = ready.get("profile_id")
+    if field is None:
+        return LocalModels, CONFIG.copy()
+    try:
+        path = root / "model-config.json"
+        private_path(path, stat.S_ISREG)
+        config = json.loads(path.read_text())
+        fields = approved_model_fields(config, permit_external)
+        if context.digest({"models": fields, "settings_revision": config["settings_revision"]}) != field:
+            raise ModelSettingsFailure()
+        for role in private_textbooks.MODEL_ROLES:
+            key = role + "_key_file"
+            if key in config:
+                expected = root / "model-credentials" / (role + ".key")
+                if config[key] != str(expected):
+                    raise ModelSettingsFailure()
+                private_path(expected.parent, stat.S_ISDIR)
+                private_path(expected, stat.S_ISREG)
+                fields[key] = str(expected)
+        if private_textbooks.OPENROUTER in fields.values():
+            fields["external_provider"] = "openrouter"
+        return ConfiguredModels, fields
+    except ModelSettingsFailure:
+        raise
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        raise ModelSettingsFailure() from None
 
 
 def permalink(url):
@@ -86,9 +210,10 @@ def snapshot(request):
     return result
 
 
-async def build(root, request):
+async def build(root, request, *, profile=None):
+    require_profile(request, profile)
     source = snapshot(request)
-    return await build_generation(root, request["revision"], source)
+    return await build_generation(root, request["revision"], source, profile=profile)
 
 
 def previous_index(root, value):
@@ -120,11 +245,15 @@ def previous_index(root, value):
         raise ValueError("Previous Slack graph is incomplete") from failure
 
 
-async def build_batch(root, request):
+async def build_batch(root, request, *, profile=None):
+    require_profile(request, profile)
     source = snapshot(request)
     previous = None
     if "previous" in request:
         previous, prior = previous_index(root, request["previous"])
+        previous_profile = json.loads((previous.parent / "ready.json").read_text()).get("profile_id")
+        if previous_profile != (profile[0] if profile else None):
+            raise ModelSettingsFailure("graph_model_profile_changed")
         old_records = {row["source_id"]: row for row in prior["records"]}
         stable = []
         for row in source["records"]:
@@ -132,38 +261,59 @@ async def build_batch(root, request):
             # A new capture timestamp alone should not invalidate an existing document.
             stable.append(old if old and old == {**row, "collected_at": old["collected_at"]} else row)
         source["records"] = stable
-    return await build_generation(root, request["revision"], source, previous=previous)
+    return await build_generation(root, request["revision"], source, previous=previous, profile=profile)
 
 
-async def build_generation(root, revision, source, *, previous=None):
+async def build_generation(root, revision, source, *, previous=None, profile=None):
     index = root / "index"
     if index.exists() or (root / "ready.json").exists():
         raise ValueError("Candidate already exists")
     temporary = root / (".ready-" + uuid4().hex)
-    models = LocalModels(CONFIG.copy(), max_calls=100000, budget=100000, ingestion=True)
+    config_file = root / "model-config.json"
+    credentials = root / "model-credentials"
+    published = False
+    models = None
     try:
+        model_type, config = LocalModels, CONFIG.copy()
+        if profile is not None:
+            credentials.mkdir(mode=0o700)
+            try:
+                config = private_textbooks.model_config(profile[1], credentials)
+            except (OSError, ValueError):
+                raise ModelSettingsFailure() from None
+            model_type = ConfiguredModels
+        models = model_type(config, max_calls=100000, budget=100000, ingestion=True)
         await context.build(source, index, models, previous=previous)
-        corpus, rag = await context.open_index(index, LocalModels(CONFIG.copy()))
+        corpus, rag = await context.open_index(index, model_type(config))
         try:
             nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
             edges = await rag.chunk_entity_relation_graph.get_all_edges()
             counts = {"revision": revision, "source_count": len(corpus.records),
                       "chunk_count": len(corpus.chunks), "node_count": len(nodes), "relation_count": len(edges)}
+            if profile is not None:
+                counts["profile_id"] = profile[0]
         finally:
             await context.close_engine(rag)
+        if profile is not None:
+            if key_file := config.pop("chat_key_file", None):
+                Path(key_file).unlink()
+            private_textbooks.write(config_file, {**config, "settings_revision": profile[2]})
         with temporary.open("x", encoding="utf-8") as stream:
             json.dump(counts, stream)
         temporary.replace(root / "ready.json")
+        published = True
         return counts
-    except Exception:
-        failure = BuildFailure(models.failure_code or "graph_index_failed", index)
-        shutil.rmtree(index, ignore_errors=True)
-        raise failure from None
-    except BaseException:
-        shutil.rmtree(index, ignore_errors=True)
+    except ModelSettingsFailure:
         raise
+    except Exception:
+        raise BuildFailure(getattr(models, "failure_code", None) or "graph_index_failed", index) from None
     finally:
         temporary.unlink(missing_ok=True)
+        if not published:
+            shutil.rmtree(index, ignore_errors=True)
+            if profile is not None:
+                config_file.unlink(missing_ok=True)
+                shutil.rmtree(credentials, ignore_errors=True)
 
 
 def safe_results(result, corpus):
@@ -186,13 +336,15 @@ def safe_results(result, corpus):
     return {"graph": graph, "results": results}
 
 
-async def search(root, request):
-    if not (root / "ready.json").is_file():
+async def search(root, request, *, permit_external=False):
+    ready_path = root / "ready.json"
+    if not ready_path.is_file():
         raise ValueError("Candidate not ready")
     query = request.get("query")
     if not isinstance(query, str):
         raise ValueError("Invalid query")
-    corpus, rag = await context.open_index(root / "index", LocalModels(CONFIG.copy()))
+    model_type, config = frozen_model(root, json.loads(ready_path.read_text()), permit_external)
+    corpus, rag = await context.open_index(root / "index", model_type(config))
     try:
         result = await context.search(corpus, rag, query, "mix", 10)
         if result["retrieval"]["status"] != "ready":
@@ -205,13 +357,14 @@ async def search(root, request):
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
-    parser.add_argument("command", choices=("build", "build-batch", "search"))
+    parser.add_argument("--model-settings-root")
+    parser.add_argument("--permit-external-models", action="store_true")
+    parser.add_argument("command", choices=("build", "build-batch", "search", "profile"))
     return parser.parse_args()
 
 
 def main(args=None):
     args = args or parse_args()
-    operations = {"build": build, "build-batch": build_batch, "search": search}
     root = Path(args.root)
     if not root.is_absolute() or root.is_symlink():
         raise ValueError("Invalid root")
@@ -219,10 +372,19 @@ def main(args=None):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
         raise ValueError("Root must be private")
+    if args.command == "profile":
+        profile = configured_profile(args.model_settings_root, args.permit_external_models)
+        return {"profile_id": profile[0]}
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
-    return asyncio.run(operations[args.command](root, request))
+    if args.command == "search":
+        return asyncio.run(search(root, request, permit_external=args.permit_external_models))
+    operation = build if args.command == "build" else build_batch
+    if args.model_settings_root is None:
+        return asyncio.run(operation(root, request))
+    profile = configured_profile(args.model_settings_root, args.permit_external_models)
+    return asyncio.run(operation(root, request, profile=profile))
 
 
 if __name__ == "__main__":
@@ -233,6 +395,9 @@ if __name__ == "__main__":
         print(json.dumps(output, ensure_ascii=False))
     except BuildFailure as failure:
         print(json.dumps(failure.result))
+        sys.exit(1)
+    except ModelSettingsFailure as failure:
+        print(json.dumps({"error": failure.code}))
         sys.exit(1)
     except Exception:
         print(json.dumps({"error": "slack_graph_failed"}))
