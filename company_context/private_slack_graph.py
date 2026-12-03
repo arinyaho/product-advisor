@@ -9,6 +9,7 @@ import re
 import shutil
 import sys
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from company_context import context
@@ -56,26 +57,78 @@ def snapshot(request):
 
 async def build(root, request):
     source = snapshot(request)
+    return await build_generation(root, request["revision"], source)
+
+
+def previous_index(root, value):
+    if not isinstance(value, str):
+        raise ValueError("Previous Slack graph must name an absolute generation path")
+    previous = Path(value)
+    if (not previous.is_absolute() or ".." in previous.parts or previous.parent != root.parent
+            or previous == root):
+        raise ValueError("Previous Slack graph must be a sibling generation")
+    index = previous / "index"
+    metadata = (previous / "ready.json", index / "ready.json", index / "snapshot.json")
+    try:
+        if any(not path.is_dir() or path.is_symlink() or path.stat().st_uid != os.getuid() or
+               path.stat().st_mode & 0o077 for path in (previous, index)):
+            raise ValueError("Previous Slack graph must be private")
+        if any(not path.is_file() or path.is_symlink() for path in metadata):
+            raise ValueError("Previous Slack graph is incomplete")
+        ready, prior = (json.loads(path.read_text()) for path in metadata[1:])
+        if ready.get("snapshot") != context.digest(prior) or prior.get("principal") != "private-slack-owner":
+            raise ValueError("Previous Slack graph snapshot differs from the completed build")
+        workspace = ready.get("workspace", "company-context")
+        if not isinstance(workspace, str) or not re.fullmatch(r"company-(?:context|[a-f0-9]{20})", workspace):
+            raise ValueError("Previous Slack graph workspace is invalid")
+        stores = index / "index"
+        if stores.is_symlink() or (stores / workspace).is_symlink() or not (stores / workspace).is_dir():
+            raise ValueError("Previous Slack graph workspace is incomplete")
+        return index, prior
+    except (OSError, AttributeError) as failure:
+        raise ValueError("Previous Slack graph is incomplete") from failure
+
+
+async def build_batch(root, request):
+    source = snapshot(request)
+    previous = None
+    if "previous" in request:
+        previous, prior = previous_index(root, request["previous"])
+        old_records = {row["source_id"]: row for row in prior["records"]}
+        stable = []
+        for row in source["records"]:
+            old = old_records.get(row["source_id"])
+            # A new capture timestamp alone should not invalidate an existing document.
+            stable.append(old if old and old == {**row, "collected_at": old["collected_at"]} else row)
+        source["records"] = stable
+    return await build_generation(root, request["revision"], source, previous=previous)
+
+
+async def build_generation(root, revision, source, *, previous=None):
     index = root / "index"
     if index.exists() or (root / "ready.json").exists():
         raise ValueError("Candidate already exists")
+    temporary = root / (".ready-" + uuid4().hex)
     try:
-        await context.build(source, index, LocalModels(CONFIG.copy(), max_calls=100000, budget=100000, ingestion=True))
+        await context.build(source, index, LocalModels(CONFIG.copy(), max_calls=100000, budget=100000, ingestion=True),
+                            previous=previous)
         corpus, rag = await context.open_index(index, LocalModels(CONFIG.copy()))
         try:
             nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
             edges = await rag.chunk_entity_relation_graph.get_all_edges()
-            counts = {"revision": request["revision"], "source_count": len(corpus.records),
+            counts = {"revision": revision, "source_count": len(corpus.records),
                       "chunk_count": len(corpus.chunks), "node_count": len(nodes), "relation_count": len(edges)}
         finally:
             await context.close_engine(rag)
-        path = root / "ready.json"
-        with path.open("x", encoding="utf-8") as stream:
+        with temporary.open("x", encoding="utf-8") as stream:
             json.dump(counts, stream)
+        temporary.replace(root / "ready.json")
         return counts
     except BaseException:
         shutil.rmtree(index, ignore_errors=True)
         raise
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def safe_results(result, corpus):
@@ -114,11 +167,16 @@ async def search(root, request):
         await context.close_engine(rag)
 
 
-def main():
+def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
-    parser.add_argument("command", choices=("build", "search"))
-    args = parser.parse_args()
+    parser.add_argument("command", choices=("build", "build-batch", "search"))
+    return parser.parse_args()
+
+
+def main(args=None):
+    args = args or parse_args()
+    operations = {"build": build, "build-batch": build_batch, "search": search}
     root = Path(args.root)
     if not root.is_absolute() or root.is_symlink():
         raise ValueError("Invalid root")
@@ -129,13 +187,14 @@ def main():
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
-    return asyncio.run(build(root, request) if args.command == "build" else search(root, request))
+    return asyncio.run(operations[args.command](root, request))
 
 
 if __name__ == "__main__":
+    args = parse_args()
     try:
         with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
-            output = main()
+            output = main(args)
         print(json.dumps(output, ensure_ascii=False))
     except Exception:
         print(json.dumps({"error": "slack_graph_failed"}))
