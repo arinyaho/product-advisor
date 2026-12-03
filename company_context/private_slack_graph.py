@@ -2,10 +2,13 @@
 import argparse
 import asyncio
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import ipaddress
 import json
 import os
 from pathlib import Path
+from random import uniform
 import re
 import shutil
 import stat
@@ -23,6 +26,8 @@ CONFIG = {
     "embedding_model": "bge-m3:latest",
     "dimensions": 1024,
 }
+CHAT_RATE_LIMIT_RETRIES = 2
+MAX_CHAT_RATE_LIMIT_WAIT = 30
 
 
 class FailureDiagnostics:
@@ -30,7 +35,8 @@ class FailureDiagnostics:
 
     def record_receipt(self, receipt):
         super().record_receipt(receipt)
-        if receipt["status"] == "completed" or receipt.get("embedding_backup") == "completed" or self.failure_code:
+        if (receipt["status"] in ("completed", "chat_retry_cost_reserved")
+                or receipt.get("embedding_backup") == "completed" or self.failure_code):
             return
         status, error = receipt.get("http_status"), receipt.get("error_type")
         if error in ("ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout"):
@@ -53,7 +59,48 @@ class LocalModels(FailureDiagnostics, context.Models):
 
 
 class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
-    pass
+    def __init__(self, config, **kwargs):
+        super().__init__(config, **kwargs)
+        self.cooldown_until = 0.0
+        self.model_failed = asyncio.Event()
+
+    def record_receipt(self, receipt):
+        super().record_receipt(receipt)
+        if self.failed:
+            self.model_failed.set()
+
+    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None):
+        if not self.ingestion or self.config[kind + "_url"] != private_textbooks.OPENROUTER:
+            return await super()._request_once(kind, endpoint, payload, backoff, fallback)
+        loop = asyncio.get_running_loop()
+        for attempt in range(CHAT_RATE_LIMIT_RETRIES + 1):
+            while (remaining := self.cooldown_until - loop.time()) > 0 and not self.failed:
+                try:
+                    await asyncio.wait_for(self.model_failed.wait(), remaining)
+                except TimeoutError:
+                    continue
+            retry = self.chat_rate_limit if kind == "chat" and attempt < CHAT_RATE_LIMIT_RETRIES else None
+            output, delay = await super()._request_once(
+                kind, endpoint, payload, backoff, fallback,
+                chat_rate_limit=(lambda headers: retry(headers, attempt)) if retry else None,
+            )
+            if delay is None or retry is None:
+                return output, delay
+
+    def chat_rate_limit(self, headers, attempt):
+        value = headers.get("Retry-After", "")
+        try:
+            if re.fullmatch(r"[0-9]{1,16}", value):
+                delay = int(value)
+            else:
+                until = parsedate_to_datetime(value)
+                delay = max(0, (until - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            delay = uniform(2 ** attempt, 2 ** (attempt + 1))
+        if delay > MAX_CHAT_RATE_LIMIT_WAIT:
+            return None
+        self.cooldown_until = max(self.cooldown_until, asyncio.get_running_loop().time() + delay)
+        return delay
 
 
 class ModelSettingsFailure(ValueError):
@@ -210,10 +257,10 @@ def snapshot(request):
     return result
 
 
-async def build(root, request, *, profile=None):
+async def build(root, request, *, profile=None, parallelism=1):
     require_profile(request, profile)
     source = snapshot(request)
-    return await build_generation(root, request["revision"], source, profile=profile)
+    return await build_generation(root, request["revision"], source, profile=profile, parallelism=parallelism)
 
 
 def previous_index(root, value):
@@ -245,7 +292,7 @@ def previous_index(root, value):
         raise ValueError("Previous Slack graph is incomplete") from failure
 
 
-async def build_batch(root, request, *, profile=None):
+async def build_batch(root, request, *, profile=None, parallelism=1):
     require_profile(request, profile)
     source = snapshot(request)
     previous = None
@@ -261,10 +308,11 @@ async def build_batch(root, request, *, profile=None):
             # A new capture timestamp alone should not invalidate an existing document.
             stable.append(old if old and old == {**row, "collected_at": old["collected_at"]} else row)
         source["records"] = stable
-    return await build_generation(root, request["revision"], source, previous=previous, profile=profile)
+    return await build_generation(root, request["revision"], source, previous=previous, profile=profile,
+                                  parallelism=parallelism)
 
 
-async def build_generation(root, revision, source, *, previous=None, profile=None):
+async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1):
     index = root / "index"
     if index.exists() or (root / "ready.json").exists():
         raise ValueError("Candidate already exists")
@@ -283,7 +331,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
                 raise ModelSettingsFailure() from None
             model_type = ConfiguredModels
         models = model_type(config, max_calls=100000, budget=100000, ingestion=True)
-        await context.build(source, index, models, previous=previous)
+        await context.build(source, index, models, previous=previous, parallelism=parallelism)
         corpus, rag = await context.open_index(index, model_type(config))
         try:
             nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
@@ -359,6 +407,7 @@ def parse_args():
     parser.add_argument("--root", required=True)
     parser.add_argument("--model-settings-root")
     parser.add_argument("--permit-external-models", action="store_true")
+    parser.add_argument("--parallelism", type=int, choices=range(1, 5), default=1)
     parser.add_argument("command", choices=("build", "build-batch", "search", "profile"))
     return parser.parse_args()
 
@@ -381,10 +430,9 @@ def main(args=None):
     if args.command == "search":
         return asyncio.run(search(root, request, permit_external=args.permit_external_models))
     operation = build if args.command == "build" else build_batch
-    if args.model_settings_root is None:
-        return asyncio.run(operation(root, request))
-    profile = configured_profile(args.model_settings_root, args.permit_external_models)
-    return asyncio.run(operation(root, request, profile=profile))
+    profile = (configured_profile(args.model_settings_root, args.permit_external_models)
+               if args.model_settings_root is not None else None)
+    return asyncio.run(operation(root, request, profile=profile, parallelism=args.parallelism))
 
 
 if __name__ == "__main__":

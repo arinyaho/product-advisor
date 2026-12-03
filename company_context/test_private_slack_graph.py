@@ -147,14 +147,14 @@ def test_failed_batch_does_not_touch_previous_generation(tmp_path):
     candidate = tmp_path / "candidate"
     candidate.mkdir(mode=0o700)
 
-    async def fail(source, index, models, *, previous):
+    async def fail(source, index, models, *, previous, parallelism):
         index.mkdir()
         raise RuntimeError("synthetic failure")
 
     with patch.object(graph.context, "build", side_effect=fail):
         with pytest.raises(RuntimeError):
             asyncio.run(graph.build_batch(candidate, {"revision": "a" * 64,
-                                 "records": [record()], "previous": str(previous)}))
+                                 "records": [record()], "previous": str(previous)}, parallelism=2))
     assert (previous / "ready.json").is_file()
     assert (previous / "index" / "snapshot.json").read_bytes() == before
     assert not (candidate / "index").exists()
@@ -163,12 +163,12 @@ def test_failed_batch_does_not_touch_previous_generation(tmp_path):
 
 def test_cli_dispatches_build_batch(tmp_path, monkeypatch):
     payload = {"revision": "a" * 64, "records": [record()]}
-    monkeypatch.setattr(sys, "argv", ["private_slack_graph", "--root", str(tmp_path), "build-batch"])
+    monkeypatch.setattr(sys, "argv", ["private_slack_graph", "--root", str(tmp_path), "--parallelism", "2", "build-batch"])
     monkeypatch.setattr(sys, "stdin", StringIO(json.dumps(payload)))
     monkeypatch.setattr(graph.os, "umask", lambda _: None)
     with patch.object(graph, "build_batch", new_callable=AsyncMock, return_value={"source_count": 1}) as batch:
         assert graph.main() == {"source_count": 1}
-    batch.assert_awaited_once_with(tmp_path, payload)
+    batch.assert_awaited_once_with(tmp_path, payload, profile=None, parallelism=2)
 
 
 def test_cli_help_advertises_build_batch_to_callers():
@@ -283,6 +283,98 @@ def test_frozen_search_profile_retains_embedding_backup_without_retaining_chat_k
     assert requests[-1][2] == {}
 
 
+def test_openrouter_chat_retry_after_pauses_other_model_calls(monkeypatch):
+    openrouter = graph.private_textbooks.OPENROUTER
+    monkeypatch.setenv("PRODUCT_ADVISOR_MODEL_BASES", openrouter)
+    models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT,
+                                    "external_provider": "openrouter"}, ingestion=True)
+    requests = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        first_response = asyncio.Event()
+
+        async def post(url, json, headers):
+            requests.append((url, loop.time()))
+            request = httpx.Request("POST", url)
+            if len(requests) == 1:
+                first_response.set()
+                return httpx.Response(429, headers={"Retry-After": "1"}, request=request, json={"error": {}})
+            if url.endswith("/embeddings"):
+                vector = [1] * models.config["dimensions"]
+                return httpx.Response(200, request=request, json={"data": [{"index": 0, "embedding": vector}]})
+            return httpx.Response(200, request=request, json={
+                "choices": [{"finish_reason": "stop", "message": {"content": "synthetic result"}}],
+            })
+
+        async def another_model_call():
+            await first_response.wait()
+            return await models.embed(["synthetic input"])
+
+        client = AsyncMock()
+        client.__aenter__.return_value = SimpleNamespace(post=post)
+        with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+            result, embedding = await asyncio.gather(models.extract("Synthetic prompt"), another_model_call())
+        assert result == "synthetic result"
+        assert embedding.shape == (1, models.config["dimensions"])
+
+    asyncio.run(run())
+    assert len(requests) == 3
+    assert all(timestamp - requests[0][1] >= .95 for _, timestamp in requests[1:])
+    assert not models.failed and models.failure_code is None
+
+
+def test_openrouter_terminal_failure_releases_requests_waiting_on_cooldown(monkeypatch):
+    openrouter = graph.private_textbooks.OPENROUTER
+    monkeypatch.setenv("PRODUCT_ADVISOR_MODEL_BASES", openrouter)
+    models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT,
+                                    "external_provider": "openrouter"}, ingestion=True)
+
+    async def run():
+        second_started = asyncio.Event()
+
+        async def post(url, json, headers):
+            request = httpx.Request("POST", url)
+            if json["messages"][-1]["content"] == "Limited request":
+                await second_started.wait()
+                return httpx.Response(429, headers={"Retry-After": "15"}, request=request, json={"error": {}})
+            second_started.set()
+            await asyncio.sleep(.02)
+            return httpx.Response(503, request=request, json={"error": {}})
+
+        client = AsyncMock()
+        client.__aenter__.return_value = SimpleNamespace(post=post)
+        with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+            results = await asyncio.wait_for(asyncio.gather(
+                models.extract("Limited request"), models.extract("Failed request"), return_exceptions=True,
+            ), 2)
+        assert all(isinstance(result, RuntimeError) for result in results)
+
+    asyncio.run(run())
+    assert models.calls == 2
+    assert models.failure_code == "local_model_http_error"
+
+
+@pytest.mark.parametrize(("retry_after", "expected_requests"), (("0", 3), ("45", 1)))
+def test_openrouter_chat_retry_caps_attempts_and_long_waits(monkeypatch, retry_after, expected_requests):
+    openrouter = graph.private_textbooks.OPENROUTER
+    monkeypatch.setenv("PRODUCT_ADVISOR_MODEL_BASES", openrouter)
+    models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT,
+                                    "external_provider": "openrouter"}, ingestion=True)
+
+    async def post(url, json, headers):
+        return httpx.Response(429, headers={"Retry-After": retry_after}, request=httpx.Request("POST", url),
+                              json={"error": {}})
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        with pytest.raises(RuntimeError):
+            asyncio.run(models.extract("Synthetic prompt"))
+    assert models.calls == expected_requests
+    assert models.failure_code == "local_model_rate_limit"
+
+
 def test_native_batch_reopens_previous_and_extracts_only_new_source(tmp_path):
     prompts = []
 
@@ -314,6 +406,52 @@ def test_native_batch_reopens_previous_and_extracts_only_new_source(tmp_path):
         for root, records in ((previous, [original]), (candidate, [original, added])):
             result = await graph.search(root, {"query": "Pilot evaluation"})
             assert {row["url"] for row in result["results"]} == {row["url"] for row in records}
+
+    with patch.object(graph, "LocalModels", Models):
+        asyncio.run(run())
+
+
+def test_parallel_batch_appends_to_a_serial_generation_with_searchable_provenance(tmp_path):
+    seen = []
+    inflight = peak = 0
+
+    class Models(SyntheticModels):
+        def __init__(self, *args, **kwargs):
+            self.calls = 0
+
+        async def extract(self, prompt, *args, **kwargs):
+            nonlocal inflight, peak
+            seen.append(prompt)
+            inflight += 1
+            peak = max(peak, inflight)
+            try:
+                await asyncio.sleep(.02)
+                return await super().extract(prompt, *args, **kwargs)
+            finally:
+                inflight -= 1
+
+    async def run():
+        rows = [
+            {**record(), "source_id": f"slack:{i}", "url": f"https://example.slack.com/archives/C123/p12{i}",
+             "text": text}
+            for i, text in enumerate(("Original launch decision", "New pilot status", "Final pilot approval"), 1)
+        ]
+        previous, candidate = tmp_path / "previous", tmp_path / "candidate"
+        previous.mkdir(mode=0o700)
+        candidate.mkdir(mode=0o700)
+        await graph.build_batch(previous, {"revision": "a" * 64, "records": rows[:1]})
+        seen.clear()
+        result = await graph.build_batch(candidate, {
+            "revision": "b" * 64, "records": rows, "previous": str(previous),
+        }, parallelism=2)
+        assert result["source_count"] == 3
+        assert peak == 2
+        assert all(rows[0]["text"] not in prompt for prompt in seen)
+        for row in rows[1:]:
+            assert any(row["text"] in prompt for prompt in seen)
+        for path, subset in ((previous, rows[:1]), (candidate, rows)):
+            reply = await graph.search(path, {"query": "Pilot evaluation"})
+            assert {row["url"] for row in reply["results"]} == {row["url"] for row in subset}
 
     with patch.object(graph, "LocalModels", Models):
         asyncio.run(run())
