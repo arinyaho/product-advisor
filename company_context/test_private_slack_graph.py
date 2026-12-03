@@ -6,6 +6,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from company_context import private_slack_graph as graph
@@ -173,7 +174,113 @@ def test_cli_dispatches_build_batch(tmp_path, monkeypatch):
 def test_cli_help_advertises_build_batch_to_callers():
     process = subprocess.run([sys.executable, "-B", graph.__file__, "--help"],
                              check=True, capture_output=True, text=True)
-    assert "{build,build-batch,search}" in process.stdout
+    assert "{build,build-batch,search,profile}" in process.stdout
+    assert "--model-settings-root" in process.stdout
+
+
+def test_configured_profile_returns_only_public_identity_and_gates_external(tmp_path, monkeypatch):
+    root, candidate = tmp_path / "settings", tmp_path / "candidate"
+    root.mkdir(mode=0o700)
+    openrouter = graph.private_textbooks.OPENROUTER
+    local = graph.private_textbooks.LOCAL_OLLAMA
+    monkeypatch.setenv("PRODUCT_ADVISOR_MODEL_BASES", f"{local},{openrouter}")
+    configured = {**graph.private_textbooks.OPENROUTER_DEFAULT, "embedding_backup_url": local,
+                  "chat_key": "synthetic secret one", "embedding_key": "synthetic secret two"}
+    graph.private_textbooks.write(root / "settings.json", configured)
+    cli = [sys.executable, "-B", graph.__file__, "--root", str(candidate), "--model-settings-root", str(root)]
+    failure = subprocess.run([*cli, "profile"], capture_output=True, text=True)
+    assert failure.returncode == 1
+    assert json.loads(failure.stdout) == {"error": "graph_external_models_disabled"}
+    allowed = subprocess.run([*cli, "--permit-external-models", "profile"],
+                             check=True, capture_output=True, text=True)
+    body = json.loads(allowed.stdout)
+    assert list(body) == ["profile_id"]
+    assert len(body["profile_id"]) == 64
+    assert "secret" not in allowed.stdout
+
+
+def test_build_pins_profile_and_search_uses_frozen_models(tmp_path):
+    settings_root, candidate = tmp_path / "settings", tmp_path / "candidate"
+    settings_root.mkdir(mode=0o700)
+    candidate.mkdir(mode=0o700)
+    settings_file = settings_root / "settings.json"
+    settings = {**graph.CONFIG, "embedding_key": "synthetic-embedding"}
+    graph.private_textbooks.write(settings_file, settings)
+    profile = graph.configured_profile(settings_root, False)
+    request = {"revision": "a" * 64, "records": [record()], "profile_id": profile[0]}
+    graph_store = SimpleNamespace(get_all_nodes=AsyncMock(return_value=[]), get_all_edges=AsyncMock(return_value=[]))
+    rag = SimpleNamespace(chunk_entity_relation_graph=graph_store)
+    corpus = SimpleNamespace(records={"slack:1": record()}, chunks=[1])
+    with patch.object(graph.context, "build", new_callable=AsyncMock) as build, \
+            patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, rag))) as open_index, \
+            patch.object(graph.context, "search", AsyncMock(return_value={"retrieval": {"status": "ready"}})), \
+            patch.object(graph.context, "close_engine", new_callable=AsyncMock):
+        result = asyncio.run(graph.build_batch(candidate, request, profile=profile))
+        assert isinstance(build.await_args.args[2], graph.ConfiguredModels)
+        assert result["profile_id"] == profile[0]
+        graph.private_textbooks.write(settings_file, {**settings, "embedding_key": "rotated-credential"})
+        changed = graph.configured_profile(settings_root, False)
+        assert changed[0] != profile[0]
+        with pytest.raises(graph.ModelSettingsFailure, match="graph_model_profile_changed"):
+            asyncio.run(graph.build_batch(tmp_path / "second", request, profile=changed))
+        build.assert_awaited_once()
+        assert asyncio.run(graph.search(candidate, {"query": "Original evidence"})) == {"graph": [], "results": []}
+        model = open_index.await_args.args[1]
+        assert model.config["embedding_model"] == settings["embedding_model"]
+        assert model.config["dimensions"] == settings["dimensions"]
+        assert graph.Path(model.config["embedding_key_file"]).read_text() == "synthetic-embedding"
+    assert (candidate / "model-config.json").stat().st_mode & 0o777 == 0o600
+    assert "synthetic-embedding" not in (candidate / "model-config.json").read_text()
+
+
+def test_search_rejects_external_generation_when_permission_is_disabled(tmp_path, monkeypatch):
+    openrouter = graph.private_textbooks.OPENROUTER
+    monkeypatch.setenv("PRODUCT_ADVISOR_MODEL_BASES", openrouter)
+    settings = graph.private_textbooks.OPENROUTER_DEFAULT
+    profile = graph.context.digest(graph.approved_model_fields(settings, True))
+    graph.private_textbooks.write(tmp_path / "ready.json", {"profile_id": profile})
+    graph.private_textbooks.write(tmp_path / "model-config.json", settings)
+    with patch.object(graph.context, "open_index", new_callable=AsyncMock) as open_index:
+        with pytest.raises(graph.ModelSettingsFailure, match="graph_external_models_disabled"):
+            asyncio.run(graph.search(tmp_path, {"query": "Synthetic decision"}))
+    open_index.assert_not_awaited()
+
+
+def test_frozen_search_profile_retains_embedding_backup_without_retaining_chat_key(tmp_path, monkeypatch):
+    openrouter, local = graph.private_textbooks.OPENROUTER, graph.private_textbooks.LOCAL_OLLAMA
+    monkeypatch.setenv("PRODUCT_ADVISOR_MODEL_BASES", f"{local},{openrouter}")
+    config = {**graph.private_textbooks.OPENROUTER_DEFAULT, "dimensions": 2, "embedding_backup_url": local}
+    fields = graph.approved_model_fields(config, True)
+    profile = graph.context.digest({"models": fields, "settings_revision": "test"})
+    credentials = tmp_path / "model-credentials"
+    credentials.mkdir(mode=0o700)
+    key = credentials / "embedding.key"
+    key.write_text("synthetic-provider-key")
+    key.chmod(0o600)
+    graph.private_textbooks.write(tmp_path / "model-config.json", {
+        **config, "embedding_key_file": str(key), "settings_revision": "test",
+    })
+    model_type, frozen = graph.frozen_model(tmp_path, {"profile_id": profile}, True)
+    assert "chat_key_file" not in frozen
+    models = model_type(frozen)
+    requests = []
+
+    async def post(url, json, headers):
+        requests.append((url, json, headers))
+        request = httpx.Request("POST", url)
+        if url.startswith(openrouter):
+            return httpx.Response(429, request=request, json={"error": {}})
+        return httpx.Response(200, request=request, json={"data": [{"index": 0, "embedding": [1, 2]}]})
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        embedding = asyncio.run(models.embed(["Synthetic question"]))
+    assert embedding.tolist() == [[1, 2]]
+    assert [url for url, _, _ in requests] == [openrouter + "/embeddings", local + "/embeddings"]
+    assert requests[0][2] == {"Authorization": "Bearer synthetic-provider-key"}
+    assert "provider" not in requests[-1][1]
+    assert requests[-1][2] == {}
 
 
 def test_native_batch_reopens_previous_and_extracts_only_new_source(tmp_path):
