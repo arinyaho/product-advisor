@@ -24,10 +24,41 @@ CONFIG = {
 
 
 class LocalModels(context.Models):
+    failure_code = None
+
     async def request(self, kind, endpoint, payload):
         if kind == "chat":
             payload = {**payload, "reasoning_effort": "none"}
         return await super().request(kind, endpoint, payload)
+
+    def record_receipt(self, receipt):
+        super().record_receipt(receipt)
+        if receipt["status"] == "completed" or self.failure_code:
+            return
+        status, error = receipt.get("http_status"), receipt.get("error_type")
+        if error in ("ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout"):
+            self.failure_code = "local_model_timeout"
+        elif status == 429:
+            self.failure_code = "local_model_rate_limit"
+        elif type(status) is int and status >= 400:
+            self.failure_code = "local_model_http_error"
+        elif receipt.get("endpoint") == "/embeddings":
+            self.failure_code = "local_embedding_failed"
+        else:
+            self.failure_code = "local_extraction_failed"
+
+
+class BuildFailure(RuntimeError):
+    def __init__(self, code, index):
+        super().__init__(code)
+        self.result = {"error": code}
+        try:
+            progress = json.loads((index / "progress.json").read_text())
+            processed, total = progress["completed_sources"], progress["total_sources"]
+            if type(processed) is int and type(total) is int and 0 <= processed <= total:
+                self.result.update(processed_count=processed, total_count=total)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
 
 
 def permalink(url):
@@ -109,9 +140,9 @@ async def build_generation(root, revision, source, *, previous=None):
     if index.exists() or (root / "ready.json").exists():
         raise ValueError("Candidate already exists")
     temporary = root / (".ready-" + uuid4().hex)
+    models = LocalModels(CONFIG.copy(), max_calls=100000, budget=100000, ingestion=True)
     try:
-        await context.build(source, index, LocalModels(CONFIG.copy(), max_calls=100000, budget=100000, ingestion=True),
-                            previous=previous)
+        await context.build(source, index, models, previous=previous)
         corpus, rag = await context.open_index(index, LocalModels(CONFIG.copy()))
         try:
             nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
@@ -124,6 +155,10 @@ async def build_generation(root, revision, source, *, previous=None):
             json.dump(counts, stream)
         temporary.replace(root / "ready.json")
         return counts
+    except Exception:
+        failure = BuildFailure(models.failure_code or "graph_index_failed", index)
+        shutil.rmtree(index, ignore_errors=True)
+        raise failure from None
     except BaseException:
         shutil.rmtree(index, ignore_errors=True)
         raise
@@ -196,6 +231,9 @@ if __name__ == "__main__":
         with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
             output = main(args)
         print(json.dumps(output, ensure_ascii=False))
+    except BuildFailure as failure:
+        print(json.dumps(failure.result))
+        sys.exit(1)
     except Exception:
         print(json.dumps({"error": "slack_graph_failed"}))
         sys.exit(1)

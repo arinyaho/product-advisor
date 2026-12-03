@@ -61,6 +61,20 @@ def test_failed_build_leaves_no_ready_candidate(tmp_path):
     assert not (tmp_path / "ready.json").exists()
 
 
+def test_build_failure_reports_only_failure_category_and_last_progress(tmp_path):
+    async def fail(_source, index, models, **_kwargs):
+        index.mkdir()
+        (index / "progress.json").write_text('{"completed_sources": 1, "total_sources": 2}')
+        models.record_receipt({"call": 1, "status": "failed_cost_unknown", "error_type": "ReadTimeout"})
+        raise RuntimeError("private diagnostic")
+
+    with patch.object(graph.context, "build", side_effect=fail):
+        with pytest.raises(graph.BuildFailure) as raised:
+            asyncio.run(graph.build(tmp_path, {"revision": "a" * 64, "records": [record()]}))
+    assert raised.value.result == {"error": "local_model_timeout", "processed_count": 1, "total_count": 2}
+    assert not (tmp_path / "index").exists()
+
+
 def published_generation(path, rows):
     path.mkdir(mode=0o700)
     index = path / "index"
