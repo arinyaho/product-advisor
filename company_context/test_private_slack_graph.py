@@ -20,6 +20,17 @@ def record():
             "slack_conversation": {"id": "C123", "is_im": False, "is_mpim": False, "is_private": False}}
 
 
+def workspace_document(provider):
+    identity = "Test_Folder-12" if provider == "drive" else "aa99bb00cc11dd22ee33ff44aa55bb66"
+    url = (f"https://drive.google.com/file/d/{identity}/view" if provider == "drive"
+           else f"https://www.notion.so/{identity}")
+    row = record()
+    del row["slack_conversation"]
+    return {**row, "source_id": f"{provider}:{identity}", "source_type": "docs" if provider == "drive" else "notion",
+            "url": url, "text": f"Synthetic {provider} pilot decision",
+            "provider_scope": {"provider": provider, "connection": "connection-1", "resource_id": identity}}
+
+
 def test_only_authorized_slack_sources_and_canonical_links():
     payload = {"revision": "a" * 64, "records": [record()]}
     graph.snapshot(payload)
@@ -34,6 +45,36 @@ def test_only_authorized_slack_sources_and_canonical_links():
         graph.snapshot(payload)
 
 
+def test_workspace_sources_are_explicitly_enabled_and_canonical():
+    drive, notion = (workspace_document(provider) for provider in ("drive", "notion"))
+    notion["url"] = "https://www.notion.so/aa99bb00-cc11-dd22-ee33-ff44aa55bb66"
+    drive["source_id"] += ":2"
+    payload = {"revision": "a" * 64, "records": [record(), drive, notion]}
+    assert graph.snapshot(payload, workspace_sources=True)["principal"] == graph.WORKSPACE_PRINCIPAL
+    with pytest.raises(ValueError):
+        graph.snapshot(payload)
+
+
+@pytest.mark.parametrize(("provider", "changes"), (
+    ("drive", {"url": "https://drive.google.com/file/d/Test_Folder-12/view?usp=sharing"}),
+    ("drive", {"url": "https://drive.google.com.evil.example/file/d/Test_Folder-12/view"}),
+    ("drive", {"source_id": "drive:other"}),
+    ("drive", {"source_id": "drive:Test_Folder-12:0"}),
+    ("drive", {"source_type": "notion"}),
+    ("drive", {"provider_scope": None}),
+    ("notion", {"url": "https://www.notion.so/page-aa99bb00cc11dd22ee33ff44aa55bb66"}),
+    ("notion", {"url": "https://www.notion.so/aa99bb00cc11dd22ee33ff44aa55bb66#heading"}),
+    ("notion", {"record_kind": "summary"}),
+    ("notion", {"provider_scope": {
+        "provider": "notion", "connection": "secret?parameter", "resource_id": "aa99bb00cc11dd22ee33ff44aa55bb66",
+    }}),
+))
+def test_workspace_rejects_invalid_document_identity(provider, changes):
+    with pytest.raises(ValueError):
+        graph.snapshot({"revision": "a" * 64, "records": [workspace_document(provider) | changes]},
+                       workspace_sources=True)
+
+
 def test_output_sources_come_only_from_snapshot():
     corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [record()]}))
     result = {"graph": [{"kind": "entity", "name": "Example", "description": "Derived", "sources": [
@@ -42,6 +83,19 @@ def test_output_sources_come_only_from_snapshot():
     safe = graph.safe_results(result, corpus)
     assert safe["graph"][0]["sources"] == [{"url": record()["url"], "title": "Synthetic"}]
     assert safe["results"][0]["title"] == "Synthetic"
+
+
+def test_workspace_search_outputs_only_snapshot_canonical_document_links():
+    row = workspace_document("drive")
+    extra = workspace_document("notion")["url"]
+    corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [row]}, workspace_sources=True))
+    results = {"graph": [{"kind": "entity", "description": "Synthetic claim", "sources": [
+        {"url": row["url"]}, {"url": extra}]}],
+        "results": [{"url": row["url"], "text": "Grounded text"}, {"url": extra, "text": "Other text"}]}
+    filtered = graph.safe_results(results, corpus, workspace_sources=True)
+    assert filtered["graph"][0]["sources"] == [{"url": row["url"], "title": row["title"]}]
+    assert [r["url"] for r in filtered["results"]] == [row["url"]]
+    assert graph.safe_results(results, corpus) == {"graph": [], "results": []}
 
 
 def test_fixed_chat_reasoning_option():
@@ -168,7 +222,7 @@ def test_cli_dispatches_build_batch(tmp_path, monkeypatch):
     monkeypatch.setattr(graph.os, "umask", lambda _: None)
     with patch.object(graph, "build_batch", new_callable=AsyncMock, return_value={"source_count": 1}) as batch:
         assert graph.main() == {"source_count": 1}
-    batch.assert_awaited_once_with(tmp_path, payload, profile=None, parallelism=2)
+    batch.assert_awaited_once_with(tmp_path, payload, profile=None, parallelism=2, workspace_sources=False)
 
 
 def test_cli_help_advertises_build_batch_to_callers():
@@ -176,6 +230,7 @@ def test_cli_help_advertises_build_batch_to_callers():
                              check=True, capture_output=True, text=True)
     assert "{build,build-batch,search,profile}" in process.stdout
     assert "--model-settings-root" in process.stdout
+    assert "--workspace-sources" in process.stdout
 
 
 def test_configured_profile_returns_only_public_identity_and_gates_external(tmp_path, monkeypatch):
@@ -210,7 +265,7 @@ def test_build_pins_profile_and_search_uses_frozen_models(tmp_path):
     request = {"revision": "a" * 64, "records": [record()], "profile_id": profile[0]}
     graph_store = SimpleNamespace(get_all_nodes=AsyncMock(return_value=[]), get_all_edges=AsyncMock(return_value=[]))
     rag = SimpleNamespace(chunk_entity_relation_graph=graph_store)
-    corpus = SimpleNamespace(records={"slack:1": record()}, chunks=[1])
+    corpus = SimpleNamespace(records={"slack:1": record()}, chunks=[1], principal=graph.SLACK_PRINCIPAL)
     with patch.object(graph.context, "build", new_callable=AsyncMock) as build, \
             patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, rag))) as open_index, \
             patch.object(graph.context, "search", AsyncMock(return_value={"retrieval": {"status": "ready"}})), \
@@ -452,6 +507,47 @@ def test_parallel_batch_appends_to_a_serial_generation_with_searchable_provenanc
         for path, subset in ((previous, rows[:1]), (candidate, rows)):
             reply = await graph.search(path, {"query": "Pilot evaluation"})
             assert {row["url"] for row in reply["results"]} == {row["url"] for row in subset}
+
+    with patch.object(graph, "LocalModels", Models):
+        asyncio.run(run())
+
+
+def test_workspace_generations_append_and_search_without_crossing_the_slack_scope(tmp_path):
+    class Models(SyntheticModels):
+        def __init__(self, *args, **kwargs):
+            self.calls = 0
+
+    async def run():
+        slack, drive, notion = record(), workspace_document("drive"), workspace_document("notion")
+        slack_only, previous, candidate, rejected = (tmp_path / name for name in (
+            "slack", "workspace-1", "workspace-2", "rejected",
+        ))
+        for path in (slack_only, previous, candidate, rejected):
+            path.mkdir(mode=0o700)
+        await graph.build(slack_only, {"revision": "a" * 64, "records": [slack]})
+        await graph.build_batch(previous, {"revision": "b" * 64, "records": [slack, drive]},
+                                workspace_sources=True)
+        with pytest.raises(ValueError, match="snapshot differs"):
+            await graph.build_batch(rejected, {
+                "revision": "c" * 64, "records": [slack, drive], "previous": str(slack_only),
+            }, workspace_sources=True)
+        with pytest.raises(ValueError, match="snapshot differs"):
+            await graph.build_batch(rejected, {
+                "revision": "c" * 64, "records": [slack], "previous": str(previous),
+            })
+        assert not (rejected / "index").exists()
+        summary = await graph.build_batch(candidate, {
+            "revision": "d" * 64, "records": [slack, drive, notion], "previous": str(previous),
+        }, workspace_sources=True, parallelism=2)
+        assert summary["source_count"] == 3
+        for path, rows in ((previous, [slack, drive]), (candidate, [slack, drive, notion])):
+            reply = await graph.search(path, {"query": "Pilot evaluation"}, workspace_sources=True)
+            assert {item["url"] for item in reply["results"]} == {row["url"] for row in rows}
+        for path, workspace_sources in ((slack_only, True), (candidate, False)):
+            with patch.object(graph.context, "search", new_callable=AsyncMock) as retrieve:
+                with pytest.raises(ValueError, match="scope differs"):
+                    await graph.search(path, {"query": "Pilot evaluation"}, workspace_sources=workspace_sources)
+                retrieve.assert_not_awaited()
 
     with patch.object(graph, "LocalModels", Models):
         asyncio.run(run())

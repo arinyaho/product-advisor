@@ -1,4 +1,4 @@
-"""Private Slack graph index for an already authorized snapshot."""
+"""Private graph index for an already authorized Slack or Workspace snapshot."""
 import argparse
 import asyncio
 from contextlib import redirect_stderr, redirect_stdout
@@ -26,6 +26,11 @@ CONFIG = {
     "embedding_model": "bge-m3:latest",
     "dimensions": 1024,
 }
+SLACK_PRINCIPAL = "private-slack-owner"
+WORKSPACE_PRINCIPAL = "private-workspace-owner"
+DRIVE_LINK = re.compile(r"https://drive\.google\.com/file/d/([A-Za-z0-9_-]{1,128})/view")
+NOTION_LINK = re.compile(r"https://www\.notion\.so/([a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})")
+PROVIDER_CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 CHAT_RATE_LIMIT_RETRIES = 2
 MAX_CHAT_RATE_LIMIT_WAIT = 30
 
@@ -242,7 +247,34 @@ def permalink(url):
                 and re.fullmatch(r"/archives/[CG][A-Z0-9]+/p[0-9]+", parsed.path))
 
 
-def snapshot(request):
+def source_is_approved(row, workspace_sources):
+    if not isinstance(row, dict):
+        return False
+    kind, url = row.get("source_type"), row.get("url")
+    if kind == "slack":
+        return permalink(url)
+    if not workspace_sources or not isinstance(url, str) or row.get("record_kind") != "source":
+        return False
+    if kind == "docs":
+        provider, link = "drive", DRIVE_LINK.fullmatch(url)
+    elif kind == "notion":
+        provider, link = "notion", NOTION_LINK.fullmatch(url)
+    else:
+        return False
+    if link is None:
+        return False
+    resource = link[1].replace("-", "") if provider == "notion" else link[1]
+    scope = row.get("provider_scope")
+    source_id = row.get("source_id")
+    return (
+        isinstance(scope, dict) and scope.get("provider") == provider
+        and scope.get("resource_id") == resource
+        and isinstance(source_id, str) and re.fullmatch(re.escape(f"{provider}:{resource}") + r"(?::[1-9][0-9]*)?", source_id)
+        and isinstance(scope.get("connection"), str) and PROVIDER_CONNECTION.fullmatch(scope["connection"]) is not None
+    )
+
+
+def snapshot(request, *, workspace_sources=False):
     revision = request.get("revision")
     records = request.get("records")
     if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision):
@@ -250,20 +282,20 @@ def snapshot(request):
     if not isinstance(records, list) or not records:
         raise ValueError("Missing records")
     for row in records:
-        if not isinstance(row, dict) or row.get("source_type") != "slack" or not permalink(row.get("url")):
-            raise ValueError("Invalid Slack source")
-    result = {"principal": "private-slack-owner", "records": records}
+        if not source_is_approved(row, workspace_sources):
+            raise ValueError("Invalid graph source")
+    result = {"principal": WORKSPACE_PRINCIPAL if workspace_sources else SLACK_PRINCIPAL, "records": records}
     context.Corpus(result)
     return result
 
 
-async def build(root, request, *, profile=None, parallelism=1):
+async def build(root, request, *, profile=None, parallelism=1, workspace_sources=False):
     require_profile(request, profile)
-    source = snapshot(request)
+    source = snapshot(request, workspace_sources=workspace_sources)
     return await build_generation(root, request["revision"], source, profile=profile, parallelism=parallelism)
 
 
-def previous_index(root, value):
+def previous_index(root, value, principal=SLACK_PRINCIPAL):
     if not isinstance(value, str):
         raise ValueError("Previous Slack graph must name an absolute generation path")
     previous = Path(value)
@@ -279,7 +311,7 @@ def previous_index(root, value):
         if any(not path.is_file() or path.is_symlink() for path in metadata):
             raise ValueError("Previous Slack graph is incomplete")
         ready, prior = (json.loads(path.read_text()) for path in metadata[1:])
-        if ready.get("snapshot") != context.digest(prior) or prior.get("principal") != "private-slack-owner":
+        if ready.get("snapshot") != context.digest(prior) or prior.get("principal") != principal:
             raise ValueError("Previous Slack graph snapshot differs from the completed build")
         workspace = ready.get("workspace", "company-context")
         if not isinstance(workspace, str) or not re.fullmatch(r"company-(?:context|[a-f0-9]{20})", workspace):
@@ -292,12 +324,12 @@ def previous_index(root, value):
         raise ValueError("Previous Slack graph is incomplete") from failure
 
 
-async def build_batch(root, request, *, profile=None, parallelism=1):
+async def build_batch(root, request, *, profile=None, parallelism=1, workspace_sources=False):
     require_profile(request, profile)
-    source = snapshot(request)
+    source = snapshot(request, workspace_sources=workspace_sources)
     previous = None
     if "previous" in request:
-        previous, prior = previous_index(root, request["previous"])
+        previous, prior = previous_index(root, request["previous"], source["principal"])
         previous_profile = json.loads((previous.parent / "ready.json").read_text()).get("profile_id")
         if previous_profile != (profile[0] if profile else None):
             raise ModelSettingsFailure("graph_model_profile_changed")
@@ -364,8 +396,9 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
                 shutil.rmtree(credentials, ignore_errors=True)
 
 
-def safe_results(result, corpus):
-    allowed = {row["url"]: row["title"] for row in corpus.records.values() if permalink(row["url"])}
+def safe_results(result, corpus, *, workspace_sources=False):
+    allowed = {row["url"]: row["title"] for row in corpus.records.values()
+               if source_is_approved(row, workspace_sources)}
     graph = []
     for row in result.get("graph", [])[:20]:
         sources = [{"url": ref["url"], "title": allowed[ref["url"]]}
@@ -384,7 +417,7 @@ def safe_results(result, corpus):
     return {"graph": graph, "results": results}
 
 
-async def search(root, request, *, permit_external=False):
+async def search(root, request, *, permit_external=False, workspace_sources=False):
     ready_path = root / "ready.json"
     if not ready_path.is_file():
         raise ValueError("Candidate not ready")
@@ -394,10 +427,13 @@ async def search(root, request, *, permit_external=False):
     model_type, config = frozen_model(root, json.loads(ready_path.read_text()), permit_external)
     corpus, rag = await context.open_index(root / "index", model_type(config))
     try:
+        principal = WORKSPACE_PRINCIPAL if workspace_sources else SLACK_PRINCIPAL
+        if corpus.principal != principal:
+            raise ValueError("Graph index source scope differs")
         result = await context.search(corpus, rag, query, "mix", 10)
         if result["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
-        return safe_results(result, corpus)
+        return safe_results(result, corpus, workspace_sources=workspace_sources)
     finally:
         await context.close_engine(rag)
 
@@ -408,6 +444,7 @@ def parse_args():
     parser.add_argument("--model-settings-root")
     parser.add_argument("--permit-external-models", action="store_true")
     parser.add_argument("--parallelism", type=int, choices=range(1, 5), default=1)
+    parser.add_argument("--workspace-sources", action="store_true")
     parser.add_argument("command", choices=("build", "build-batch", "search", "profile"))
     return parser.parse_args()
 
@@ -428,11 +465,13 @@ def main(args=None):
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
     if args.command == "search":
-        return asyncio.run(search(root, request, permit_external=args.permit_external_models))
+        return asyncio.run(search(root, request, permit_external=args.permit_external_models,
+                                  workspace_sources=args.workspace_sources))
     operation = build if args.command == "build" else build_batch
     profile = (configured_profile(args.model_settings_root, args.permit_external_models)
                if args.model_settings_root is not None else None)
-    return asyncio.run(operation(root, request, profile=profile, parallelism=args.parallelism))
+    return asyncio.run(operation(root, request, profile=profile, parallelism=args.parallelism,
+                                 workspace_sources=args.workspace_sources))
 
 
 if __name__ == "__main__":
