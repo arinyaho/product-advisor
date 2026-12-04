@@ -196,7 +196,7 @@ Optional `embedding_backup_url` and `embedding_backup_key` configure a distinct 
 
 ## Private Slack graphs
 
-`private_slack_graph.py --root <private-candidate-directory> build|search` builds and searches a separate Slack index from one caller-authorized snapshot. Build reads `revision` and `records` from JSON on standard input and returns validated source, chunk, node, and relation counts. Search takes a `query` and returns derived graph records and original Slack links. The runtime uses the model profile from `--model-settings-root`, which is required. Commands: `profile` prints the profile ID, `build` and `build-batch` index the snapshot, and `search` queries it. The caller is responsible for authorization, snapshot selection, and any publication after a source or access change.
+`private_slack_graph.py --root <private-candidate-directory> --model-settings-root <settings-root> profile|build|build-batch|search` builds and searches a separate Slack index from one caller-authorized snapshot. Build reads `revision` and `records` from JSON on standard input and returns validated source, chunk, node, and relation counts. Search takes a `query` and returns derived graph records and original Slack links. `profile`, `build` and `build-batch` use the model profile in `--model-settings-root`: `profile` prints its ID, and `build` and `build-batch` index the snapshot with it. `search` does not read it. The caller is responsible for authorization, snapshot selection, and any publication after a source or access change.
 
 ### Private textbook MCP
 

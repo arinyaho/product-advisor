@@ -221,7 +221,7 @@ def validate_model_url(url):
 
 
 def is_openrouter(url):
-    return urlsplit(url).hostname == "openrouter.ai"
+    return (urlsplit(url).hostname or "").rstrip(".") == "openrouter.ai"
 
 
 def retryable_chat_reply(receipt):
