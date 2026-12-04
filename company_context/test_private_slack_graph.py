@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from io import StringIO
 import subprocess
 import sys
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
+import networkx
 import pytest
 
 from company_context import private_slack_graph as graph
@@ -551,3 +553,125 @@ def test_workspace_generations_append_and_search_without_crossing_the_slack_scop
 
     with patch.object(graph, "LocalModels", Models):
         asyncio.run(run())
+
+
+MARKER = re.compile(r"\b[A-Z]+MARK\b")
+
+
+class MarkerModels(SyntheticModels):
+    """Extract a shared entity whose long descriptions carry each record's marker word.
+
+    Two descriptions exceed LightRAG's summary token bound, so merges and rebuilds call the
+    model with every description they read, and the summary repeats each marker it saw.
+    """
+    prompts = []
+
+    def __init__(self, *args, **kwargs):
+        self.calls = 0
+
+    async def extract(self, prompt, *args, **kwargs):
+        self.calls += 1
+        self.prompts.append(prompt)
+        markers = sorted(set(MARKER.findall(prompt)))
+        if '{"Description"' in prompt:
+            return "Summary of " + " ".join(markers)
+        filler = " detail" * 700
+        lines = []
+        for marker in markers:
+            lines += [f"entity<|#|>Shared Vendor<|#|>Organization<|#|>Vendor note {marker}{filler}",
+                      f"entity<|#|>Topic {marker}<|#|>Concept<|#|>Topic about {marker}",
+                      f"relation<|#|>Shared Vendor<|#|>Topic {marker}<|#|>discussion<|#|>Vendor discussed {marker}",
+                      # The pilot is only a relation endpoint, so its rebuild reads relation descriptions.
+                      f"relation<|#|>Shared Vendor<|#|>Pilot Program<|#|>pilot<|#|>Vendor pilot {marker}{filler}"]
+        return "\n".join(lines + ["<|COMPLETE|>"])
+
+    @classmethod
+    def extracted(cls):
+        return {m for p in cls.prompts if '{"Description"' not in p for m in MARKER.findall(p)}
+
+
+def marker_record(number, marker):
+    return {**record(), "source_id": f"slack:{number}", "url": f"https://example.slack.com/archives/C123/p12{number}",
+            "text": f"Vendor update {marker}"}
+
+
+def stored_text(root):
+    return "".join(path.read_text(errors="ignore") for path in (root / "index").rglob("*") if path.is_file())
+
+
+def run_marker_batches(tmp_path, first, second, parallelism=1):
+    """Publish `first`, then build `second` on top of it; return the prompts the second build sent."""
+    async def run():
+        previous, candidate = tmp_path / "batch-1", tmp_path / "batch-2"
+        previous.mkdir(mode=0o700)
+        candidate.mkdir(mode=0o700)
+        await graph.build_batch(previous, {"revision": "a" * 64, "records": first}, parallelism=parallelism)
+        MarkerModels.prompts.clear()
+        summary = await graph.build_batch(candidate, {"revision": "b" * 64, "records": second,
+                                                      "previous": str(previous)}, parallelism=parallelism)
+        assert summary["source_count"] == len(second)
+        reply = await graph.search(candidate, {"query": "Vendor update"})
+        assert {row["url"] for row in reply["results"]} == {row["url"] for row in second}
+        return previous, candidate
+
+    MarkerModels.prompts = []
+    with patch.object(graph, "LocalModels", MarkerModels):
+        return asyncio.run(run())
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_batch_replaces_changed_record_without_rebuilding_or_keeping_old_text(tmp_path, parallelism):
+    kept, old = marker_record(1, "KEPTMARK"), marker_record(2, "OLDMARK")
+    new = {**old, "text": "Vendor update NEWMARK"}
+    previous, candidate = run_marker_batches(tmp_path, [kept, old], [kept, new], parallelism)
+    assert MarkerModels.extracted() == {"NEWMARK"}
+    assert all("OLDMARK" not in prompt for prompt in MarkerModels.prompts)
+    assert "OLDMARK" not in stored_text(candidate)
+    assert "KEPTMARK" in stored_text(candidate) and "OLDMARK" in stored_text(previous)
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_batch_removes_withdrawn_records_without_reading_one_while_removing_another(tmp_path, parallelism):
+    kept, added = marker_record(1, "KEPTMARK"), marker_record(4, "ADDEDMARK")
+    withdrawn = [marker_record(2, "FIRSTMARK"), marker_record(3, "SECONDMARK")]
+    previous, candidate = run_marker_batches(tmp_path, [kept, *withdrawn], [kept, added], parallelism)
+    assert MarkerModels.extracted() == {"ADDEDMARK"}
+    assert not [p for p in MarkerModels.prompts if "FIRSTMARK" in p or "SECONDMARK" in p]
+    assert "FIRSTMARK" not in stored_text(candidate) and "SECONDMARK" not in stored_text(candidate)
+    shared = networkx.read_graphml(next((candidate / "index").rglob("*.graphml"))).nodes["Shared Vendor"]
+    assert "KEPTMARK" in shared["description"] and "ADDEDMARK" in shared["description"]
+
+
+def test_unchanged_batch_copies_previous_generation_and_deletes_nothing(tmp_path):
+    kept, added = marker_record(1, "KEPTMARK"), marker_record(2, "ADDEDMARK")
+    refreshed = {**kept, "collected_at": "2026-02-01T00:00:00+00:00"}
+    with patch.object(graph.context.LightRAG, "adelete_by_doc_id", autospec=True) as delete:
+        previous, candidate = run_marker_batches(tmp_path, [kept], [refreshed, added])
+    delete.assert_not_called()
+    assert MarkerModels.extracted() == {"ADDEDMARK"}
+    caches = [json.loads(next((root / "index").rglob("kv_store_llm_response_cache.json")).read_text())
+              for root in (previous, candidate)]
+    assert caches[0].keys() <= caches[1].keys()
+
+
+def test_serial_build_reports_model_calls_while_one_source_is_still_running(tmp_path, monkeypatch):
+    monkeypatch.setattr(graph.context, "PROGRESS_SECONDS", .01, raising=False)
+    seen = []
+
+    class Models(SyntheticModels):
+        def __init__(self, *args, **kwargs):
+            self.calls = 0
+
+        async def extract(self, prompt, *args, **kwargs):
+            await asyncio.sleep(.05)
+            progress = tmp_path / "index" / "progress.json"
+            if progress.exists():
+                seen.append(json.loads(progress.read_text()))
+            return await super().extract(prompt, *args, **kwargs)
+
+    large = {**record(), "text": " ".join(f"Paragraph {n} describes the pilot evaluation." for n in range(300))}
+    with patch.object(graph, "LocalModels", Models):
+        asyncio.run(graph.build_batch(tmp_path, {"revision": "a" * 64, "records": [large]}))
+    running = [row["model_calls"] for row in seen if row["completed_sources"] == 0]
+    assert len(set(running)) >= 2 and running == sorted(running)
+    assert all(row["total_sources"] == 1 for row in seen)

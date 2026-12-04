@@ -35,6 +35,7 @@ CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
     "internal_server_error", "server_error", "overloaded_error",
 }
 CHUNK_CHARACTERS = 1600
+PROGRESS_SECONDS = 3
 MAX_SNAPSHOT_RECORDS = 100_000
 MAX_SNAPSHOT_CHARACTERS = 100_000_000
 JIRA_TENANT = re.compile(r"[a-z0-9-]+\.atlassian\.net")
@@ -624,6 +625,48 @@ def validate_checkpoint(corpus, models, checkpoint, parallelism):
     return workspace, pipeline_documents
 
 
+async def withdraw(rag, documents):
+    """Remove withdrawn or replaced documents from a copied index.
+
+    Native deletion handles one document at a time and rebuilds each shared entity from the
+    chunks that remain, which may belong to another withdrawn document. Repair every affected
+    relation and then every affected entity against the union of withdrawn chunks first, so a
+    rebuild reads only retained chunks and already-repaired relations. Native deletion then
+    finds nothing left to rebuild and removes the chunks, vectors, anchors and statuses.
+    """
+    if not documents:
+        return
+    chunks = [key for row in await rag.doc_status.get_by_ids(documents) for key in row["chunks_list"]]
+    entities = {name: None for row in await rag.full_entities.get_by_ids(documents) if row
+                for name in row.get("entity_names", [])}
+    relations = {tuple(pair): None for row in await rag.full_relations.get_by_ids(documents) if row
+                 for pair in row.get("relation_pairs", [])}
+    status = await get_namespace_data("pipeline_status", workspace=rag.workspace)
+    lock = get_namespace_lock("pipeline_status", workspace=rag.workspace)
+    # An entity without its own extraction is rebuilt from its relations' descriptions.
+    for entity_names, relation_pairs in (([], list(relations)), (list(entities), [])):
+        await rag._purge_derived_kg_contributions(
+            "withdrawn-sources", chunks, candidate_entities=entity_names, candidate_relations=relation_pairs,
+            rebuild_policy="best_effort", pipeline_status=status, pipeline_status_lock=lock,
+        )
+    for document in documents:
+        if (await rag.adelete_by_doc_id(document)).status != "success":
+            raise ValueError("A withdrawn source could not be removed from the copied index")
+
+
+async def reporting(work, report):
+    """Await `work`, calling `report` every PROGRESS_SECONDS while it runs; cancel it if anything fails."""
+    task = asyncio.create_task(work)
+    try:
+        while not (await asyncio.wait({task}, timeout=PROGRESS_SECONDS))[0]:
+            await report()
+        return await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 async def build(snapshot, directory, models, previous=None, *, parallelism=1, resume=None):
     corpus = Corpus(snapshot)
     directory = Path(directory)
@@ -644,12 +687,23 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         ready = json.loads((previous / "ready.json").read_text())
         if prior["principal"] != corpus.principal or ready["snapshot"] != digest(prior):
             raise ValueError("Incremental builds require the same reader and a matching snapshot")
-        # Native deletion can re-summarize another withdrawn document before its deletion.
-        if ready["config"] == index_config(models, corpus) and all(corpus.document_ids.get(row["source_id"]) == "doc-" + digest(row) for row in prior["records"]):
+        if ready["config"] == index_config(models, corpus):
             pipeline_documents.update(ready.get("pipeline_documents", []))
             old = Corpus(prior, pipeline_documents)
             shutil.copytree(previous / "index", directory / "index")
             (directory / "index" / ready.get("workspace", "company-context")).rename(directory / "index" / workspace)
+            withdrawn = set(old.document_ids.values()) - set(corpus.document_ids.values())
+            if withdrawn:
+                retained = {key for document, keys in old.native_document_chunks.items()
+                            if document not in withdrawn for key in keys}
+                cache = directory / "index" / workspace / "kv_store_llm_response_cache.json"
+                if cache.exists():
+                    # Summaries name no chunk and can quote a withdrawn description; they are
+                    # only a cache, so keep extraction results of retained chunks alone.
+                    rows = json.loads(cache.read_text())
+                    cache.write_text(json.dumps({key: row for key, row in rows.items() if row.get("chunk_id") in retained},
+                                                ensure_ascii=False))
+                pipeline_documents.difference_update(withdrawn)
     pending = [source_id for source_id in corpus.records
                if not old or old.document_ids.get(source_id) != corpus.document_ids[source_id]]
     if resume:
@@ -686,6 +740,9 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
     try:
         if old:
             await verify_chunks(old, rag)
+            await withdraw(rag, sorted(withdrawn))
+            if getattr(models, "failed", False) or getattr(models, "access_denied", False):
+                raise ValueError("Model processing failed; this candidate cannot be published")
         if options:
             # The pipeline deduplicates inputs by text. Use unique IDs as dispatch
             # keys so identical source bodies keep separate provenance.
@@ -700,32 +757,34 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
                     raise ValueError("LightRAG refused recovery of the copied checkpoint")
             else:
                 await rag.apipeline_enqueue_documents(identities, ids=identities, process_options="C")
-            processing = asyncio.create_task(rag.apipeline_process_enqueue_documents())
-            try:
-                while True:
-                    finished, _ = await asyncio.wait({processing}, timeout=3)
-                    statuses = await rag.doc_status.get_by_ids(identities)
-                    completed = sum(row is not None and row.get("status") == "processed" for row in statuses)
-                    progress = {"completed_sources": len(corpus.records) - len(identities) + completed,
-                                "total_sources": len(corpus.records), "model_calls": models.calls}
-                    (directory / "progress.json").write_text(json.dumps(progress))
-                    if finished:
-                        await processing
-                        break
-            finally:
-                if not processing.done():
-                    processing.cancel()
-                    await asyncio.gather(processing, return_exceptions=True)
+
+            async def report():
+                statuses = await rag.doc_status.get_by_ids(identities)
+                completed = sum(row is not None and row.get("status") == "processed" for row in statuses)
+                progress = {"completed_sources": len(corpus.records) - len(identities) + completed,
+                            "total_sources": len(corpus.records), "model_calls": models.calls}
+                (directory / "progress.json").write_text(json.dumps(progress))
+
+            await reporting(rag.apipeline_process_enqueue_documents(), report)
+            await report()
             if getattr(models, "failed", False) or getattr(models, "saw_access_denial", False):
                 raise ValueError("Model processing failed; this candidate cannot be published")
         else:
+            # completed_sources counts whole sources; model_calls also moves while one source is inserted.
+            progress = {"completed_sources": len(corpus.records) - len(pending), "total_sources": len(corpus.records)}
+
+            async def report():
+                progress["model_calls"] = models.calls
+                (directory / "progress.json").write_text(json.dumps(progress))
+
             for position, source_id in enumerate(pending, len(corpus.records) - len(pending) + 1):
                 chunks = [corpus.render(corpus.chunks[key]) for key in corpus.source_chunks[source_id]]
-                await rag.ainsert_custom_chunks(corpus.records[source_id]["text"], chunks, doc_id=corpus.document_ids[source_id])
+                await reporting(rag.ainsert_custom_chunks(corpus.records[source_id]["text"], chunks,
+                                                          doc_id=corpus.document_ids[source_id]), report)
                 if getattr(models, "failed", False) or getattr(models, "access_denied", False):
                     raise ValueError("Model processing failed; this candidate cannot be published")
-                progress = {"source_id_hash": digest(source_id), "completed_sources": position, "total_sources": len(corpus.records), "model_calls": models.calls}
-                (directory / "progress.json").write_text(json.dumps(progress))
+                progress.update(source_id_hash=digest(source_id), completed_sources=position)
+                await report()
         await verify_chunks(corpus, rag)
     finally:
         await close_engine(rag)
