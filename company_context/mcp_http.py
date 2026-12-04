@@ -6,7 +6,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 
 def authenticated_http_app(mcp: MCPServer, read_token: Callable[[], str]):
-    """Wrap a loopback MCP app with per-request bearer authentication."""
+    """Wrap an MCP app with per-request bearer authentication. The token is the only control and travels in clear over plain HTTP, so bind beyond loopback only on a private network."""
     inner = mcp.streamable_http_app(
         stateless_http=True,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),

@@ -1,4 +1,4 @@
-"""Authenticated loopback MCP for the owner's active private textbook index."""
+"""Bearer-authenticated MCP for the owner's active private textbook index. Binds 127.0.0.1 unless --host says otherwise; beyond loopback the token travels in clear over HTTP, so use a private network only."""
 
 import argparse
 import asyncio
