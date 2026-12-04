@@ -136,7 +136,7 @@ def model_config(settings, directory):
             continue
         allowed(base)
         key = settings.get(kind + "_key")
-        if base == OPENROUTER:
+        if context.is_openrouter(base):
             if not key:
                 raise ValueError("Set the OpenRouter key for each selected OpenRouter endpoint")
             config["external_provider"] = "openrouter"
@@ -212,7 +212,7 @@ class TextbookModels(context.Models):
 
     async def request(self, kind, endpoint, payload):
         base = allowed(self.config[kind + "_url"])
-        if base == OPENROUTER:
+        if context.is_openrouter(base):
             payload = {**payload, "provider": {"zdr": True, "data_collection": "deny"}}
             if kind == "chat" and payload["model"] == OPENROUTER_DEFAULT["chat_model"]:
                 payload["reasoning"] = {"enabled": False}
@@ -261,7 +261,7 @@ async def test_connection(root, request):
     key = request.get("key", saved_key)
     if not isinstance(key, str) or len(key) > 8192:
         raise ValueError("Invalid API key")
-    if base == OPENROUTER and not key.strip():
+    if context.is_openrouter(base) and not key.strip():
         raise ConnectionKeyRequired("OpenRouter requires an API key")
 
     kind = "chat" if role == "chat" else "embedding"
@@ -269,7 +269,7 @@ async def test_connection(root, request):
         "chat_url": base, "embedding_url": base, "chat_model": model,
         "embedding_model": model, "dimensions": dimensions,
     }
-    if base == OPENROUTER:
+    if context.is_openrouter(base):
         config["external_provider"] = "openrouter"
 
     models = ConnectionTestModels(config, key)
@@ -592,6 +592,10 @@ async def verify_textbook_retrieval(corpus, rag, rows):
     raise RuntimeError("Completed index did not return textbook evidence")
 
 
+def build_budget(config):
+    return 5.0 if context.is_openrouter(config["chat_url"]) or context.is_openrouter(config["embedding_url"]) else 100000
+
+
 async def build(root):
     books = read(root / 'books.json', [])
     settings = read(root / 'settings.json', defaults())
@@ -604,7 +608,7 @@ async def build(root):
     publishing = False
     try:
         config = model_config(settings, generation)
-        budget = 5.0 if OPENROUTER in (config["chat_url"], config["embedding_url"]) else 100000
+        budget = build_budget(config)
         models = TextbookModels(config, max_calls=100000, budget=budget, ingestion=True)
         await context.build(snapshot, generation / 'index', models)
         corpus, rag = await context.open_index(generation / 'index', TextbookModels(config))
