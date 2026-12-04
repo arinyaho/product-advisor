@@ -18,6 +18,9 @@ class SyntheticModels:
     config = {"chat_model": "synthetic", "embedding_model": "synthetic", "dimensions": 4}
     calls = 0
 
+    def __init__(self):
+        self.spend = SimpleNamespace(cost=0)
+
     async def embed(self, texts):
         self.calls += 1
         return np.asarray([[1., .1, .1, .1] for _ in texts], dtype=np.float32)

@@ -5,13 +5,11 @@ from contextlib import contextmanager
 from datetime import datetime
 import fcntl
 import hashlib
-import ipaddress
 import itertools
 import json
 import os
 import re
 from pathlib import Path
-import socket
 import shutil
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -42,9 +40,6 @@ JIRA_TENANT = re.compile(r"[a-z0-9-]+\.atlassian\.net")
 JIRA_PROJECT = re.compile(r"[A-Z][A-Z0-9_]{0,29}")
 JIRA_ISSUE_ID = re.compile(r"[0-9]{1,32}")
 JIRA_CONNECTION = re.compile(r"[a-f0-9]{64}")
-PRIVATE_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
-    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "fc00::/7", "::1/128",
-))
 
 
 def digest(value):
@@ -216,18 +211,19 @@ class Corpus:
         }
 
 
-def validate_model_url(url, external_provider=None):
+def validate_model_url(url):
+    url = url.strip() if isinstance(url, str) else ""
     parsed = urlsplit(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise ValueError("Provide an internal model base URL without credentials, query, or fragment")
-    if external_provider not in (None, "openrouter"):
-        raise ValueError("Unsupported explicit external model provider")
-    if external_provider == "openrouter" and url.rstrip("/") == "https://openrouter.ai/api/v1":
-        return url.rstrip("/")
-    addresses = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-    if not addresses or any(not any(ipaddress.ip_address(item[4][0]) in network for network in PRIVATE_NETWORKS) for item in addresses):
-        raise ValueError("Model endpoints must resolve exclusively to private company or loopback addresses")
+    if not parsed.netloc.isascii():
+        raise ValueError("Enter the model endpoint host in ASCII (punycode for internationalised names)")
+    if (not url or parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username or parsed.password or "?" in url or "#" in url):
+        raise ValueError("Model endpoint must be an http or https URL without credentials, query or fragment")
     return url.rstrip("/")
+
+
+def is_openrouter(url):
+    return (urlsplit(url).hostname or "").rstrip(".") == "openrouter.ai"
 
 
 def retryable_chat_reply(receipt):
@@ -240,17 +236,22 @@ def retryable_chat_reply(receipt):
             and receipt.get("has_content") is False and native in CHAT_NATIVE_STOPS)
 
 
+class Spend:
+    def __init__(self, budget):
+        self.cost, self.budget = 0.0, budget
+
+
 class Models:
-    def __init__(self, config, max_calls=200, receipts=None, budget=5.0, authorize=None, *, ingestion=False):
+    def __init__(self, config, max_calls=200, receipts=None, budget=5.0, authorize=None, *, ingestion=False, spend=None):
         self.config = config
+        if "external_provider" in config and config["external_provider"] != "openrouter":
+            raise ValueError("Unsupported external_provider")
         for field in ("chat_url", "embedding_url"):
-            validate_model_url(config[field], config.get("external_provider"))
+            validate_model_url(config[field])
         self.embedding_fallback_url = config.get("embedding_fallback_url")
         if self.embedding_fallback_url is not None:
-            if not isinstance(self.embedding_fallback_url, str) or urlsplit(self.embedding_fallback_url).hostname not in ("127.0.0.1", "::1"):
-                raise ValueError("The embedding fallback must use a loopback address")
             self.embedding_fallback_url = validate_model_url(self.embedding_fallback_url)
-            if config.get("external_provider") != "openrouter" or config["embedding_url"].rstrip("/") != "https://openrouter.ai/api/v1":
+            if config.get("external_provider") != "openrouter" or not is_openrouter(config["embedding_url"]):
                 raise ValueError("The embedding fallback requires OpenRouter as its primary endpoint")
         if not all(isinstance(config.get(k), str) and config[k].strip() for k in ("chat_model", "embedding_model")):
             raise ValueError("Explicit internal chat and embedding model names are required")
@@ -264,7 +265,7 @@ class Models:
         self.ingestion = ingestion
         self.access_denied = False
         self.saw_access_denial = False
-        self.cost, self.budget = 0.0, budget
+        self.spend = spend or Spend(budget)
         self.active_calls = set()
         self.receipts = Path(receipts) if receipts else None
         if self.receipts and self.receipts.exists():
@@ -311,7 +312,7 @@ class Models:
             if row["status"] == "reviewed_failure_cost_reserved" or call in reserved_retries:
                 row["charged_or_estimated_usd"] = max(row["charged_or_estimated_usd"], reserved[call])
         self.calls = max(latest, default=0)
-        self.cost = sum(row["charged_or_estimated_usd"] for row in latest.values())
+        self.spend.cost = sum(row["charged_or_estimated_usd"] for row in latest.values())
         self.failed = self.failed or any(
             row["status"] != "completed"
             and row["call"] not in reserved_retries
@@ -335,10 +336,10 @@ class Models:
     def reserve(self, model, endpoint, amount):
         with self.ledger() as stream:
             self.restore_receipts(stream)
-            if self.failed or self.calls >= self.max_calls or self.cost + amount > self.budget:
+            if self.failed or self.calls >= self.max_calls or self.spend.cost + amount > self.spend.budget:
                 raise RuntimeError("Model call limit reached or a previous request failed; no automatic replay")
             self.calls += 1
-            self.cost += amount
+            self.spend.cost += amount
             receipt = {"call": self.calls, "model": model, "endpoint": endpoint, "status": "pending_cost_unknown", "charged_or_estimated_usd": amount}
             # Reserve under the ledger lock before dispatch; another process cannot reuse the ID.
             self.append_receipt(stream, receipt)
@@ -424,7 +425,7 @@ class Models:
     async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, *, chat_rate_limit=None):
         self.authorize_dispatch()
         reserve = self.price_reservation(kind, payload)
-        base = validate_model_url(self.config[kind + "_url"], self.config.get("external_provider"))
+        base = validate_model_url(self.config[kind + "_url"])
         headers = self.model_headers(kind)
         receipt = self.reserve(payload["model"], endpoint, reserve)
         receipt["status"] = "failed_cost_unknown"
@@ -486,7 +487,7 @@ class Models:
                 cost = float(usage.get("cost", reserve))
                 if cost < 0 or not np.isfinite(cost):
                     raise ValueError("Invalid model billing response")
-                self.cost += cost - reserve
+                self.spend.cost += cost - reserve
                 receipt.update(status="invalid_response", usage=usage, charged_or_estimated_usd=cost)
                 if self.config.get("cost_ceiling", {}).get(kind) and cost > reserve:
                     raise ValueError("Provider billed above the reserved price ceiling")
@@ -515,7 +516,7 @@ class Models:
                     ):
                         failure = "Internal extraction was empty or truncated"
                         if response.status_code == 200 and backoff is not None and retryable_chat_reply(receipt):
-                            self.cost += reserve - cost
+                            self.spend.cost += reserve - cost
                             receipt.update(status="chat_retry_cost_reserved", charged_or_estimated_usd=reserve)
                             return None, backoff
                         raise ValueError(failure)

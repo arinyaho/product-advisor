@@ -7,7 +7,6 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
 import io
-import ipaddress
 import hashlib
 import logging
 import shutil
@@ -36,14 +35,10 @@ MAX_BOOK_CHARACTERS = 50_000_000
 RECORD_CHARACTERS = 1_900_000
 EPUB_MIMETYPE = b"application/epub+zip"
 EPUB_EXTRACT_LIMIT = 80 * 1024 * 1024
-LOCAL_OLLAMA = "http://127.0.0.1:11434/v1"
 OPENROUTER = "https://openrouter.ai/api/v1"
 MODEL_ROLES = ("chat", "embedding", "embedding_backup")
 COMMANDS = ("status", "settings", "upload", "edit-book", "build", "search", "test-connection")
-DEFAULT = {
-    "chat_url": LOCAL_OLLAMA, "embedding_url": LOCAL_OLLAMA,
-    "chat_model": "", "embedding_model": "", "dimensions": 0,
-}
+DEFAULT = {"chat_url": "", "embedding_url": "", "chat_model": "", "embedding_model": "", "dimensions": 0}
 OPENROUTER_DEFAULT = {
     "chat_url": OPENROUTER, "embedding_url": OPENROUTER,
     "chat_model": "anthropic/claude-haiku-5.5",
@@ -68,25 +63,11 @@ def read(path, default):
     return json.loads(path.read_text()) if path.exists() else default
 
 
-def model_bases():
-    bases = os.environ.get("PRODUCT_ADVISOR_MODEL_BASES", LOCAL_OLLAMA).split(",")
-    return {value.strip().rstrip("/") for value in bases if value.strip()}
-
-
 def defaults():
-    return OPENROUTER_DEFAULT if OPENROUTER in model_bases() else DEFAULT
+    return dict(DEFAULT)
 
 
 def allowed(url):
-    url = url.strip().rstrip("/") if isinstance(url, str) else None
-    if not url or url not in model_bases():
-        raise ValueError('Model endpoint is not approved')
-    if url == OPENROUTER:
-        return context.validate_model_url(url, "openrouter")
-    try:
-        ipaddress.ip_address(urlsplit(url).hostname)
-    except ValueError:
-        raise ValueError('Model endpoint must use a literal IP address')
     return context.validate_model_url(url)
 
 
@@ -141,7 +122,6 @@ def status(root):
     return {
         "books": books, "settings": public,
         "active_version": version,
-        "openrouter_enabled": OPENROUTER in model_bases(),
     }
 
 
@@ -156,7 +136,8 @@ def model_config(settings, directory):
             continue
         allowed(base)
         key = settings.get(kind + "_key")
-        if base == OPENROUTER:
+        key = key.strip() if isinstance(key, str) else key
+        if context.is_openrouter(base):
             if not key:
                 raise ValueError("Set the OpenRouter key for each selected OpenRouter endpoint")
             config["external_provider"] = "openrouter"
@@ -228,16 +209,14 @@ class TextbookModels(context.Models):
             backup_config.pop("embedding_key_file", None)
             if key_file := config.get("embedding_backup_key_file"):
                 backup_config["embedding_key_file"] = key_file
-            self.embedding_backup = TextbookModels(backup_config)
+            self.embedding_backup = TextbookModels(backup_config, spend=self.spend)
 
     async def request(self, kind, endpoint, payload):
         base = allowed(self.config[kind + "_url"])
-        if base == OPENROUTER:
+        if context.is_openrouter(base):
             payload = {**payload, "provider": {"zdr": True, "data_collection": "deny"}}
             if kind == "chat" and payload["model"] == OPENROUTER_DEFAULT["chat_model"]:
                 payload["reasoning"] = {"enabled": False}
-        elif kind == "chat" and base == LOCAL_OLLAMA:
-            payload = {**payload, "reasoning_effort": "none"}
         return await super().request(kind, endpoint, payload)
 
     async def recover_embedding(self, error, endpoint, payload):
@@ -283,7 +262,7 @@ async def test_connection(root, request):
     key = request.get("key", saved_key)
     if not isinstance(key, str) or len(key) > 8192:
         raise ValueError("Invalid API key")
-    if base == OPENROUTER and not key.strip():
+    if context.is_openrouter(base) and not key.strip():
         raise ConnectionKeyRequired("OpenRouter requires an API key")
 
     kind = "chat" if role == "chat" else "embedding"
@@ -291,7 +270,7 @@ async def test_connection(root, request):
         "chat_url": base, "embedding_url": base, "chat_model": model,
         "embedding_model": model, "dimensions": dimensions,
     }
-    if base == OPENROUTER:
+    if context.is_openrouter(base):
         config["external_provider"] = "openrouter"
 
     models = ConnectionTestModels(config, key)
@@ -614,6 +593,10 @@ async def verify_textbook_retrieval(corpus, rag, rows):
     raise RuntimeError("Completed index did not return textbook evidence")
 
 
+def build_budget(config):
+    return 5.0 if context.is_openrouter(config["chat_url"]) or context.is_openrouter(config["embedding_url"]) else 100000
+
+
 async def build(root):
     books = read(root / 'books.json', [])
     settings = read(root / 'settings.json', defaults())
@@ -626,7 +609,7 @@ async def build(root):
     publishing = False
     try:
         config = model_config(settings, generation)
-        budget = 5.0 if OPENROUTER in (config["chat_url"], config["embedding_url"]) else 100000
+        budget = build_budget(config)
         models = TextbookModels(config, max_calls=100000, budget=budget, ingestion=True)
         await context.build(snapshot, generation / 'index', models)
         corpus, rag = await context.open_index(generation / 'index', TextbookModels(config))

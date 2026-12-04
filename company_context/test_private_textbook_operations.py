@@ -13,6 +13,8 @@ import pytest
 
 from company_context import private_textbooks as private
 from company_context.test_native import SyntheticModels
+
+LOCAL = "http://ollama:11434/v1"
 from company_context.test_private_textbooks import cli, synthetic_pdf
 
 
@@ -25,7 +27,7 @@ def book_payload(title='Pilot'):
 
 
 def configure_catalog(root):
-    settings = private.DEFAULT | {
+    settings = private.DEFAULT | {'chat_url': LOCAL, 'embedding_url': LOCAL,
         'chat_model': 'chat', 'embedding_model': 'embed', 'dimensions': 4,
         'chat_key': 'synthetic-extract', 'embedding_key': 'synthetic-embed',
     }

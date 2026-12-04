@@ -109,7 +109,7 @@ def setup_publication(root, monkeypatch):
     monkeypatch.setattr(document_sources, "refresh_document_access", refresh)
     calls = []
     def models(config, limit, receipts, budget, **kw):
-        calls.append((receipts, budget)); model = SyntheticModels(); model.cost = 0; return model
+        calls.append((receipts, budget)); model = SyntheticModels(); return model
     monkeypatch.setattr(sync, "Models", models)
     monkeypatch.setattr(sync.subprocess, "run", lambda *a, **kw: None)
     from company_context.evaluate import rpc as original

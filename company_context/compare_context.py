@@ -41,7 +41,7 @@ def answer_text(response):
 
 async def generate(models, request, output):
     config = models.config
-    base = validate_model_url(config["chat_url"], config.get("external_provider"))
+    base = validate_model_url(config["chat_url"])
     headers = {}
     if config.get("chat_key_file"):
         headers["Authorization"] = "Bearer " + Path(config["chat_key_file"]).read_text().strip()
@@ -56,7 +56,7 @@ async def generate(models, request, output):
             usage = raw.get("usage", {})
             cost = float(usage.get("cost", .1))
             assert math.isfinite(cost) and cost >= 0
-            models.cost += cost - .1
+            models.spend.cost += cost - .1
             receipt.update(usage=usage, charged_or_estimated_usd=cost, status="invalid_response")
             answer = answer_text(raw)
             receipt["status"] = "completed"
@@ -159,10 +159,10 @@ async def run(args):
                 except (ValueError, KeyError, TypeError, AssertionError) as error:
                     response["format_error"] = type(error).__name__
                 (directory / (stem + "-answer.json")).write_text(encoded(response))
-                print(encoded({"case": case["id"], "arm": arm, "tokens": tokens, "chunks": response["chunks"], "graph": response["graph_records"], "format_error": response.get("format_error"), "invalid_citations": response.get("invalid_citations"), "model_calls": models.calls, "cost_usd": models.cost}), flush=True)
+                print(encoded({"case": case["id"], "arm": arm, "tokens": tokens, "chunks": response["chunks"], "graph": response["graph_records"], "format_error": response.get("format_error"), "invalid_citations": response.get("invalid_citations"), "model_calls": models.calls, "cost_usd": models.spend.cost}), flush=True)
     finally:
         await close_engine(rag)
-    (directory / "generation-complete.json").write_text(encoded({"model_calls": models.calls, "cost_usd": models.cost, "answer_count": len(protocol["cases"]) * len(protocol["arms"]), "quality_review": "pending"}))
+    (directory / "generation-complete.json").write_text(encoded({"model_calls": models.calls, "cost_usd": models.spend.cost, "answer_count": len(protocol["cases"]) * len(protocol["arms"]), "quality_review": "pending"}))
 
 
 if __name__ == "__main__":
