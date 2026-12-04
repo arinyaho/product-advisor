@@ -1,17 +1,23 @@
-"""Private, fixed-model Slack graph index for an already authorized snapshot."""
+"""Private graph index for an already authorized Slack or Workspace snapshot."""
 import argparse
 import asyncio
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import ipaddress
 import json
 import os
 from pathlib import Path
+from random import uniform
 import re
 import shutil
+import stat
 import sys
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from company_context import context
+from company_context import context, private_textbooks
 
 CONFIG = {
     "chat_url": "http://127.0.0.1:11434/v1",
@@ -20,13 +26,215 @@ CONFIG = {
     "embedding_model": "bge-m3:latest",
     "dimensions": 1024,
 }
+SLACK_PRINCIPAL = "private-slack-owner"
+WORKSPACE_PRINCIPAL = "private-workspace-owner"
+DRIVE_LINK = re.compile(r"https://drive\.google\.com/file/d/([A-Za-z0-9_-]{1,128})/view")
+NOTION_LINK = re.compile(r"https://www\.notion\.so/([a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})")
+PROVIDER_CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,128}")
+CHAT_RATE_LIMIT_RETRIES = 2
+MAX_CHAT_RATE_LIMIT_WAIT = 30
 
 
-class LocalModels(context.Models):
+class FailureDiagnostics:
+    failure_code = None
+
+    def record_receipt(self, receipt):
+        super().record_receipt(receipt)
+        if (receipt["status"] in ("completed", "chat_retry_cost_reserved")
+                or receipt.get("embedding_backup") == "completed" or self.failure_code):
+            return
+        status, error = receipt.get("http_status"), receipt.get("error_type")
+        if error in ("ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout"):
+            self.failure_code = "local_model_timeout"
+        elif status == 429:
+            self.failure_code = "local_model_rate_limit"
+        elif type(status) is int and status >= 400:
+            self.failure_code = "local_model_http_error"
+        elif receipt.get("endpoint") == "/embeddings":
+            self.failure_code = "local_embedding_failed"
+        else:
+            self.failure_code = "local_extraction_failed"
+
+
+class LocalModels(FailureDiagnostics, context.Models):
     async def request(self, kind, endpoint, payload):
         if kind == "chat":
             payload = {**payload, "reasoning_effort": "none"}
         return await super().request(kind, endpoint, payload)
+
+
+class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
+    def __init__(self, config, **kwargs):
+        super().__init__(config, **kwargs)
+        self.cooldown_until = 0.0
+        self.model_failed = asyncio.Event()
+
+    def record_receipt(self, receipt):
+        super().record_receipt(receipt)
+        if self.failed:
+            self.model_failed.set()
+
+    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None):
+        if not self.ingestion or self.config[kind + "_url"] != private_textbooks.OPENROUTER:
+            return await super()._request_once(kind, endpoint, payload, backoff, fallback)
+        loop = asyncio.get_running_loop()
+        for attempt in range(CHAT_RATE_LIMIT_RETRIES + 1):
+            while (remaining := self.cooldown_until - loop.time()) > 0 and not self.failed:
+                try:
+                    await asyncio.wait_for(self.model_failed.wait(), remaining)
+                except TimeoutError:
+                    continue
+            retry = self.chat_rate_limit if kind == "chat" and attempt < CHAT_RATE_LIMIT_RETRIES else None
+            output, delay = await super()._request_once(
+                kind, endpoint, payload, backoff, fallback,
+                chat_rate_limit=(lambda headers: retry(headers, attempt)) if retry else None,
+            )
+            if delay is None or retry is None:
+                return output, delay
+
+    def chat_rate_limit(self, headers, attempt):
+        value = headers.get("Retry-After", "")
+        try:
+            if re.fullmatch(r"[0-9]{1,16}", value):
+                delay = int(value)
+            else:
+                until = parsedate_to_datetime(value)
+                delay = max(0, (until - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            delay = uniform(2 ** attempt, 2 ** (attempt + 1))
+        if delay > MAX_CHAT_RATE_LIMIT_WAIT:
+            return None
+        self.cooldown_until = max(self.cooldown_until, asyncio.get_running_loop().time() + delay)
+        return delay
+
+
+class ModelSettingsFailure(ValueError):
+    def __init__(self, code="graph_model_settings_invalid"):
+        super().__init__(code)
+        self.code = code
+
+
+class BuildFailure(RuntimeError):
+    def __init__(self, code, index):
+        super().__init__(code)
+        self.result = {"error": code}
+        try:
+            progress = json.loads((index / "progress.json").read_text())
+            processed, total = progress["completed_sources"], progress["total_sources"]
+            if type(processed) is int and type(total) is int and 0 <= processed <= total:
+                self.result.update(processed_count=processed, total_count=total)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+
+def private_path(path, expected):
+    check_private(path.lstat(), expected)
+
+
+def check_private(info, expected):
+    if not expected(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ModelSettingsFailure()
+
+
+def approved_model_fields(values, permit_external):
+    fields = {}
+    try:
+        for role in private_textbooks.MODEL_ROLES:
+            key = role + "_url"
+            value = values.get(key, "") if role == "embedding_backup" else values[key]
+            if role == "embedding_backup" and not value:
+                fields[key] = ""
+                continue
+            endpoint = private_textbooks.allowed(value)
+            host = urlsplit(endpoint).hostname
+            if not permit_external and (endpoint == private_textbooks.OPENROUTER or not ipaddress.ip_address(host).is_loopback):
+                raise ModelSettingsFailure("graph_external_models_disabled")
+            fields[key] = endpoint
+        for key in ("chat_model", "embedding_model"):
+            model = values[key]
+            if not isinstance(model, str) or not model.strip() or len(model) > 512:
+                raise ModelSettingsFailure()
+            fields[key] = model
+        dimensions = values["dimensions"]
+        if type(dimensions) is not int or not 1 <= dimensions <= 16384:
+            raise ModelSettingsFailure()
+        fields["dimensions"] = dimensions
+        if fields["embedding_backup_url"] == fields["embedding_url"]:
+            raise ModelSettingsFailure()
+        return fields
+    except ModelSettingsFailure:
+        raise
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        raise ModelSettingsFailure() from None
+
+
+def configured_profile(settings_root, permit_external):
+    try:
+        path = Path(settings_root)
+        if not path.is_absolute():
+            raise ModelSettingsFailure()
+        private_path(path, stat.S_ISDIR)
+        settings_file = path / "settings.json"
+        try:
+            descriptor = os.open(settings_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            revision, settings = "defaults", private_textbooks.defaults()
+        else:
+            with os.fdopen(descriptor) as stream:
+                info = os.fstat(stream.fileno())
+                check_private(info, stat.S_ISREG)
+                revision = f"{info.st_ino}:{info.st_mtime_ns}"
+                settings = json.load(stream)
+        fields = approved_model_fields(settings, permit_external)
+        keys = {}
+        for role in private_textbooks.MODEL_ROLES:
+            key = settings.get(role + "_key")
+            if fields[role + "_url"] == private_textbooks.OPENROUTER and not key:
+                raise ModelSettingsFailure()
+            if key is not None:
+                if not isinstance(key, str) or len(key) > 8192:
+                    raise ModelSettingsFailure()
+                if key:
+                    keys[role + "_key"] = key
+        return context.digest({"models": fields, "settings_revision": revision}), {**fields, **keys}, revision
+    except ModelSettingsFailure:
+        raise
+    except (AttributeError, OSError, TypeError, ValueError):
+        raise ModelSettingsFailure() from None
+
+
+def require_profile(request, profile):
+    if "profile_id" in request and (profile is None or request["profile_id"] != profile[0]):
+        raise ModelSettingsFailure("graph_model_profile_changed")
+
+
+def frozen_model(root, ready, permit_external):
+    field = ready.get("profile_id")
+    if field is None:
+        return LocalModels, CONFIG.copy()
+    try:
+        path = root / "model-config.json"
+        private_path(path, stat.S_ISREG)
+        config = json.loads(path.read_text())
+        fields = approved_model_fields(config, permit_external)
+        if context.digest({"models": fields, "settings_revision": config["settings_revision"]}) != field:
+            raise ModelSettingsFailure()
+        for role in private_textbooks.MODEL_ROLES:
+            key = role + "_key_file"
+            if key in config:
+                expected = root / "model-credentials" / (role + ".key")
+                if config[key] != str(expected):
+                    raise ModelSettingsFailure()
+                private_path(expected.parent, stat.S_ISDIR)
+                private_path(expected, stat.S_ISREG)
+                fields[key] = str(expected)
+        if private_textbooks.OPENROUTER in fields.values():
+            fields["external_provider"] = "openrouter"
+        return ConfiguredModels, fields
+    except ModelSettingsFailure:
+        raise
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        raise ModelSettingsFailure() from None
 
 
 def permalink(url):
@@ -39,7 +247,34 @@ def permalink(url):
                 and re.fullmatch(r"/archives/[CG][A-Z0-9]+/p[0-9]+", parsed.path))
 
 
-def snapshot(request):
+def source_is_approved(row, workspace_sources):
+    if not isinstance(row, dict):
+        return False
+    kind, url = row.get("source_type"), row.get("url")
+    if kind == "slack":
+        return permalink(url)
+    if not workspace_sources or not isinstance(url, str) or row.get("record_kind") != "source":
+        return False
+    if kind == "docs":
+        provider, link = "drive", DRIVE_LINK.fullmatch(url)
+    elif kind == "notion":
+        provider, link = "notion", NOTION_LINK.fullmatch(url)
+    else:
+        return False
+    if link is None:
+        return False
+    resource = link[1].replace("-", "") if provider == "notion" else link[1]
+    scope = row.get("provider_scope")
+    source_id = row.get("source_id")
+    return (
+        isinstance(scope, dict) and scope.get("provider") == provider
+        and scope.get("resource_id") == resource
+        and isinstance(source_id, str) and re.fullmatch(re.escape(f"{provider}:{resource}") + r"(?::[1-9][0-9]*)?", source_id)
+        and isinstance(scope.get("connection"), str) and PROVIDER_CONNECTION.fullmatch(scope["connection"]) is not None
+    )
+
+
+def snapshot(request, *, workspace_sources=False):
     revision = request.get("revision")
     records = request.get("records")
     if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision):
@@ -47,39 +282,123 @@ def snapshot(request):
     if not isinstance(records, list) or not records:
         raise ValueError("Missing records")
     for row in records:
-        if not isinstance(row, dict) or row.get("source_type") != "slack" or not permalink(row.get("url")):
-            raise ValueError("Invalid Slack source")
-    result = {"principal": "private-slack-owner", "records": records}
+        if not source_is_approved(row, workspace_sources):
+            raise ValueError("Invalid graph source")
+    result = {"principal": WORKSPACE_PRINCIPAL if workspace_sources else SLACK_PRINCIPAL, "records": records}
     context.Corpus(result)
     return result
 
 
-async def build(root, request):
-    source = snapshot(request)
+async def build(root, request, *, profile=None, parallelism=1, workspace_sources=False):
+    require_profile(request, profile)
+    source = snapshot(request, workspace_sources=workspace_sources)
+    return await build_generation(root, request["revision"], source, profile=profile, parallelism=parallelism)
+
+
+def previous_index(root, value, principal=SLACK_PRINCIPAL):
+    if not isinstance(value, str):
+        raise ValueError("Previous Slack graph must name an absolute generation path")
+    previous = Path(value)
+    if (not previous.is_absolute() or ".." in previous.parts or previous.parent != root.parent
+            or previous == root):
+        raise ValueError("Previous Slack graph must be a sibling generation")
+    index = previous / "index"
+    metadata = (previous / "ready.json", index / "ready.json", index / "snapshot.json")
+    try:
+        if any(not path.is_dir() or path.is_symlink() or path.stat().st_uid != os.getuid() or
+               path.stat().st_mode & 0o077 for path in (previous, index)):
+            raise ValueError("Previous Slack graph must be private")
+        if any(not path.is_file() or path.is_symlink() for path in metadata):
+            raise ValueError("Previous Slack graph is incomplete")
+        ready, prior = (json.loads(path.read_text()) for path in metadata[1:])
+        if ready.get("snapshot") != context.digest(prior) or prior.get("principal") != principal:
+            raise ValueError("Previous Slack graph snapshot differs from the completed build")
+        workspace = ready.get("workspace", "company-context")
+        if not isinstance(workspace, str) or not re.fullmatch(r"company-(?:context|[a-f0-9]{20})", workspace):
+            raise ValueError("Previous Slack graph workspace is invalid")
+        stores = index / "index"
+        if stores.is_symlink() or (stores / workspace).is_symlink() or not (stores / workspace).is_dir():
+            raise ValueError("Previous Slack graph workspace is incomplete")
+        return index, prior
+    except (OSError, AttributeError) as failure:
+        raise ValueError("Previous Slack graph is incomplete") from failure
+
+
+async def build_batch(root, request, *, profile=None, parallelism=1, workspace_sources=False):
+    require_profile(request, profile)
+    source = snapshot(request, workspace_sources=workspace_sources)
+    previous = None
+    if "previous" in request:
+        previous, prior = previous_index(root, request["previous"], source["principal"])
+        previous_profile = json.loads((previous.parent / "ready.json").read_text()).get("profile_id")
+        if previous_profile != (profile[0] if profile else None):
+            raise ModelSettingsFailure("graph_model_profile_changed")
+        old_records = {row["source_id"]: row for row in prior["records"]}
+        stable = []
+        for row in source["records"]:
+            old = old_records.get(row["source_id"])
+            # A new capture timestamp alone should not invalidate an existing document.
+            stable.append(old if old and old == {**row, "collected_at": old["collected_at"]} else row)
+        source["records"] = stable
+    return await build_generation(root, request["revision"], source, previous=previous, profile=profile,
+                                  parallelism=parallelism)
+
+
+async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1):
     index = root / "index"
     if index.exists() or (root / "ready.json").exists():
         raise ValueError("Candidate already exists")
+    temporary = root / (".ready-" + uuid4().hex)
+    config_file = root / "model-config.json"
+    credentials = root / "model-credentials"
+    published = False
+    models = None
     try:
-        await context.build(source, index, LocalModels(CONFIG.copy(), max_calls=100000, budget=100000, ingestion=True))
-        corpus, rag = await context.open_index(index, LocalModels(CONFIG.copy()))
+        model_type, config = LocalModels, CONFIG.copy()
+        if profile is not None:
+            credentials.mkdir(mode=0o700)
+            try:
+                config = private_textbooks.model_config(profile[1], credentials)
+            except (OSError, ValueError):
+                raise ModelSettingsFailure() from None
+            model_type = ConfiguredModels
+        models = model_type(config, max_calls=100000, budget=100000, ingestion=True)
+        await context.build(source, index, models, previous=previous, parallelism=parallelism)
+        corpus, rag = await context.open_index(index, model_type(config))
         try:
             nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
             edges = await rag.chunk_entity_relation_graph.get_all_edges()
-            counts = {"revision": request["revision"], "source_count": len(corpus.records),
+            counts = {"revision": revision, "source_count": len(corpus.records),
                       "chunk_count": len(corpus.chunks), "node_count": len(nodes), "relation_count": len(edges)}
+            if profile is not None:
+                counts["profile_id"] = profile[0]
         finally:
             await context.close_engine(rag)
-        path = root / "ready.json"
-        with path.open("x", encoding="utf-8") as stream:
+        if profile is not None:
+            if key_file := config.pop("chat_key_file", None):
+                Path(key_file).unlink()
+            private_textbooks.write(config_file, {**config, "settings_revision": profile[2]})
+        with temporary.open("x", encoding="utf-8") as stream:
             json.dump(counts, stream)
+        temporary.replace(root / "ready.json")
+        published = True
         return counts
-    except BaseException:
-        shutil.rmtree(index, ignore_errors=True)
+    except ModelSettingsFailure:
         raise
+    except Exception:
+        raise BuildFailure(getattr(models, "failure_code", None) or "graph_index_failed", index) from None
+    finally:
+        temporary.unlink(missing_ok=True)
+        if not published:
+            shutil.rmtree(index, ignore_errors=True)
+            if profile is not None:
+                config_file.unlink(missing_ok=True)
+                shutil.rmtree(credentials, ignore_errors=True)
 
 
-def safe_results(result, corpus):
-    allowed = {row["url"]: row["title"] for row in corpus.records.values() if permalink(row["url"])}
+def safe_results(result, corpus, *, workspace_sources=False):
+    allowed = {row["url"]: row["title"] for row in corpus.records.values()
+               if source_is_approved(row, workspace_sources)}
     graph = []
     for row in result.get("graph", [])[:20]:
         sources = [{"url": ref["url"], "title": allowed[ref["url"]]}
@@ -98,27 +417,40 @@ def safe_results(result, corpus):
     return {"graph": graph, "results": results}
 
 
-async def search(root, request):
-    if not (root / "ready.json").is_file():
+async def search(root, request, *, permit_external=False, workspace_sources=False):
+    ready_path = root / "ready.json"
+    if not ready_path.is_file():
         raise ValueError("Candidate not ready")
     query = request.get("query")
     if not isinstance(query, str):
         raise ValueError("Invalid query")
-    corpus, rag = await context.open_index(root / "index", LocalModels(CONFIG.copy()))
+    model_type, config = frozen_model(root, json.loads(ready_path.read_text()), permit_external)
+    corpus, rag = await context.open_index(root / "index", model_type(config))
     try:
+        principal = WORKSPACE_PRINCIPAL if workspace_sources else SLACK_PRINCIPAL
+        if corpus.principal != principal:
+            raise ValueError("Graph index source scope differs")
         result = await context.search(corpus, rag, query, "mix", 10)
         if result["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
-        return safe_results(result, corpus)
+        return safe_results(result, corpus, workspace_sources=workspace_sources)
     finally:
         await context.close_engine(rag)
 
 
-def main():
+def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
-    parser.add_argument("command", choices=("build", "search"))
-    args = parser.parse_args()
+    parser.add_argument("--model-settings-root")
+    parser.add_argument("--permit-external-models", action="store_true")
+    parser.add_argument("--parallelism", type=int, choices=range(1, 5), default=1)
+    parser.add_argument("--workspace-sources", action="store_true")
+    parser.add_argument("command", choices=("build", "build-batch", "search", "profile"))
+    return parser.parse_args()
+
+
+def main(args=None):
+    args = args or parse_args()
     root = Path(args.root)
     if not root.is_absolute() or root.is_symlink():
         raise ValueError("Invalid root")
@@ -126,17 +458,34 @@ def main():
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
         raise ValueError("Root must be private")
+    if args.command == "profile":
+        profile = configured_profile(args.model_settings_root, args.permit_external_models)
+        return {"profile_id": profile[0]}
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
-    return asyncio.run(build(root, request) if args.command == "build" else search(root, request))
+    if args.command == "search":
+        return asyncio.run(search(root, request, permit_external=args.permit_external_models,
+                                  workspace_sources=args.workspace_sources))
+    operation = build if args.command == "build" else build_batch
+    profile = (configured_profile(args.model_settings_root, args.permit_external_models)
+               if args.model_settings_root is not None else None)
+    return asyncio.run(operation(root, request, profile=profile, parallelism=args.parallelism,
+                                 workspace_sources=args.workspace_sources))
 
 
 if __name__ == "__main__":
+    args = parse_args()
     try:
         with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
-            output = main()
+            output = main(args)
         print(json.dumps(output, ensure_ascii=False))
+    except BuildFailure as failure:
+        print(json.dumps(failure.result))
+        sys.exit(1)
+    except ModelSettingsFailure as failure:
+        print(json.dumps({"error": failure.code}))
+        sys.exit(1)
     except Exception:
         print(json.dumps({"error": "slack_graph_failed"}))
         sys.exit(1)
