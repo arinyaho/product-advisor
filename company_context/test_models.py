@@ -441,3 +441,20 @@ def test_ambiguous_stop_or_refusal_never_succeeds_or_retries(monkeypatch, tmp_pa
     rows = [json.loads(line) for line in ledger.read_text().splitlines()]
     assert rows[-1]["status"] == "invalid_response"
     assert "private" not in ledger.read_text()
+
+
+def test_unknown_external_provider_is_rejected():
+    with pytest.raises(ValueError, match="external_provider"):
+        Models({**config(), "external_provider": "openroutr"})
+
+
+def test_model_client_never_follows_redirects_or_reads_proxy_env(monkeypatch):
+    seen = {}
+    real = httpx.AsyncClient
+    def spy(**kwargs):
+        seen.update(kwargs)
+        return real(**kwargs, transport=httpx.MockTransport(lambda request: httpx.Response(302, headers={"Location": "https://elsewhere.example/"})))
+    monkeypatch.setattr(httpx, "AsyncClient", spy)
+    with pytest.raises(RuntimeError):
+        asyncio.run(Models(config()).embed(["synthetic text"]))
+    assert seen["follow_redirects"] is False and seen["trust_env"] is False
