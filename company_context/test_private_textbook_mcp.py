@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import sys
 from unittest.mock import patch
 
@@ -148,3 +149,19 @@ def test_worker_cleanup_survives_request_cancellation(tmp_path, monkeypatch, can
         assert worker.returncode == -9
 
     anyio.run(cancel_search)
+
+
+def test_host_argument_sets_the_listen_address(tmp_path):
+    base = ['--root', str(tmp_path), '--token-file', str(tmp_path / 'token'), '--port', '8771']
+    assert server.parse_args(base + ['--host', '0.0.0.0']).host == '0.0.0.0'
+    assert server.parse_args(base).host == '127.0.0.1'
+
+
+def test_bad_token_file_error_names_path_and_uid(tmp_path):
+    from company_context.private_textbook_mcp import token_from_file
+    path = tmp_path / "token"
+    path.write_text("x" * 40)
+    path.chmod(0o644)
+    with pytest.raises(ValueError) as error:
+        token_from_file(path)
+    assert str(path) in str(error.value) and str(os.getuid()) in str(error.value)

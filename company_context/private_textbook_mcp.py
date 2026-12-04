@@ -1,4 +1,4 @@
-"""Authenticated loopback MCP for the owner's active private textbook index."""
+"""Bearer-authenticated MCP for the owner's active private textbook index. Binds 127.0.0.1 unless --host says otherwise; beyond loopback the token travels in clear over HTTP, so use a private network only."""
 
 import argparse
 import asyncio
@@ -23,7 +23,7 @@ def token_from_file(path):
     with open(path, opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError('Token file must be an owner-only regular file')
+            raise ValueError(f'{path} must be a regular file owned by UID {os.getuid()} with mode 0600 or stricter')
         token = stream.read().strip()
     if len(token) < 32:
         raise ValueError('Token must contain at least 32 characters')
@@ -85,15 +85,20 @@ def create_app(root, token_file):
     return authenticated_http_app(mcp, lambda: token_from_file(token_file))
 
 
-def main():
-    os.umask(0o077)
+def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--token-file', type=Path, required=True)
+    parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8771)
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def main():
+    os.umask(0o077)
+    args = parse_args(sys.argv[1:])
     import uvicorn
-    uvicorn.run(create_app(args.root, args.token_file), host='127.0.0.1', port=args.port, access_log=False)
+    uvicorn.run(create_app(args.root, args.token_file), host=args.host, port=args.port, access_log=False)
 
 
 if __name__ == '__main__':

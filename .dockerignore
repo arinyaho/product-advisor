@@ -1,0 +1,11 @@
+*
+!company_context
+**/__pycache__
+**/.env
+**/data
+**/.venv
+**/library-sources.json
+**/*.pdf
+**/*.epub
+**/*.npy
+**/*.npz

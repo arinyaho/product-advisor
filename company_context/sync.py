@@ -302,7 +302,7 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
         published = dict(state, phase="published", published_snapshot=corpus.version,
                          managed_document_resources=managed_resources(state, previous_snapshot, snapshot),
                          last_collected_at=snapshot["collection"]["completed_at"], model_calls=models.calls,
-                         charged_or_estimated_usd=models.cost, **updates)
+                         charged_or_estimated_usd=models.spend.cost, **updates)
         if "last_database" in updates:
             published.pop("pending_database", None)
             published.pop("pending_until", None)

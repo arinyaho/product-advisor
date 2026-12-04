@@ -108,7 +108,7 @@ def test_complete_capture_builds_then_publishes_and_accepts_exact_mcp_source(tmp
                 return {"messages": [{"ts": "12", "text": "The pilot was evaluated.", "user": "U1"}]}
             return {"channels": [channel()]}
     monkeypatch.setattr(sync, "Slack", lambda _: API())
-    models = SyntheticModels(); models.cost = 0
+    models = SyntheticModels()
     monkeypatch.setattr(sync, "Models", lambda *a, **kw: models)
     restarted = []
     monkeypatch.setattr(sync.subprocess, "run", lambda command, **kw: restarted.append(command))
@@ -163,7 +163,6 @@ def test_publish_waits_for_startup_and_rolls_back_failed_activation(tmp_path, mo
     args = SimpleNamespace(state_dir=tmp_path, config=config, max_model_calls=100, budget_usd=1,
                            mcp_token_file=token, service="synthetic.service", port=8766)
     models = SyntheticModels()
-    models.cost = 0
     monkeypatch.setattr(sync, "Models", lambda *a, **kw: models)
     write_json = sync.write_json
     def write_state(path, state):
