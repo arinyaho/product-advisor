@@ -5,7 +5,7 @@ TL;DR: Run company source storage and LightRAG inside the company environment. A
 ## Data boundary
 
 - Source records, embeddings, graphs, extraction caches and receipts stay on the company host. Never deploy this directory's runtime data to the public book server.
-- Internal OpenAI-compatible models are supported. External model processing is disabled unless `external_provider` explicitly equals `openrouter`; only `https://openrouter.ai/api/v1` is then permitted as an external endpoint. OpenRouter receives source text during extraction/embedding and queries during retrieval. This is not fully on-premises inference.
+- Any OpenAI-compatible model endpoint (`http` or `https`) is supported, internal or external. The engine keeps no allowlist: the administrator-chosen endpoint receives source text during extraction/embedding and queries during retrieval, and entering it is the administrator's decision to send company material there. Inference is on-premises only when the administrator points the engine at on-premises models.
 - Model credentials and the MCP bearer token are read from files, never command arguments. The MCP token file must have mode `600`.
 - The server binds to loopback. Reach it through an authenticated company tunnel or an internal TLS proxy. Do not expose it publicly.
 - DNS checks reject public model destinations by default. Network egress controls must enforce the same policy; application DNS checks alone cannot prevent DNS rebinding.
@@ -104,7 +104,7 @@ The input is JSON with `principal` and `records`. Every record has `source_id`, 
 
 ## Configuration and execution
 
-Create a private JSON configuration on the company host. Set `chat_url`, `embedding_url`, `chat_model`, `embedding_model` and `dimensions` explicitly. Optional `chat_key_file` and `embedding_key_file` point to credential files. For authorized OpenRouter use, add `"external_provider": "openrouter"` and use its exact API base URL for both endpoints. There are no default public model endpoints.
+Create a private JSON configuration on the company host. Set `chat_url`, `embedding_url`, `chat_model`, `embedding_model` and `dimensions` explicitly. Optional `chat_key_file` and `embedding_key_file` point to credential files. Each endpoint is whatever the administrator enters and receives source text and queries; for OpenRouter, also add `"external_provider": "openrouter"` and use its exact API base URL for both endpoints. No model endpoint is configured by default.
 
 From the code root:
 
