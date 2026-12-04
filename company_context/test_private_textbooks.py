@@ -580,7 +580,7 @@ def test_legacy_epub_duplicate_members_keep_their_separate_text():
         list(private.textbook_pages('book.epub', contents))
 
 
-SPELLINGS = ("https://OpenRouter.ai/api/v1", "HTTPS://openrouter.ai/api/v1", "https://openrouter.ai:443/api/v1", "https://openrouter.ai//api/v1")
+SPELLINGS = ("https://OpenRouter.ai/api/v1", "HTTPS://openrouter.ai/api/v1", "https://openrouter.ai:443/api/v1", "https://openrouter.ai//api/v1", "https://openrouter.ai./api/v1")
 
 
 @pytest.mark.parametrize("url", SPELLINGS)
