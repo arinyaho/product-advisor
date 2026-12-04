@@ -85,15 +85,20 @@ def create_app(root, token_file):
     return authenticated_http_app(mcp, lambda: token_from_file(token_file))
 
 
-def main():
-    os.umask(0o077)
+def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--token-file', type=Path, required=True)
+    parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8771)
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def main():
+    os.umask(0o077)
+    args = parse_args(sys.argv[1:])
     import uvicorn
-    uvicorn.run(create_app(args.root, args.token_file), host='127.0.0.1', port=args.port, access_log=False)
+    uvicorn.run(create_app(args.root, args.token_file), host=args.host, port=args.port, access_log=False)
 
 
 if __name__ == '__main__':
