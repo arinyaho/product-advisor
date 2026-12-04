@@ -220,6 +220,10 @@ def validate_model_url(url):
     return url.rstrip("/")
 
 
+def is_openrouter(url):
+    return urlsplit(url).hostname == "openrouter.ai"
+
+
 def retryable_chat_reply(receipt):
     if receipt.get("refusal_present") is not False:
         return False
@@ -233,12 +237,14 @@ def retryable_chat_reply(receipt):
 class Models:
     def __init__(self, config, max_calls=200, receipts=None, budget=5.0, authorize=None, *, ingestion=False):
         self.config = config
+        if "external_provider" in config and config["external_provider"] != "openrouter":
+            raise ValueError("Unsupported external_provider")
         for field in ("chat_url", "embedding_url"):
             validate_model_url(config[field])
         self.embedding_fallback_url = config.get("embedding_fallback_url")
         if self.embedding_fallback_url is not None:
             self.embedding_fallback_url = validate_model_url(self.embedding_fallback_url)
-            if config.get("external_provider") != "openrouter" or config["embedding_url"].rstrip("/") != "https://openrouter.ai/api/v1":
+            if config.get("external_provider") != "openrouter" or not is_openrouter(config["embedding_url"]):
                 raise ValueError("The embedding fallback requires OpenRouter as its primary endpoint")
         if not all(isinstance(config.get(k), str) and config[k].strip() for k in ("chat_model", "embedding_model")):
             raise ValueError("Explicit internal chat and embedding model names are required")

@@ -578,3 +578,27 @@ def test_legacy_epub_duplicate_members_keep_their_separate_text():
     ]
     with pytest.raises(ValueError, match='Duplicate EPUB member'):
         list(private.textbook_pages('book.epub', contents))
+
+
+SPELLINGS = ("https://OpenRouter.ai/api/v1", "HTTPS://openrouter.ai/api/v1", "https://openrouter.ai:443/api/v1", "https://openrouter.ai//api/v1")
+
+
+@pytest.mark.parametrize("url", SPELLINGS)
+def test_every_openrouter_spelling_gets_the_protections(tmp_path, url):
+    settings = dict(private.OPENROUTER_DEFAULT, chat_url=url, embedding_url=url, chat_key="k1", embedding_key="k2")
+    with pytest.raises(ValueError, match="OpenRouter key"):
+        private.model_config({**settings, "chat_key": ""}, tmp_path)
+    config = private.model_config(settings, tmp_path)
+    assert config["external_provider"] == "openrouter"
+    assert private.build_budget(config) == 5.0
+    with patch.object(private.context.Models, "request", new_callable=AsyncMock) as request:
+        asyncio.run(private.TextbookModels(config).request("chat", "/test", {"model": "m"}))
+        assert request.await_args.args[2]["provider"] == {"zdr": True, "data_collection": "deny"}
+
+
+def test_lookalike_host_is_not_openrouter(tmp_path):
+    url = "https://openrouter.ai.example.com/v1"
+    assert not private.context.is_openrouter(url)
+    config = private.model_config(dict(private.OPENROUTER_DEFAULT, chat_url=url, embedding_url=url), tmp_path)
+    assert "external_provider" not in config
+    assert private.build_budget(config) == 100000

@@ -60,7 +60,7 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
             self.model_failed.set()
 
     async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None):
-        if not self.ingestion or self.config[kind + "_url"] != private_textbooks.OPENROUTER:
+        if not self.ingestion or not context.is_openrouter(self.config[kind + "_url"]):
             return await super()._request_once(kind, endpoint, payload, backoff, fallback)
         loop = asyncio.get_running_loop()
         for attempt in range(CHAT_RATE_LIMIT_RETRIES + 1):
@@ -170,7 +170,7 @@ def configured_profile(settings_root):
         keys = {}
         for role in private_textbooks.MODEL_ROLES:
             key = settings.get(role + "_key")
-            if fields[role + "_url"] == private_textbooks.OPENROUTER and not key:
+            if context.is_openrouter(fields[role + "_url"]) and not key:
                 raise ModelSettingsFailure()
             if key is not None:
                 if not isinstance(key, str) or len(key) > 8192:
@@ -209,7 +209,7 @@ def frozen_model(root, ready):
                 private_path(expected.parent, stat.S_ISDIR)
                 private_path(expected, stat.S_ISREG)
                 fields[key] = str(expected)
-        if private_textbooks.OPENROUTER in fields.values():
+        if any(context.is_openrouter(fields[role + "_url"]) for role in private_textbooks.MODEL_ROLES):
             fields["external_provider"] = "openrouter"
         return fields
     except ModelSettingsFailure:
