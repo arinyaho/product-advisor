@@ -200,16 +200,6 @@ class TextExtractor(HTMLParser):
 
 
 class TextbookModels(context.Models):
-    _owner = None
-
-    @property
-    def cost(self):
-        return (self._owner or self)._cost
-
-    @cost.setter
-    def cost(self, value):
-        (self._owner or self)._cost = value
-
     def __init__(self, config, **kwargs):
         super().__init__(config, **kwargs)
         self.embedding_backup = None
@@ -219,9 +209,7 @@ class TextbookModels(context.Models):
             backup_config.pop("embedding_key_file", None)
             if key_file := config.get("embedding_backup_key_file"):
                 backup_config["embedding_key_file"] = key_file
-            self.embedding_backup = TextbookModels(backup_config, budget=self.budget)
-            # The backup spends from the primary's budget and cost record.
-            self.embedding_backup._owner = self
+            self.embedding_backup = TextbookModels(backup_config, spend=self.spend)
 
     async def request(self, kind, endpoint, payload):
         base = allowed(self.config[kind + "_url"])

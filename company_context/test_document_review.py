@@ -160,7 +160,7 @@ def test_over_ceiling_provider_bill_is_retained_and_stops_replay(tmp_path, monke
     model = Models(value, receipts=tmp_path / "receipts")
     with pytest.raises(RuntimeError): asyncio.run(model.embed(["synthetic"]))
     restored = Models(value, receipts=tmp_path / "receipts")
-    assert restored.cost == .5 and restored.failed
+    assert restored.spend.cost == .5 and restored.failed
     with pytest.raises(RuntimeError): asyncio.run(restored.embed(["synthetic"]))
     assert calls == [True]
 

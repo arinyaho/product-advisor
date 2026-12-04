@@ -236,8 +236,13 @@ def retryable_chat_reply(receipt):
             and receipt.get("has_content") is False and native in CHAT_NATIVE_STOPS)
 
 
+class Spend:
+    def __init__(self, budget):
+        self.cost, self.budget = 0.0, budget
+
+
 class Models:
-    def __init__(self, config, max_calls=200, receipts=None, budget=5.0, authorize=None, *, ingestion=False):
+    def __init__(self, config, max_calls=200, receipts=None, budget=5.0, authorize=None, *, ingestion=False, spend=None):
         self.config = config
         if "external_provider" in config and config["external_provider"] != "openrouter":
             raise ValueError("Unsupported external_provider")
@@ -260,7 +265,7 @@ class Models:
         self.ingestion = ingestion
         self.access_denied = False
         self.saw_access_denial = False
-        self.cost, self.budget = 0.0, budget
+        self.spend = spend or Spend(budget)
         self.active_calls = set()
         self.receipts = Path(receipts) if receipts else None
         if self.receipts and self.receipts.exists():
@@ -307,7 +312,7 @@ class Models:
             if row["status"] == "reviewed_failure_cost_reserved" or call in reserved_retries:
                 row["charged_or_estimated_usd"] = max(row["charged_or_estimated_usd"], reserved[call])
         self.calls = max(latest, default=0)
-        self.cost = sum(row["charged_or_estimated_usd"] for row in latest.values())
+        self.spend.cost = sum(row["charged_or_estimated_usd"] for row in latest.values())
         self.failed = self.failed or any(
             row["status"] != "completed"
             and row["call"] not in reserved_retries
@@ -331,10 +336,10 @@ class Models:
     def reserve(self, model, endpoint, amount):
         with self.ledger() as stream:
             self.restore_receipts(stream)
-            if self.failed or self.calls >= self.max_calls or self.cost + amount > self.budget:
+            if self.failed or self.calls >= self.max_calls or self.spend.cost + amount > self.spend.budget:
                 raise RuntimeError("Model call limit reached or a previous request failed; no automatic replay")
             self.calls += 1
-            self.cost += amount
+            self.spend.cost += amount
             receipt = {"call": self.calls, "model": model, "endpoint": endpoint, "status": "pending_cost_unknown", "charged_or_estimated_usd": amount}
             # Reserve under the ledger lock before dispatch; another process cannot reuse the ID.
             self.append_receipt(stream, receipt)
@@ -482,7 +487,7 @@ class Models:
                 cost = float(usage.get("cost", reserve))
                 if cost < 0 or not np.isfinite(cost):
                     raise ValueError("Invalid model billing response")
-                self.cost += cost - reserve
+                self.spend.cost += cost - reserve
                 receipt.update(status="invalid_response", usage=usage, charged_or_estimated_usd=cost)
                 if self.config.get("cost_ceiling", {}).get(kind) and cost > reserve:
                     raise ValueError("Provider billed above the reserved price ceiling")
@@ -511,7 +516,7 @@ class Models:
                     ):
                         failure = "Internal extraction was empty or truncated"
                         if response.status_code == 200 and backoff is not None and retryable_chat_reply(receipt):
-                            self.cost += reserve - cost
+                            self.spend.cost += reserve - cost
                             receipt.update(status="chat_retry_cost_reserved", charged_or_estimated_usd=reserve)
                             return None, backoff
                         raise ValueError(failure)
