@@ -694,3 +694,12 @@ def test_serial_build_reports_model_calls_while_one_source_is_still_running(tmp_
     running = [row["model_calls"] for row in seen if row["completed_sources"] == 0]
     assert len(set(running)) >= 2 and running == sorted(running)
     assert all(row["total_sources"] == 1 for row in seen)
+
+
+def test_blank_openrouter_key_is_rejected_by_the_profile(tmp_path):
+    root = tmp_path / "settings"
+    root.mkdir(mode=0o700)
+    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "chat_key": "k", "embedding_key": "   "}
+    graph.private_textbooks.write(root / "settings.json", settings)
+    with pytest.raises(graph.ModelSettingsFailure):
+        graph.configured_profile(root)

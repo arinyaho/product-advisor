@@ -602,3 +602,33 @@ def test_lookalike_host_is_not_openrouter(tmp_path):
     config = private.model_config(dict(private.OPENROUTER_DEFAULT, chat_url=url, embedding_url=url), tmp_path)
     assert "external_provider" not in config
     assert private.build_budget(config) == 100000
+
+
+@pytest.mark.parametrize("url", ["https://openrouter。ai/api/v1", "https://openrouter．ai/api/v1", "https://openrouter｡ai/api/v1", "https://ｏｐｅｎｒｏｕｔｅｒ.ai/api/v1"])
+def test_non_ascii_hosts_are_rejected(url):
+    with pytest.raises(ValueError, match="ASCII"):
+        private.allowed(url)
+
+
+@pytest.mark.parametrize("url", ["https://models.example/v1?", "https://models.example/v1#"])
+def test_empty_query_or_fragment_is_rejected(url):
+    with pytest.raises(ValueError, match="query or fragment"):
+        private.allowed(url)
+
+
+def test_blank_openrouter_key_is_absent(tmp_path):
+    settings = dict(private.OPENROUTER_DEFAULT, chat_key="k1", embedding_key="   ")
+    with pytest.raises(ValueError, match="OpenRouter key"):
+        private.model_config(settings, tmp_path)
+
+
+def test_embedding_backup_spends_from_the_primary_budget(tmp_path):
+    config = {"chat_url": "https://openrouter.ai/api/v1", "embedding_url": LOCAL, "chat_model": "m", "embedding_model": "e",
+              "dimensions": 4, "embedding_backup_url": "https://openrouter.ai/api/v1", "external_provider": "openrouter"}
+    models = private.TextbookModels(config, budget=5.0)
+    models.cost = 3.0
+    assert models.embedding_backup.cost == 3.0
+    models.embedding_backup.reserve("e", "/embeddings", 1.0)
+    assert models.cost == 4.0
+    with pytest.raises(RuntimeError):
+        models.embedding_backup.reserve("e", "/embeddings", 2.0)
