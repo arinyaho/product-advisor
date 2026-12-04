@@ -41,7 +41,7 @@ def answer_text(response):
 
 async def generate(models, request, output):
     config = models.config
-    base = validate_model_url(config["chat_url"], config.get("external_provider"))
+    base = validate_model_url(config["chat_url"])
     headers = {}
     if config.get("chat_key_file"):
         headers["Authorization"] = "Bearer " + Path(config["chat_key_file"]).read_text().strip()

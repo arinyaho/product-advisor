@@ -7,7 +7,6 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
 import io
-import ipaddress
 import hashlib
 import logging
 import shutil
@@ -36,14 +35,10 @@ MAX_BOOK_CHARACTERS = 50_000_000
 RECORD_CHARACTERS = 1_900_000
 EPUB_MIMETYPE = b"application/epub+zip"
 EPUB_EXTRACT_LIMIT = 80 * 1024 * 1024
-LOCAL_OLLAMA = "http://127.0.0.1:11434/v1"
 OPENROUTER = "https://openrouter.ai/api/v1"
 MODEL_ROLES = ("chat", "embedding", "embedding_backup")
 COMMANDS = ("status", "settings", "upload", "edit-book", "build", "search", "test-connection")
-DEFAULT = {
-    "chat_url": LOCAL_OLLAMA, "embedding_url": LOCAL_OLLAMA,
-    "chat_model": "", "embedding_model": "", "dimensions": 0,
-}
+DEFAULT = {"chat_url": "", "embedding_url": "", "chat_model": "", "embedding_model": "", "dimensions": 0}
 OPENROUTER_DEFAULT = {
     "chat_url": OPENROUTER, "embedding_url": OPENROUTER,
     "chat_model": "anthropic/claude-haiku-5.5",
@@ -68,25 +63,11 @@ def read(path, default):
     return json.loads(path.read_text()) if path.exists() else default
 
 
-def model_bases():
-    bases = os.environ.get("PRODUCT_ADVISOR_MODEL_BASES", LOCAL_OLLAMA).split(",")
-    return {value.strip().rstrip("/") for value in bases if value.strip()}
-
-
 def defaults():
-    return OPENROUTER_DEFAULT if OPENROUTER in model_bases() else DEFAULT
+    return dict(DEFAULT)
 
 
 def allowed(url):
-    url = url.strip().rstrip("/") if isinstance(url, str) else None
-    if not url or url not in model_bases():
-        raise ValueError('Model endpoint is not approved')
-    if url == OPENROUTER:
-        return context.validate_model_url(url, "openrouter")
-    try:
-        ipaddress.ip_address(urlsplit(url).hostname)
-    except ValueError:
-        raise ValueError('Model endpoint must use a literal IP address')
     return context.validate_model_url(url)
 
 
@@ -141,7 +122,6 @@ def status(root):
     return {
         "books": books, "settings": public,
         "active_version": version,
-        "openrouter_enabled": OPENROUTER in model_bases(),
     }
 
 
@@ -236,8 +216,6 @@ class TextbookModels(context.Models):
             payload = {**payload, "provider": {"zdr": True, "data_collection": "deny"}}
             if kind == "chat" and payload["model"] == OPENROUTER_DEFAULT["chat_model"]:
                 payload["reasoning"] = {"enabled": False}
-        elif kind == "chat" and base == LOCAL_OLLAMA:
-            payload = {**payload, "reasoning_effort": "none"}
         return await super().request(kind, endpoint, payload)
 
     async def recover_embedding(self, error, endpoint, payload):

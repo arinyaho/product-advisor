@@ -87,14 +87,8 @@ def test_duplicate_sources_and_summary_without_attribution_are_rejected():
     assert next(iter(value.chunks.values()))["record_kind"] == "summary"
 
 
-def test_public_model_endpoints_are_rejected(monkeypatch):
-    monkeypatch.setattr("company_context.context.socket.getaddrinfo", lambda *args, **kwargs: [(2, 1, 6, "", ("8.8.8.8", 443))])
-    with pytest.raises(ValueError, match="private"):
-        validate_model_url("https://public.example/v1")
-    assert validate_model_url("https://openrouter.ai/api/v1", "openrouter") == "https://openrouter.ai/api/v1"
-    with pytest.raises(ValueError, match="private"):
-        validate_model_url("https://public.example/v1", "openrouter")
-    monkeypatch.setattr("company_context.context.socket.getaddrinfo", lambda *args, **kwargs: [(2, 1, 6, "", ("10.1.2.3", 8000))])
+def test_model_endpoints_need_only_a_well_formed_http_url():
+    assert validate_model_url("https://public.example/v1/") == "https://public.example/v1"
     assert validate_model_url("http://models.internal:8000/v1")
     with pytest.raises(ValueError):
         validate_model_url("https://user:password@models.internal/v1")

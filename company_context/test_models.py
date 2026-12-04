@@ -277,9 +277,9 @@ def test_embedding_429_uses_local_fallback_without_cloud_credentials(
     assert not Models(value, receipts=receipts).failed
 
 
-def test_embedding_fallback_requires_loopback():
-    with pytest.raises(ValueError, match="loopback"):
-        Models({**config(), "embedding_fallback_url": "http://10.0.0.8:8772/v1"})
+def test_embedding_fallback_accepts_any_administrator_endpoint():
+    value = {**config(), "embedding_fallback_url": "https://backup.example.com/v1/"}
+    assert Models(value).embedding_fallback_url == "https://backup.example.com/v1"
 
 
 @pytest.mark.parametrize(
