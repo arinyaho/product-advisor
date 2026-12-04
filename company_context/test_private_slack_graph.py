@@ -652,3 +652,26 @@ def test_unchanged_batch_copies_previous_generation_and_deletes_nothing(tmp_path
     caches = [json.loads(next((root / "index").rglob("kv_store_llm_response_cache.json")).read_text())
               for root in (previous, candidate)]
     assert caches[0].keys() <= caches[1].keys()
+
+
+def test_serial_build_reports_model_calls_while_one_source_is_still_running(tmp_path, monkeypatch):
+    monkeypatch.setattr(graph.context, "PROGRESS_SECONDS", .01, raising=False)
+    seen = []
+
+    class Models(SyntheticModels):
+        def __init__(self, *args, **kwargs):
+            self.calls = 0
+
+        async def extract(self, prompt, *args, **kwargs):
+            await asyncio.sleep(.05)
+            progress = tmp_path / "index" / "progress.json"
+            if progress.exists():
+                seen.append(json.loads(progress.read_text()))
+            return await super().extract(prompt, *args, **kwargs)
+
+    large = {**record(), "text": " ".join(f"Paragraph {n} describes the pilot evaluation." for n in range(300))}
+    with patch.object(graph, "LocalModels", Models):
+        asyncio.run(graph.build_batch(tmp_path, {"revision": "a" * 64, "records": [large]}))
+    running = [row["model_calls"] for row in seen if row["completed_sources"] == 0]
+    assert len(set(running)) >= 2 and running == sorted(running)
+    assert all(row["total_sources"] == 1 for row in seen)
