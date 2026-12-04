@@ -17,6 +17,8 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from company_context import private_textbooks as private
 from company_context.test_native import SyntheticModels
 
+LOCAL = "http://ollama:11434/v1"
+
 
 def cli(root, command, payload=None):
     return subprocess.run([sys.executable, str(Path(private.__file__)), '--root', str(root), command], input=json.dumps(payload) if payload is not None else None, text=True, capture_output=True)
@@ -124,106 +126,99 @@ def test_no_index_and_failed_build_preserve_active(tmp_path):
     assert json.loads((tmp_path / 'active.json').read_text())['version'] == 'a' * 32
 
 
-def test_public_endpoint_rejected():
-    with patch.dict('os.environ', {'PRODUCT_ADVISOR_MODEL_BASES': 'https://example.com/v1'}):
-        try:
-            private.allowed('https://example.com/v1')
-        except ValueError:
-            pass
-        else:
-            raise AssertionError('Public model address accepted')
+@pytest.mark.parametrize("url", ["http://ollama:11434/v1", "https://api.example.com/v1"])
+def test_any_http_endpoint_is_accepted(url):
+    assert private.allowed(url) == url
 
 
-def test_openrouter_is_an_explicit_default_with_zdr_for_both_roles(tmp_path):
-    with patch.dict("os.environ", {"PRODUCT_ADVISOR_MODEL_BASES": f"{private.LOCAL_OLLAMA},{private.OPENROUTER}"}):
-        state = private.status(tmp_path)
-        assert state["openrouter_enabled"]
-        assert state["settings"]["chat_model"] == "anthropic/claude-haiku-5.5"
-        assert state["settings"]["embedding_model"] == "qwen/qwen3-embedding-4b"
-        assert state["settings"]["dimensions"] == 2560
-        keys = {"chat_key": "synthetic-chat", "embedding_key": "synthetic-embedding"}
-        config = private.model_config(dict(private.defaults(), **keys), tmp_path)
-        assert config["external_provider"] == "openrouter"
-        models = private.TextbookModels(config)
-        with patch.object(private.context.Models, "request", new_callable=AsyncMock) as request:
-            for kind in ("chat", "embedding"):
-                asyncio.run(models.request(kind, "/test", {"model": config[kind + "_model"]}))
-                assert request.await_args.args[2]["provider"] == {"zdr": True, "data_collection": "deny"}
-    with patch.dict("os.environ", {"PRODUCT_ADVISOR_MODEL_BASES": private.LOCAL_OLLAMA}):
-        assert not private.status(tmp_path)["openrouter_enabled"]
-        assert private.defaults()["chat_url"] == private.LOCAL_OLLAMA
+@pytest.mark.parametrize("url", ["ftp://h/v1", "https://u:p@h/v1", "https://h/v1?x=1", "https://h/v1#f", ""])
+def test_malformed_endpoints_are_rejected(url):
+    with pytest.raises(ValueError, match="http or https URL without credentials, query or fragment"):
+        private.allowed(url)
+
+
+def test_openrouter_requests_carry_zdr_for_both_roles(tmp_path):
+    keys = {"chat_key": "synthetic-chat", "embedding_key": "synthetic-embedding"}
+    config = private.model_config(dict(private.OPENROUTER_DEFAULT, **keys), tmp_path)
+    assert config["external_provider"] == "openrouter"
+    models = private.TextbookModels(config)
+    with patch.object(private.context.Models, "request", new_callable=AsyncMock) as request:
+        for kind in ("chat", "embedding"):
+            asyncio.run(models.request(kind, "/test", {"model": config[kind + "_model"]}))
+            assert request.await_args.args[2]["provider"] == {"zdr": True, "data_collection": "deny"}
+
+
+def test_defaults_are_empty_until_the_administrator_connects_a_model(tmp_path):
+    assert private.defaults() == {"chat_url": "", "embedding_url": "", "chat_model": "", "embedding_model": "", "dimensions": 0}
+    assert private.status(tmp_path)["settings"]["chat_url"] == ""
 
 
 def test_endpoint_change_does_not_reuse_existing_credential(tmp_path):
-    with patch.dict("os.environ", {"PRODUCT_ADVISOR_MODEL_BASES": f"{private.LOCAL_OLLAMA},{private.OPENROUTER}"}):
-        local = dict(private.OPENROUTER_DEFAULT, chat_url=private.LOCAL_OLLAMA, chat_key="synthetic-local")
-        assert json.loads(cli(tmp_path, "settings", local).stdout)["settings"]["chat_key_set"]
-        result = cli(tmp_path, "settings", private.OPENROUTER_DEFAULT)
-        assert result.returncode == 0
-        assert not json.loads(result.stdout)["settings"]["chat_key_set"]
+    local = dict(private.OPENROUTER_DEFAULT, chat_url=LOCAL, chat_key="synthetic-local")
+    assert json.loads(cli(tmp_path, "settings", local).stdout)["settings"]["chat_key_set"]
+    result = cli(tmp_path, "settings", private.OPENROUTER_DEFAULT)
+    assert result.returncode == 0
+    assert not json.loads(result.stdout)["settings"]["chat_key_set"]
 
 
 def test_connection_probe_targets_requested_role_without_saving(tmp_path):
-    approved = f"{private.LOCAL_OLLAMA},{private.OPENROUTER}"
-    with patch.dict("os.environ", {"PRODUCT_ADVISOR_MODEL_BASES": approved}):
-        saved = dict(private.OPENROUTER_DEFAULT, embedding_backup_url=private.LOCAL_OLLAMA,
-                     embedding_backup_key="synthetic-backup")
-        private.write(tmp_path / "settings.json", saved)
-        def respond(request):
-            assert str(request.url) == private.LOCAL_OLLAMA + "/embeddings"
-            assert request.headers["Authorization"] == "Bearer synthetic-backup"
-            payload = json.loads(request.content)
-            assert payload["model"] == saved["embedding_model"]
-            assert payload["input"] == ["Product Advisor connection test."]
-            return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1, 0, 0]}]})
-        with patch.object(private.context, "httpx", wraps=httpx) as client:
-            client.AsyncClient.side_effect = lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(respond), **kw)
-            result = asyncio.run(private.test_connection(tmp_path, {
-                "role": "embedding_backup", "url": private.LOCAL_OLLAMA,
-                "model": saved["embedding_model"], "dimensions": 3,
-            }))
-        assert result == {"ok": True, "role": "embedding_backup", "dimensions": 3}
-        assert private.read(tmp_path / "settings.json", {}) == saved
-        assert list(tmp_path.iterdir()) == [tmp_path / "settings.json"]
+    saved = dict(private.OPENROUTER_DEFAULT, embedding_backup_url=LOCAL,
+                 embedding_backup_key="synthetic-backup")
+    private.write(tmp_path / "settings.json", saved)
+    def respond(request):
+        assert str(request.url) == LOCAL + "/embeddings"
+        assert request.headers["Authorization"] == "Bearer synthetic-backup"
+        payload = json.loads(request.content)
+        assert payload["model"] == saved["embedding_model"]
+        assert payload["input"] == ["Product Advisor connection test."]
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1, 0, 0]}]})
+    with patch.object(private.context, "httpx", wraps=httpx) as client:
+        client.AsyncClient.side_effect = lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(respond), **kw)
+        result = asyncio.run(private.test_connection(tmp_path, {
+            "role": "embedding_backup", "url": LOCAL,
+            "model": saved["embedding_model"], "dimensions": 3,
+        }))
+    assert result == {"ok": True, "role": "embedding_backup", "dimensions": 3}
+    assert private.read(tmp_path / "settings.json", {}) == saved
+    assert list(tmp_path.iterdir()) == [tmp_path / "settings.json"]
 
 
 @pytest.mark.parametrize("primary_status, expect_backup", [(None, True), (429, True), (503, True), (401, False), (200, False)])
 def test_embedding_fallback_only_retries_transient_errors(tmp_path, primary_status, expect_backup):
-    with patch.dict("os.environ", {"PRODUCT_ADVISOR_MODEL_BASES": f"{private.LOCAL_OLLAMA},{private.OPENROUTER}"}):
-        settings = dict(private.OPENROUTER_DEFAULT, dimensions=3, chat_key="synthetic-chat",
-                        embedding_key="synthetic-primary", embedding_backup_url=private.LOCAL_OLLAMA,
-                        embedding_backup_key="synthetic-secondary")
-        config = private.model_config(settings, tmp_path)
-        models = private.TextbookModels(config)
-        calls = []
+    settings = dict(private.OPENROUTER_DEFAULT, dimensions=3, chat_key="synthetic-chat",
+                    embedding_key="synthetic-primary", embedding_backup_url=LOCAL,
+                    embedding_backup_key="synthetic-secondary")
+    config = private.model_config(settings, tmp_path)
+    models = private.TextbookModels(config)
+    calls = []
 
-        def respond(request):
-            payload = json.loads(request.content)
-            calls.append((str(request.url), request.headers.get("Authorization"), payload["model"]))
-            if request.url.host == "openrouter.ai":
-                if primary_status is None:
-                    raise httpx.ReadTimeout("synthetic timeout", request=request)
-                if primary_status == 200:
-                    return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1, 0]}]})
-                return httpx.Response(primary_status, json={})
-            return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1, 0, 0]}]})
+    def respond(request):
+        payload = json.loads(request.content)
+        calls.append((str(request.url), request.headers.get("Authorization"), payload["model"]))
+        if request.url.host == "openrouter.ai":
+            if primary_status is None:
+                raise httpx.ReadTimeout("synthetic timeout", request=request)
+            if primary_status == 200:
+                return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1, 0]}]})
+            return httpx.Response(primary_status, json={})
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1, 0, 0]}]})
 
-        async_client = lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
-        with patch.object(private.context, "httpx", wraps=httpx) as client:
-            client.AsyncClient.side_effect = async_client
-            if expect_backup:
-                assert asyncio.run(models.embed(["synthetic"])).tolist() == [[1, 0, 0]]
-                assert not models.failed
-            else:
-                with pytest.raises(RuntimeError):
-                    asyncio.run(models.embed(["synthetic"]))
-        assert [call[1] for call in calls] == (["Bearer synthetic-primary", "Bearer synthetic-secondary"]
-                                              if expect_backup else ["Bearer synthetic-primary"])
-        assert {call[2] for call in calls} == {settings["embedding_model"]}
+    async_client = lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
+    with patch.object(private.context, "httpx", wraps=httpx) as client:
+        client.AsyncClient.side_effect = async_client
+        if expect_backup:
+            assert asyncio.run(models.embed(["synthetic"])).tolist() == [[1, 0, 0]]
+            assert not models.failed
+        else:
+            with pytest.raises(RuntimeError):
+                asyncio.run(models.embed(["synthetic"]))
+    assert [call[1] for call in calls] == (["Bearer synthetic-primary", "Bearer synthetic-secondary"]
+                                          if expect_backup else ["Bearer synthetic-primary"])
+    assert {call[2] for call in calls} == {settings["embedding_model"]}
 
 
 def test_private_build_suppresses_native_diagnostics(tmp_path):
-    settings = private.DEFAULT | {'chat_model': 'chat', 'embedding_model': 'embed', 'dimensions': 4}
+    settings = private.DEFAULT | {'chat_url': LOCAL, 'embedding_url': LOCAL, 'chat_model': 'chat', 'embedding_model': 'embed', 'dimensions': 4}
     assert cli(tmp_path, 'settings', settings).returncode == 0
     assert cli(tmp_path, 'upload', {
         'filename': 'book.pdf', 'title': 'Textbook', 'content': base64.b64encode(synthetic_pdf()).decode(),
@@ -249,7 +244,7 @@ runpy.run_module('company_context.private_textbooks', run_name='__main__')
 
 
 def test_build_with_short_first_page_publishes_and_preserves_citations(tmp_path, monkeypatch):
-    settings = private.DEFAULT | {'chat_model': 'chat', 'embedding_model': 'embed', 'dimensions': 4}
+    settings = private.DEFAULT | {'chat_url': LOCAL, 'embedding_url': LOCAL, 'chat_model': 'chat', 'embedding_model': 'embed', 'dimensions': 4}
     assert cli(tmp_path, 'settings', settings).returncode == 0
     data = synthetic_pdf()
     assert cli(tmp_path, 'upload', {
