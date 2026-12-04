@@ -148,3 +148,9 @@ def test_worker_cleanup_survives_request_cancellation(tmp_path, monkeypatch, can
         assert worker.returncode == -9
 
     anyio.run(cancel_search)
+
+
+def test_host_argument_sets_the_listen_address(tmp_path):
+    base = ['--root', str(tmp_path), '--token-file', str(tmp_path / 'token'), '--port', '8771']
+    assert server.parse_args(base + ['--host', '0.0.0.0']).host == '0.0.0.0'
+    assert server.parse_args(base).host == '127.0.0.1'
