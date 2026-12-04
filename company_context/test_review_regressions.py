@@ -40,7 +40,7 @@ def test_dispatched_request_already_has_a_durable_reservation(tmp_path, monkeypa
     provider = model(tmp_path)
     async def post(self, url, **kwargs):
         restored = Models(provider.config, receipts=provider.receipts)
-        assert restored.calls == 1 and restored.cost == pytest.approx(.1)
+        assert restored.calls == 1 and restored.spend.cost == pytest.approx(.1)
         assert restored.failed
         with pytest.raises(RuntimeError):
             await restored.extract("must not replay")
@@ -48,7 +48,7 @@ def test_dispatched_request_already_has_a_durable_reservation(tmp_path, monkeypa
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     assert asyncio.run(request(provider, kind, tmp_path)) == "complete"
     restored = Models(provider.config, receipts=provider.receipts)
-    assert restored.calls == 1 and restored.cost == pytest.approx(.001)
+    assert restored.calls == 1 and restored.spend.cost == pytest.approx(.001)
     assert not restored.failed
 
 
@@ -89,7 +89,7 @@ def test_existing_receipts_and_new_reservations_restore_once_per_call(tmp_path):
     ]
     provider.receipts.write_text("".join(json.dumps(row) + "\n" for row in rows))
     restored = Models(provider.config, receipts=provider.receipts)
-    assert restored.calls == 3 and restored.cost == pytest.approx(.13)
+    assert restored.calls == 3 and restored.spend.cost == pytest.approx(.13)
     assert restored.failed
 
 
@@ -101,7 +101,7 @@ def test_second_ledger_writer_cannot_dispatch_over_an_unfinished_reservation(tmp
         second.reserve("synthetic", "/chat/completions", .1)
     restored = Models(first.config, receipts=first.receipts)
     assert restored.calls == 1 and restored.failed
-    assert restored.cost == pytest.approx(.1)
+    assert restored.spend.cost == pytest.approx(.1)
     first.record_receipt({**pending, "status": "completed"})
     limited = Models(first.config, receipts=first.receipts, max_calls=1)
     with pytest.raises(RuntimeError, match="no automatic replay"):
@@ -134,7 +134,7 @@ def test_concurrent_processes_share_one_reservation_budget(tmp_path):
             assert process.exitcode == 0
         assert {results.get(timeout=2), results.get(timeout=2)} == {("reserved", 1), ("blocked", None)}
         restored = Models(provider.config, receipts=provider.receipts)
-        assert restored.calls == 1 and restored.failed and restored.cost == pytest.approx(.1)
+        assert restored.calls == 1 and restored.failed and restored.spend.cost == pytest.approx(.1)
     finally:
         for process in processes:
             if process.is_alive():

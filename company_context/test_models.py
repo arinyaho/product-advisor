@@ -53,7 +53,7 @@ def test_embedding_response_membership_and_actual_usage(monkeypatch, tmp_path):
         result = await provider.embed(["first source", "second source"])
         assert result.tolist() == [[1., 0.], [0., 1.]]
         assert payloads[0]["input"] == ["first source", "second source"]
-        assert provider.cost == pytest.approx(.001)
+        assert provider.spend.cost == pytest.approx(.001)
     asyncio.run(run())
 
 
@@ -84,7 +84,7 @@ def test_reviewed_failure_retains_its_reserved_cost_and_original_receipt(tmp_pat
         stream.write(json.dumps(reviewed) + "\n")
     reopened = Models(config(), receipts=path, budget=.03)
     assert not reopened.failed
-    assert reopened.cost == pytest.approx(.02)
+    assert reopened.spend.cost == pytest.approx(.02)
     assert reopened.calls == 1
     with pytest.raises(RuntimeError, match="limit"):
         reopened.reserve("synthetic", "/embeddings", .02)
@@ -109,7 +109,7 @@ def test_chat_fallback_keeps_model_price_ceiling_and_actual_usage(monkeypatch, t
     assert payloads[0]["provider"] == {"max_price": ceiling["max_price"], "allow_fallbacks": True, "require_parameters": True}
     assert payloads[0]["max_tokens"] == 8192
     restored = Models(value, receipts=tmp_path / "receipts")
-    assert restored.cost == pytest.approx(.001) and not restored.failed
+    assert restored.spend.cost == pytest.approx(.001) and not restored.failed
 
 
 def test_http_error_retains_only_safe_diagnostics_and_still_stops_replay(monkeypatch, tmp_path):
@@ -129,7 +129,7 @@ def test_http_error_retains_only_safe_diagnostics_and_still_stops_replay(monkeyp
     assert rows[-1]["failure_metadata"] == {"retry-after": 60, "x-ratelimit-limit": 100, "x-ratelimit-remaining": 0, "x-ratelimit-reset": 1795708800000, "error_type": "rate_limit_exceeded", "limit_source": "openrouter_in_flight_budget", "reason": "in_flight_budget_exhausted", "provider_code_present": True}
     assert "private-" not in provider.receipts.read_text()
     restored = Models(config(), receipts=provider.receipts)
-    assert restored.failed and restored.cost == .1
+    assert restored.failed and restored.spend.cost == .1
     with pytest.raises(RuntimeError, match="no automatic replay"):
         asyncio.run(restored.extract("do not replay"))
     assert calls == [True]
@@ -201,7 +201,7 @@ def test_ingestion_embedding_429_uses_bounded_paid_retries(
     assert [row["call"] for row in receipts[1::2]] == list(range(1, len(statuses) + 1))
     restored = Models(config(), receipts=provider.receipts)
     expected_cost = sum(.001 if status == 200 else .02 for status in statuses)
-    assert restored.cost == pytest.approx(expected_cost)
+    assert restored.spend.cost == pytest.approx(expected_cost)
     assert restored.failed == (expected_outcomes[-1] == "failed_cost_unknown")
 
 
@@ -330,7 +330,7 @@ def test_authorized_chat_retries_only_transient_incomplete_responses(
     assert rows[1]["status"] == ("chat_retry_cost_reserved" if retry else "invalid_response")
     restored = Models(config(), receipts=ledger)
     assert restored.failed is not retry
-    assert restored.cost == pytest.approx(.101 if retry else .001)
+    assert restored.spend.cost == pytest.approx(.101 if retry else .001)
 
 
 def test_chat_retry_rechecks_budget_and_stops_after_one_retry(monkeypatch, tmp_path):

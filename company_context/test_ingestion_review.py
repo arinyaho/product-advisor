@@ -84,7 +84,7 @@ def test_legacy_snapshot_is_not_reparsed_before_fresh_migration(tmp_path, monkey
     old = {"principal": "legacy-reader", "records": [record()]}
     old["records"][0].pop("slack_conversation")
     args = setup_sync(tmp_path, monkeypatch, old=old, messages=[{"ts": "12", "text": "New captured statement"}])
-    models = SyntheticModels(); models.cost = 0
+    models = SyntheticModels()
     monkeypatch.setattr(sync, "Models", lambda *a, **kw: models)
     observed = []
     async def intercepted(snapshot, directory, models, previous=None):
@@ -138,7 +138,7 @@ def test_failed_acceptance_blocks_candidate_and_stops_service(tmp_path, monkeypa
     from company_context import evaluate
     from starlette.testclient import TestClient
     args = setup_sync(tmp_path, monkeypatch, messages=[{"ts": "12", "text": "Original"}])
-    models = SyntheticModels(); models.cost = 0
+    models = SyntheticModels()
     monkeypatch.setattr(sync, "Models", lambda *a, **kw: models)
     commands = []
     monkeypatch.setattr(sync.subprocess, "run", lambda command, **kw: commands.append(command))
@@ -210,7 +210,7 @@ def test_review_cannot_discount_a_failed_reservation(tmp_path):
     rows = [{"call": 1, "status": "pending_cost_unknown", "charged_or_estimated_usd": .1}, {"call": 1, "status": "failed_cost_unknown", "charged_or_estimated_usd": .1}, {"call": 1, "status": "reviewed_failure_cost_reserved", "charged_or_estimated_usd": 0, "operator_review": "Investigated"}]
     path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     models = Models(config(), receipts=path)
-    assert models.cost == pytest.approx(.1)
+    assert models.spend.cost == pytest.approx(.1)
 
 
 def test_exact_document_chunk_membership_rejects_extra_associations(tmp_path):
@@ -328,7 +328,6 @@ def test_replacement_never_dispatches_reconstruction_from_withdrawn_graph(tmp_pa
 
 def test_mismatched_recovery_snapshot_preserves_operator_approval(tmp_path, monkeypatch):
     models = SyntheticModels()
-    models.cost = 0
     monkeypatch.setattr(sync, "Models", lambda *a, **kw: models)
     monkeypatch.setattr(sync, "require_access", lambda *a: None)
     snapshot = {"principal": "reader", "records": [record("old")], "collection": {}}
@@ -450,7 +449,7 @@ def test_completed_bootstrap_can_retire_revoked_channels_without_mutating_archiv
         def get(self, method, **params):
             return {"channels": []} if method == "conversations.list" else super().get(method, **params)
     monkeypatch.setattr(sync, "Slack", lambda _: Gone())
-    models = SyntheticModels(); models.cost = 0
+    models = SyntheticModels()
     monkeypatch.setattr(sync, "Models", lambda *a, **kw: models)
     seen = []
     async def intercepted(snapshot, *args):
@@ -493,7 +492,7 @@ def test_bootstrap_retry_retains_its_own_frozen_start(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="revalidation is incomplete"):
         asyncio.run(sync.synchronize(args))
     monkeypatch.setattr(sync, "collect", collect)
-    models = SyntheticModels(); models.cost = 0
+    models = SyntheticModels()
     monkeypatch.setattr(sync, "Models", lambda *a, **kw: models)
     async def stop(*a): raise RuntimeError("retry reached build")
     monkeypatch.setattr(sync, "build", stop)

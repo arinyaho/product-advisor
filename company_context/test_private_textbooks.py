@@ -626,9 +626,9 @@ def test_embedding_backup_spends_from_the_primary_budget(tmp_path):
     config = {"chat_url": "https://openrouter.ai/api/v1", "embedding_url": LOCAL, "chat_model": "m", "embedding_model": "e",
               "dimensions": 4, "embedding_backup_url": "https://openrouter.ai/api/v1", "external_provider": "openrouter"}
     models = private.TextbookModels(config, budget=5.0)
-    models.cost = 3.0
-    assert models.embedding_backup.cost == 3.0
+    models.spend.cost = 3.0
+    assert models.embedding_backup.spend.cost == 3.0
     models.embedding_backup.reserve("e", "/embeddings", 1.0)
-    assert models.cost == 4.0
+    assert models.spend.cost == 4.0
     with pytest.raises(RuntimeError):
         models.embedding_backup.reserve("e", "/embeddings", 2.0)
