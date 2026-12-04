@@ -170,6 +170,8 @@ def configured_profile(settings_root):
         keys = {}
         for role in private_textbooks.MODEL_ROLES:
             key = settings.get(role + "_key")
+            if isinstance(key, str):
+                key = key.strip()
             if context.is_openrouter(fields[role + "_url"]) and not key:
                 raise ModelSettingsFailure()
             if key is not None:

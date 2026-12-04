@@ -214,8 +214,10 @@ class Corpus:
 def validate_model_url(url):
     url = url.strip() if isinstance(url, str) else ""
     parsed = urlsplit(url)
+    if not parsed.netloc.isascii():
+        raise ValueError("Enter the model endpoint host in ASCII (punycode for internationalised names)")
     if (not url or parsed.scheme not in ("http", "https") or not parsed.hostname
-            or parsed.username or parsed.password or parsed.query or parsed.fragment):
+            or parsed.username or parsed.password or "?" in url or "#" in url):
         raise ValueError("Model endpoint must be an http or https URL without credentials, query or fragment")
     return url.rstrip("/")
 
