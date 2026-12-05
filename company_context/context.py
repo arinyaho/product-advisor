@@ -11,6 +11,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import sys
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -536,6 +537,13 @@ class Models:
                             self.spend.cost += reserve - cost
                             receipt.update(status="chat_retry_cost_reserved", charged_or_estimated_usd=reserve)
                             return None, backoff
+                        complete = output.rpartition("\n")[0] if receipt["content_is_text"] else ""
+                        if (self.ingestion and response.status_code == 200 and receipt["finish_reason"] == "length"
+                                and retryable_chat_reply(receipt) and complete.strip()):
+                            receipt.update(status="completed", cut_off_reply_used=True)
+                            print(f"Model call {receipt['call']} was cut off again; its complete lines were used",
+                                  file=sys.stderr)
+                            return complete, None
                         raise ValueError(failure)
                 else:
                     output = self.embedding_array(result, payload["input"])

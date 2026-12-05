@@ -479,15 +479,20 @@ def test_extraction_turns_off_haiku_thinking_and_raises_its_output_budget_on_the
     assert payloads[0]["max_tokens"] == budget
 
 
-@pytest.mark.parametrize("finishes, result", [(["length", "stop"], "complete graph"), (["length", "length"], None)])
-def test_a_graph_build_asks_once_more_when_an_extraction_is_cut_off(monkeypatch, tmp_path, finishes, result):
+@pytest.mark.parametrize("finishes, cut_off, result", [
+    (["length", "stop"], "first record\nsecond rec", "complete graph"),
+    (["length", "length"], "first record\nsecond rec", "first record"),
+    (["length", "length"], "first rec", None),
+])
+def test_a_graph_build_asks_once_more_when_an_extraction_is_cut_off_then_keeps_its_complete_lines(
+        monkeypatch, tmp_path, finishes, cut_off, result):
     calls, waits = [], []
 
     async def post(self, url, **kwargs):
         calls.append(url)
         finish = finishes[len(calls) - 1]
         return httpx.Response(200, request=httpx.Request("POST", url), json={"choices": [
-            {"finish_reason": finish, "message": {"content": "complete graph" if finish == "stop" else "partial graph"}}]})
+            {"finish_reason": finish, "message": {"content": "complete graph" if finish == "stop" else cut_off}}]})
 
     async def sleep(delay):
         waits.append(delay)
@@ -503,6 +508,8 @@ def test_a_graph_build_asks_once_more_when_an_extraction_is_cut_off(monkeypatch,
         with pytest.raises(RuntimeError, match="empty or truncated"):
             asyncio.run(model.extract("synthetic input"))
     assert (len(calls), waits, model.failed) == (2, [5], result is None)
+    rows = [json.loads(line) for line in (tmp_path / "receipts").read_text().splitlines()]
+    assert rows[-1].get("cut_off_reply_used", False) is (result == "first record")
 
 
 @pytest.mark.parametrize("replies, result", [(["timeout", "stop"], "complete graph"), (["timeout", "timeout"], None)])
