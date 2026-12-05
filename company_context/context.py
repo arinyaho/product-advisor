@@ -32,6 +32,7 @@ CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
     "end_turn", "max_tokens", "stop_sequence", "tool_use", "safety",
     "internal_server_error", "server_error", "overloaded_error",
 }
+CHAT_TIMEOUTS = {"ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout"}
 CHUNK_CHARACTERS = 1600
 PROGRESS_SECONDS = 3
 MAX_SNAPSHOT_RECORDS = 100_000
@@ -226,6 +227,16 @@ def host(url):
     return (urlsplit(url).hostname or "").rstrip(".")
 
 
+def extraction_options(config):
+    model = config["chat_model"]
+    # Adaptive thinking can exhaust the completion budget before extraction is complete.
+    if config.get("external_provider") == "openrouter" and model == "anthropic/claude-haiku-5.5":
+        return {"max_tokens": 16384, "reasoning": {"enabled": False}}
+    if host(config.get("chat_url", "")) == "api.anthropic.com" and model == "claude-haiku-5-5":
+        return {"max_tokens": 16384, "thinking": {"type": "disabled"}}
+    return {"max_tokens": 8192}
+
+
 def is_openrouter(url):
     return host(url) == "openrouter.ai"
 
@@ -264,7 +275,7 @@ class Models:
         if type(config.get("dimensions")) is not int or not 1 <= config["dimensions"] <= 16384:
             raise ValueError("Set the actual embedding model dimension")
         if config.get("require_price_ceiling"):
-            self.price_reservation("chat", {"model": config["chat_model"], "messages": [{"role": "user", "content": ""}], "max_tokens": 8192})
+            self.price_reservation("chat", {"model": config["chat_model"], "messages": [{"role": "user", "content": ""}], "max_tokens": extraction_options(config)["max_tokens"]})
             self.price_reservation("embedding", {"model": config["embedding_model"], "input": [""]})
         self.calls, self.max_calls, self.failed = 0, max_calls, False
         self.authorize = authorize
@@ -311,7 +322,7 @@ class Models:
                 and row.get("endpoint") == "/embeddings" and row.get("http_status") == 429
             ) or (
                 row["status"] == "chat_retry_cost_reserved" and row.get("endpoint") == "/chat/completions"
-                and row.get("http_status") == 200 and retryable_chat_reply(row)
+                and (row.get("http_status") == 200 and retryable_chat_reply(row) or row.get("error_type") in CHAT_TIMEOUTS)
             )
         }
         for call, row in latest.items():
@@ -536,6 +547,9 @@ class Models:
             raise
         except Exception as error:
             receipt["error_type"] = type(error).__name__
+            if kind == "chat" and backoff is not None and receipt["error_type"] in CHAT_TIMEOUTS:
+                receipt["status"] = "chat_retry_cost_reserved"
+                return None, backoff
             if kind == "embedding":
                 recovered = await self.recover_embedding(error, endpoint, payload)
                 if recovered is not None:
@@ -549,12 +563,7 @@ class Models:
     async def extract(self, prompt, system_prompt=None, history_messages=None, **kwargs):
         messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + (history_messages or []) + [{"role": "user", "content": prompt}]
         model = self.config["chat_model"]
-        payload = {"model": model, "messages": messages, "max_tokens": 8192}
-        # Adaptive thinking can exhaust the completion budget before extraction is complete.
-        if self.config.get("external_provider") == "openrouter" and model == "anthropic/claude-haiku-5.5":
-            payload["reasoning"] = {"enabled": False}
-        elif host(self.config["chat_url"]) == "api.anthropic.com" and model == "claude-haiku-5-5":
-            payload["thinking"] = {"type": "disabled"}
+        payload = {"model": model, "messages": messages, **extraction_options(self.config)}
         return await self.request("chat", "/chat/completions", payload)
 
     async def embed(self, texts):
