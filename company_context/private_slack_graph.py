@@ -62,7 +62,7 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
             self.model_failed.set()
 
     async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None):
-        if not self.ingestion or not context.is_openrouter(self.config[kind + "_url"]):
+        if not self.ingestion:
             return await super()._request_once(kind, endpoint, payload, backoff, fallback)
         loop = asyncio.get_running_loop()
         for attempt in range(CHAT_RATE_LIMIT_RETRIES + 1):
@@ -481,7 +481,7 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
     parser.add_argument("--model-settings-root")
-    parser.add_argument("--parallelism", type=int, choices=range(1, 5), default=1)
+    parser.add_argument("--parallelism", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--workspace-sources", action="store_true")
     parser.add_argument("command", choices=("build", "build-batch", "search", "profile"))
     return parser.parse_args()

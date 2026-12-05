@@ -477,7 +477,7 @@ class Models:
                             diagnostics["provider_code_present"] = True
                     if diagnostics:
                         receipt["failure_metadata"] = diagnostics
-                    if kind == "chat" and response.status_code == 429 and chat_rate_limit:
+                    if kind == "chat" and response.status_code in (429, 529) and chat_rate_limit:
                         delay = chat_rate_limit(response.headers)
                         if delay is not None:
                             receipt["status"] = "chat_retry_cost_reserved"
@@ -590,7 +590,10 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
         working_dir=str(directory), workspace=workspace or "company-" + digest(str(Path(directory).resolve()))[:20],
         embedding_func=EmbeddingFunc(embedding_dim=models.config["dimensions"], max_token_size=8192, model_name=models.config["embedding_model"], func=embed),
         llm_model_func=extract, llm_model_name=models.config["chat_model"],
-        llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else parallelism, max_parallel_insert=parallelism,
+        # ponytail: an unpaced embedding 429 is not waited out, so embeddings stay at the four concurrent calls
+        # production has run without one; give them the chat retry before raising this.
+        llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else min(parallelism, 4),
+        max_parallel_insert=parallelism,
         **options,
         default_embedding_timeout=embedding_timeout,
         enable_llm_cache=building, enable_llm_cache_for_entity_extract=building,
