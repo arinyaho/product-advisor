@@ -819,3 +819,32 @@ def test_blank_openrouter_key_is_rejected_by_the_profile(tmp_path):
     graph.private_textbooks.write(root / "settings.json", settings)
     with pytest.raises(graph.ModelSettingsFailure):
         graph.configured_profile(root)
+
+
+@pytest.mark.parametrize("finishes, calls_made", [(["length", "stop"], 2), (["length", "length"], 2)])
+def test_an_openrouter_graph_build_asks_once_more_after_five_seconds_when_an_extraction_is_cut_off(finishes, calls_made):
+    models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT, "external_provider": "openrouter"},
+                                    ingestion=True)
+    calls, waits = [], []
+
+    async def post(url, json, headers):
+        finish = finishes[len(calls)]
+        calls.append(url)
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"choices": [
+            {"finish_reason": finish, "message": {"content": "complete graph" if finish == "stop" else "partial graph"}}]})
+
+    async def sleep(delay):
+        waits.append(delay)
+
+    async def run():
+        client = AsyncMock()
+        client.__aenter__.return_value = SimpleNamespace(post=post)
+        with patch.object(graph.context.httpx, "AsyncClient", return_value=client), \
+                patch.object(graph.context.asyncio, "sleep", sleep):
+            try:
+                return await models.extract("synthetic input")
+            except RuntimeError:
+                return None
+
+    result = asyncio.run(run())
+    assert (result, len(calls), waits) == ("complete graph" if finishes[-1] == "stop" else None, calls_made, [5])
