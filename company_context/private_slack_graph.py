@@ -318,8 +318,9 @@ def recency(row):
 def plan_batch(records, old_records):
     """Split the requested records over the previous generation into this batch's records.
 
-    A record equal to its previous version apart from its capture time keeps that version. New and changed
-    records are built newest first, BATCH_SIZE at a time; a changed record outside this batch keeps its
+    A record equal to its previous version apart from its capture time keeps that version. Changed records
+    are built before new ones, so an edit or a redaction replaces its published text in the first batch, and
+    each group goes newest first, BATCH_SIZE records at a time. A changed record outside this batch keeps its
     previous version, because the engine withdraws every previous record missing from a build, and a new one
     waits for a later batch.
     """
@@ -331,6 +332,7 @@ def plan_batch(records, old_records):
         else:
             pending.append(row)
     pending.sort(key=recency, reverse=True)
+    pending.sort(key=lambda row: row["source_id"] not in old_records)
     batch, later = pending[:BATCH_SIZE], pending[BATCH_SIZE:]
     retained = [old_records[row["source_id"]] for row in later if row["source_id"] in old_records]
     return unchanged, batch, retained, len(later)
@@ -339,26 +341,42 @@ def plan_batch(records, old_records):
 async def build_batch(root, request, *, profile=None, parallelism=1, workspace_sources=False):
     require_profile(request, profile)
     source = snapshot(request, workspace_sources=workspace_sources)
-    previous, old_records = None, {}
+    previous = prior = None
     if "previous" in request:
         previous, prior = previous_index(root, request["previous"], source["principal"])
         previous_profile = json.loads((previous.parent / "ready.json").read_text()).get("profile_id")
         if previous_profile != (profile[0] if profile else None):
             raise ModelSettingsFailure("graph_model_profile_changed")
-        old_records = {row["source_id"]: row for row in prior["records"]}
-    unchanged, batch, retained, remaining = plan_batch(source["records"], old_records)
-    indexed = unchanged + batch
-    (root / "build-progress.json").write_text(json.dumps({
-        "processed_count": len(unchanged), "batch_total": len(indexed),
-        "retained_count": len(retained), "total_count": len(source["records"])}))
-    source["records"] = indexed + retained
-    summary = await build_generation(root, request["revision"], source, previous=previous, profile=profile,
-                                     parallelism=parallelism)
-    return {**summary, "indexed": [row["source_id"] for row in indexed],
-            "retained": [row["source_id"] for row in retained], "remaining": remaining}
+    plan = {}
+    progress = root / "build-progress.json"
+
+    def choose(models):
+        """Plan over the previous generation only when context.build will reuse it with these models."""
+        old_records = {row["source_id"]: row for row in prior["records"]} if previous else {}
+        split = plan_batch(source["records"], old_records)
+        payload = {**source, "records": [*split[0], *split[1], *split[2]]}
+        config = json.loads((previous / "ready.json").read_text()).get("config") if previous else None
+        if old_records and config != context.index_config(models, context.Corpus(payload)):
+            old_records = {}
+            split = plan_batch(source["records"], old_records)
+            payload = {**source, "records": [*split[1], *split[2]]}
+        unchanged, batch, retained, remaining = split
+        plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining)
+        progress.write_text(json.dumps({
+            "processed_count": len(unchanged), "batch_total": len(unchanged) + len(batch),
+            "retained_count": len(retained), "total_count": len(source["records"])}))
+        return payload, previous if old_records else None
+
+    try:
+        summary = await build_generation(root, request["revision"], source, profile=profile,
+                                         parallelism=parallelism, plan=choose)
+    finally:
+        progress.unlink(missing_ok=True)
+    return {**summary, "indexed": [row["source_id"] for row in plan["indexed"]],
+            "retained": [row["source_id"] for row in plan["retained"]], "remaining": plan["remaining"]}
 
 
-async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1):
+async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1, plan=None):
     index = root / "index"
     if index.exists() or (root / "ready.json").exists():
         raise ValueError("Candidate already exists")
@@ -376,6 +394,8 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         except (OSError, ValueError):
             raise ModelSettingsFailure() from None
         models = ConfiguredModels(config, max_calls=100000, budget=100000, ingestion=True)
+        if plan is not None:
+            source, previous = plan(models)
         await context.build(source, index, models, previous=previous, parallelism=parallelism)
         corpus, rag = await context.open_index(index, ConfiguredModels(config))
         try:
