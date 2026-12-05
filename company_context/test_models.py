@@ -462,7 +462,7 @@ def test_model_client_never_follows_redirects_or_reads_proxy_env(monkeypatch):
 
 @pytest.mark.parametrize("model, thinking, budget", [
     ("claude-haiku-5-5", {"type": "disabled"}, 16384), ("claude-opus-5-5", None, 8192)])
-def test_extraction_turns_off_haiku_thinking_and_doubles_its_output_budget_on_the_anthropic_api(
+def test_extraction_turns_off_haiku_thinking_and_raises_its_output_budget_on_the_anthropic_api(
         monkeypatch, model, thinking, budget):
     payloads = []
 
