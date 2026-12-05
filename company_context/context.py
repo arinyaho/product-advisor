@@ -588,6 +588,14 @@ async def close_engine(rag):
     await rag.finalize_storages()
 
 
+def reusable(ready, prior, models):
+    """Compares against the configuration of the index's own records: the incoming snapshot may add records whose chunking changes the configuration."""
+    try:
+        return ready.get("config") == index_config(models, Corpus(prior))
+    except ValueError:
+        return False
+
+
 def index_config(models, corpus=None):
     config = {"engine": ENGINE_VERSION, "prompts_sha256": digest({k: v for k, v in PROMPTS.items() if isinstance(v, (str, list))}), "chunk_characters": CHUNK_CHARACTERS, "models": {k: models.config[k] for k in ("chat_model", "embedding_model", "dimensions")}}
     if corpus and any(r.get("chunking") == "slack-messages-v1" for r in corpus.records.values()):
@@ -688,7 +696,7 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         ready = json.loads((previous / "ready.json").read_text())
         if prior["principal"] != corpus.principal or ready["snapshot"] != digest(prior):
             raise ValueError("Incremental builds require the same reader and a matching snapshot")
-        if ready["config"] == index_config(models, corpus):
+        if reusable(ready, prior, models):
             pipeline_documents.update(ready.get("pipeline_documents", []))
             old = Corpus(prior, pipeline_documents)
             shutil.copytree(previous / "index", directory / "index")

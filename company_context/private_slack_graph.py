@@ -5,6 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
+from types import SimpleNamespace
 import os
 from pathlib import Path
 from random import uniform
@@ -25,6 +26,7 @@ NOTION_LINK = re.compile(r"https://www\.notion\.so/([a-f0-9]{32}|[a-f0-9]{8}(?:-
 PROVIDER_CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 CHAT_RATE_LIMIT_RETRIES = 2
 MAX_CHAT_RATE_LIMIT_WAIT = 30
+BATCH_SIZE = 100
 
 
 class FailureDiagnostics:
@@ -149,6 +151,12 @@ def approved_model_fields(values):
         raise ModelSettingsFailure() from None
 
 
+def profile_id(fields, revision):
+    """Identify the models and the engine's index configuration; an engine that indexes differently needs new generations."""
+    index = context.index_config(SimpleNamespace(config=fields))
+    return context.digest({"models": fields, "settings_revision": revision, "index": index})
+
+
 def configured_profile(settings_root):
     try:
         path = Path(settings_root)
@@ -179,7 +187,7 @@ def configured_profile(settings_root):
                     raise ModelSettingsFailure()
                 if key:
                     keys[role + "_key"] = key
-        return context.digest({"models": fields, "settings_revision": revision}), {**fields, **keys}, revision
+        return profile_id(fields, revision), {**fields, **keys}, revision
     except ModelSettingsFailure:
         raise
     except (AttributeError, OSError, TypeError, ValueError):
@@ -200,7 +208,7 @@ def frozen_model(root, ready):
         private_path(path, stat.S_ISREG)
         config = json.loads(path.read_text())
         fields = approved_model_fields(config)
-        if context.digest({"models": fields, "settings_revision": config["settings_revision"]}) != field:
+        if profile_id(fields, config["settings_revision"]) != field:
             raise ModelSettingsFailure()
         for role in private_textbooks.MODEL_ROLES:
             key = role + "_key_file"
@@ -307,27 +315,61 @@ def previous_index(root, value, principal=SLACK_PRINCIPAL):
         raise ValueError("Previous Slack graph is incomplete") from failure
 
 
+def recency(row):
+    value = row.get("occurred_at") or row.get("updated_at")
+    return context.timestamp(value) if value else datetime.min.replace(tzinfo=timezone.utc)
+
+
+def plan_batch(records, old_records):
+    """A changed record outside this batch keeps its previous version only when its text and link are unchanged, so an edit or a redaction never republishes the earlier text."""
+    unchanged, pending = [], []
+    for row in records:
+        old = old_records.get(row["source_id"])
+        if old and old == {**row, "collected_at": old["collected_at"]}:
+            unchanged.append(old)
+        else:
+            pending.append(row)
+    pending.sort(key=recency, reverse=True)
+    pending.sort(key=lambda row: row["source_id"] not in old_records)
+    batch, later = pending[:BATCH_SIZE], pending[BATCH_SIZE:]
+    retained = [old_records[row["source_id"]] for row in later if row["source_id"] in old_records
+                and (old_records[row["source_id"]]["text"], old_records[row["source_id"]]["url"]) == (row["text"], row["url"])]
+    return unchanged, batch, retained, len(later)
+
+
 async def build_batch(root, request, *, profile=None, parallelism=1, workspace_sources=False):
     require_profile(request, profile)
     source = snapshot(request, workspace_sources=workspace_sources)
-    previous = None
+    previous = prior = None
     if "previous" in request:
         previous, prior = previous_index(root, request["previous"], source["principal"])
         previous_profile = json.loads((previous.parent / "ready.json").read_text()).get("profile_id")
         if previous_profile != (profile[0] if profile else None):
             raise ModelSettingsFailure("graph_model_profile_changed")
-        old_records = {row["source_id"]: row for row in prior["records"]}
-        stable = []
-        for row in source["records"]:
-            old = old_records.get(row["source_id"])
-            # A new capture timestamp alone should not invalidate an existing document.
-            stable.append(old if old and old == {**row, "collected_at": old["collected_at"]} else row)
-        source["records"] = stable
-    return await build_generation(root, request["revision"], source, previous=previous, profile=profile,
-                                  parallelism=parallelism)
+    plan = {}
+    progress = root / "build-progress.json"
+
+    def choose(models):
+        """Plan over the previous generation only when context.build will reuse it with these models."""
+        reuse = previous is not None and context.reusable(json.loads((previous / "ready.json").read_text()), prior, models)
+        old_records = {row["source_id"]: row for row in prior["records"]} if reuse else {}
+        unchanged, batch, retained, remaining = plan_batch(source["records"], old_records)
+        plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining)
+        progress.write_text(json.dumps({
+            "processed_count": len(unchanged), "batch_total": len(unchanged) + len(batch),
+            "retained_count": len(retained), "total_count": len(source["records"])}))
+        return {**source, "records": unchanged + batch + retained}, previous if reuse else None
+
+    try:
+        summary = await build_generation(root, request["revision"], source, profile=profile,
+                                         parallelism=parallelism, plan=choose)
+    finally:
+        progress.unlink(missing_ok=True)
+    return {**summary, "indexed": [row["source_id"] for row in plan["indexed"]],
+            "retained": [row["source_id"] for row in plan["retained"]], "remaining": plan["remaining"]}
 
 
-async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1):
+async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1, plan=None):
     index = root / "index"
     if index.exists() or (root / "ready.json").exists():
         raise ValueError("Candidate already exists")
@@ -345,6 +387,8 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         except (OSError, ValueError):
             raise ModelSettingsFailure() from None
         models = ConfiguredModels(config, max_calls=100000, budget=100000, ingestion=True)
+        if plan is not None:
+            source, previous = plan(models)
         await context.build(source, index, models, previous=previous, parallelism=parallelism)
         corpus, rag = await context.open_index(index, ConfiguredModels(config))
         try:
