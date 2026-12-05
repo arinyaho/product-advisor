@@ -861,3 +861,27 @@ def test_a_graph_build_waits_out_a_chat_rate_limit_or_overload_from_any_provider
     with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
         assert asyncio.run(models.extract("Synthetic prompt")) == "synthetic result"
     assert len(requests) == 2 and not models.failed
+
+
+def test_requests_waiting_on_a_cooldown_resume_spread_out(monkeypatch):
+    models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
+    spreads = iter([0, .3, .6])
+    monkeypatch.setattr(graph, "uniform", lambda low, high: next(spreads))
+    sent = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        async def post(url, json, headers):
+            sent.append(loop.time())
+            return httpx.Response(200, request=httpx.Request("POST", url), json={
+                "choices": [{"finish_reason": "stop", "message": {"content": "synthetic result"}}]})
+
+        client = AsyncMock()
+        client.__aenter__.return_value = SimpleNamespace(post=post)
+        models.cooldown_until = loop.time() + .2
+        with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+            await asyncio.gather(*(models.extract("Synthetic prompt") for _ in range(3)))
+
+    asyncio.run(run())
+    assert max(sent) - min(sent) >= .5
