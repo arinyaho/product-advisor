@@ -536,5 +536,6 @@ def test_a_two_character_korean_query_is_searched():
     from company_context.context import search
     result = asyncio.run(search(SimpleNamespace(version="v", records=[]), None, "코다"))
     assert result["results"] == []
-    with pytest.raises(ValueError):
-        asyncio.run(search(SimpleNamespace(version="v", records=[]), None, " 코 "))
+    for short in (" 코 ", "AI"):
+        with pytest.raises(ValueError):
+            asyncio.run(search(SimpleNamespace(version="v", records=[]), None, short))

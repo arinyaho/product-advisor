@@ -156,7 +156,7 @@ def published_generation(path, rows, profile, principal="private-slack-owner", c
     workspace = index / "index" / "company-context"
     workspace.mkdir(mode=0o700, parents=True)
     (path / "ready.json").write_text(json.dumps({"profile_id": profile[0]}))
-    prior = {"principal": principal, "records": rows}
+    prior = {"principal": principal, "records": rows, "extraction_profile": graph.EXTRACTION_PROFILE}
     if config is None:
         config = graph.context.index_config(SimpleNamespace(config=profile[1]), graph.context.Corpus(prior))
     (index / "ready.json").write_text(json.dumps({"snapshot": graph.context.digest(prior), "config": config}))
@@ -920,10 +920,28 @@ def test_bizmap_graphs_extract_in_korean_with_business_entity_types(monkeypatch,
     models = SimpleNamespace(config={"chat_model": "chat", "embedding_model": "embedding", "dimensions": 2})
     bizmap = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [record()]}))
     other = graph.context.Corpus({"principal": "reader", "records": []})
-    built = graph.context.engine(tmp_path, models, building=True, extraction=bizmap.extraction)
+    built = graph.context.engine(tmp_path, models, building=True, extraction_profile=bizmap.extraction_profile)
     assert built["addon_params"]["language"] == "Korean"
     assert "Requirement" in built["addon_params"]["entity_types_guidance"]
-    assert "addon_params" not in graph.context.engine(tmp_path, models, building=True, extraction=other.extraction)
-    assert graph.context.index_config(models, bizmap)["extraction"] == built["addon_params"]
-    assert "extraction" not in graph.context.index_config(models, other)
-    assert graph.context.index_config(models, extraction="business")["extraction"] == built["addon_params"]
+    assert "addon_params" not in graph.context.engine(tmp_path, models, building=True, extraction_profile=other.extraction_profile)
+    assert graph.context.index_config(models, bizmap)["extraction_profile"] == built["addon_params"]
+    assert "extraction_profile" not in graph.context.index_config(models, other)
+    assert graph.context.index_config(models, extraction_profile="business")["extraction_profile"] == built["addon_params"]
+
+
+def test_a_build_counts_the_cut_off_replies_it_used():
+    models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
+    for call, flag in enumerate((True, False, True)):
+        models.record_receipt({"call": call, "status": "completed"} | ({"cut_off_reply_used": True} if flag else {}))
+    assert models.cut_off_replies == 2
+
+
+def test_an_index_extracted_under_another_profile_is_not_reused():
+    models = SimpleNamespace(config={"chat_model": "chat", "embedding_model": "embedding", "dimensions": 2})
+    prior = {"principal": "reader", "records": []}
+    ready = {"config": graph.context.index_config(models, graph.context.Corpus(prior))}
+    assert graph.context.reusable(ready, prior, models, None)
+    assert not graph.context.reusable(ready, prior, models, graph.EXTRACTION_PROFILE)
+    for invalid in ([], {}):
+        with pytest.raises(ValueError):
+            graph.context.Corpus({**prior, "extraction_profile": invalid})

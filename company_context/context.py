@@ -19,7 +19,8 @@ import httpx
 from lightrag import LightRAG, QueryParam
 from lightrag.kg.shared_storage import commit_manual_retry_request, get_namespace_data, get_namespace_lock, get_pipeline_ingress
 from lightrag.prompt import PROMPTS
-from lightrag.utils import EmbeddingFunc, sanitize_text_for_encoding
+from lightrag.query_validation import meets_min_rag_query_weight
+from lightrag.utils import EmbeddingFunc, TruncatedResponse, sanitize_text_for_encoding
 from lightrag.utils_pipeline import make_custom_chunk_id
 import numpy as np
 
@@ -109,7 +110,9 @@ EXTRACTION_PROFILES = {"business": {"language": "Korean", "entity_types_guidance
 - Product: Products, solutions and services, the company's own or a third party's
 - Technology: Technical methods, algorithms and standards
 - Event: Meetings, reviews, contract signings, deadlines and other dated occurrences
-- Document: Named documents such as proposals, contracts, specifications and minutes"""}}
+- Document: Named documents such as proposals, contracts, specifications and minutes
+
+Write each type name exactly as listed, in English."""}}
 
 
 class Corpus:
@@ -123,8 +126,8 @@ class Corpus:
             raise ValueError(f"Snapshot exceeds the {MAX_SNAPSHOT_CHARACTERS:,} character memory bound")
         self.snapshot = snapshot
         self.principal = snapshot["principal"]
-        self.extraction = snapshot.get("extraction")
-        if self.extraction is not None and self.extraction not in EXTRACTION_PROFILES:
+        self.extraction_profile = snapshot.get("extraction_profile")
+        if self.extraction_profile not in (None, *EXTRACTION_PROFILES):
             raise ValueError("Unknown extraction profile")
         self.records, self.chunks, self.by_content = {}, {}, {}
         self.document_ids, self.native_chunks = {}, {}
@@ -559,7 +562,7 @@ class Models:
                             receipt.update(status="completed", cut_off_reply_used=True)
                             print(f"Model call {receipt['call']} was cut off; its complete lines were used",
                                   file=sys.stderr)
-                            return complete_lines, None
+                            return TruncatedResponse(complete_lines), None
                         raise ValueError(failure)
                 else:
                     output = self.embedding_array(result, payload["input"])
@@ -594,9 +597,9 @@ class Models:
         return await self.request("embedding", "/embeddings", {"model": self.config["embedding_model"], "input": texts})
 
 
-def engine(directory, models, *, building=False, workspace=None, parallelism=1, extraction=None, **options):
-    if extraction:
-        options["addon_params"] = EXTRACTION_PROFILES[extraction]
+def engine(directory, models, *, building=False, workspace=None, parallelism=1, extraction_profile=None, **options):
+    if extraction_profile:
+        options["addon_params"] = EXTRACTION_PROFILES[extraction_profile]
     paced_embedding = (building and getattr(models, "ingestion", False) and getattr(models, "authorize", None)
                        and models.config.get("external_provider") == "openrouter")
     embedding_timeout = MODEL_TIMEOUT_SECONDS
@@ -634,19 +637,20 @@ async def close_engine(rag):
     await rag.finalize_storages()
 
 
-def reusable(ready, prior, models):
+def reusable(ready, prior, models, extraction_profile):
     """Compares against the configuration of the index's own records: the incoming snapshot may add records whose chunking changes the configuration."""
     try:
-        return ready.get("config") == index_config(models, Corpus(prior))
+        old = Corpus(prior)
+        return old.extraction_profile == extraction_profile and ready.get("config") == index_config(models, old)
     except ValueError:
         return False
 
 
-def index_config(models, corpus=None, extraction=None):
+def index_config(models, corpus=None, extraction_profile=None):
     config = {"engine": ENGINE_VERSION, "prompts_sha256": digest({k: v for k, v in PROMPTS.items() if isinstance(v, (str, list))}), "chunk_characters": CHUNK_CHARACTERS, "models": {k: models.config[k] for k in ("chat_model", "embedding_model", "dimensions")}}
-    extraction = corpus.extraction if corpus else extraction
-    if extraction:
-        config["extraction"] = EXTRACTION_PROFILES[extraction]
+    extraction_profile = corpus.extraction_profile if corpus else extraction_profile
+    if extraction_profile:
+        config["extraction_profile"] = EXTRACTION_PROFILES[extraction_profile]
     if corpus and any(r.get("chunking") == "slack-messages-v1" for r in corpus.records.values()):
         config["slack_chunking"] = {"version": 1, "target_characters": 3200, "root_context_characters": 1600}
     return config
@@ -745,7 +749,7 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         ready = json.loads((previous / "ready.json").read_text())
         if prior["principal"] != corpus.principal or ready["snapshot"] != digest(prior):
             raise ValueError("Incremental builds require the same reader and a matching snapshot")
-        if reusable(ready, prior, models):
+        if reusable(ready, prior, models, corpus.extraction_profile):
             pipeline_documents.update(ready.get("pipeline_documents", []))
             old = Corpus(prior, pipeline_documents)
             shutil.copytree(previous / "index", directory / "index")
@@ -794,7 +798,7 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
     if pipeline_documents:
         corpus = Corpus(snapshot, pipeline_documents)
     rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism,
-                 extraction=corpus.extraction, **options)
+                 extraction_profile=corpus.extraction_profile, **options)
     await rag.initialize_storages()
     try:
         if old:
@@ -924,8 +928,9 @@ def graph_context(corpus, data, tokenizer, budget=6000):
 
 
 async def search(corpus, rag, query, mode="mix", k=5):
-    if mode not in ("mix", "naive") or type(k) is not int or not 1 <= k <= 20 or not 2 <= len(query.strip()) <= 8000:
-        raise ValueError("Use mode mix/naive, k 1..20 and a query of 2..8000 characters")
+    if (mode not in ("mix", "naive") or type(k) is not int or not 1 <= k <= 20 or len(query.strip()) > 8000
+            or not meets_min_rag_query_weight(query)):
+        raise ValueError("Use mode mix/naive, k 1..20 and a query of up to 8000 characters: at least 3, or 2 Korean, Chinese or Japanese")
     result = {"snapshot": corpus.version, "retrieval": {"requested_mode": mode, "actual_mode": None, "status": "unavailable", "fallback": False, "profile": "graph-source-context-v3"}, "evidence_status": "unavailable", "results": [], "graph": [], "graph_coverage": {"native_records": 0, "returned": 0, "omitted": 0, "untraceable": 0, "tokens": 0, "token_limit": 6000}}
     if not corpus.records:
         result["retrieval"].update(actual_mode=mode, status="ready")

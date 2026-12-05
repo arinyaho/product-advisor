@@ -1,4 +1,5 @@
 """Provider failures, billing bounds and explicit external processing authorization."""
+from lightrag.utils import is_truncated_response
 
 import asyncio
 import json
@@ -503,7 +504,9 @@ def test_a_graph_build_asks_once_more_when_an_extraction_is_cut_off_then_keeps_i
     del value["external_provider"]
     model = Models(value, receipts=tmp_path / "receipts", ingestion=True)
     if result:
-        assert asyncio.run(model.extract("synthetic input")) == result
+        output = asyncio.run(model.extract("synthetic input"))
+        assert output == result
+        assert is_truncated_response(output) is (result == "first record")
     else:
         with pytest.raises(RuntimeError, match="empty or truncated"):
             asyncio.run(model.extract("synthetic input"))
