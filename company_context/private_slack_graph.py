@@ -159,7 +159,7 @@ def approved_model_fields(values):
 
 def profile_id(fields, revision):
     """Identify the models and the engine's index configuration; an engine that indexes differently needs new generations."""
-    index = context.index_config(SimpleNamespace(config=fields))
+    index = context.index_config(SimpleNamespace(config=fields), extraction="business")
     return context.digest({"models": fields, "settings_revision": revision, "index": index})
 
 
@@ -281,7 +281,8 @@ def snapshot(request, *, workspace_sources=False):
     for row in records:
         if not source_is_approved(row, workspace_sources):
             raise ValueError("Invalid graph source")
-    result = {"principal": WORKSPACE_PRINCIPAL if workspace_sources else SLACK_PRINCIPAL, "records": records}
+    result = {"principal": WORKSPACE_PRINCIPAL if workspace_sources else SLACK_PRINCIPAL, "records": records,
+              "extraction": "business"}
     context.Corpus(result)
     return result
 

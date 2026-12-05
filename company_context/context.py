@@ -99,6 +99,19 @@ def validate_slack_source(source):
         raise ValueError("Slack private channels require the reader's confirmed membership")
 
 
+EXTRACTION_PROFILES = {"business": {"language": "Korean", "entity_types_guidance": """Classify each entity using one of the following types. If no type fits, use `Other`.
+
+- Project: A business engagement of the company, such as an R&D program, a commercial deal or a contracted task (사업, 과제, 과업)
+- Organization: Customers, partners, government agencies, institutions and teams, including the company's own departments
+- Person: Named individuals, with their role or affiliation when the text states it
+- Requirement: Something a customer, contract, program or regulation requires (요구사항, 규격, 조건)
+- Deliverable: Something the company has to produce or submit for a project (산출물, 보고서, 납품물)
+- Product: Products, solutions and services, the company's own or a third party's
+- Technology: Technical methods, algorithms and standards
+- Event: Meetings, reviews, contract signings, deadlines and other dated occurrences
+- Document: Named documents such as proposals, contracts, specifications and minutes"""}}
+
+
 class Corpus:
     def __init__(self, snapshot, pipeline_documents=()):
         if not isinstance(snapshot.get("principal"), str) or not snapshot["principal"].strip():
@@ -110,6 +123,9 @@ class Corpus:
             raise ValueError(f"Snapshot exceeds the {MAX_SNAPSHOT_CHARACTERS:,} character memory bound")
         self.snapshot = snapshot
         self.principal = snapshot["principal"]
+        self.extraction = snapshot.get("extraction")
+        if self.extraction is not None and self.extraction not in EXTRACTION_PROFILES:
+            raise ValueError("Unknown extraction profile")
         self.records, self.chunks, self.by_content = {}, {}, {}
         self.document_ids, self.native_chunks = {}, {}
         self.native_document_chunks = {}
@@ -537,13 +553,13 @@ class Models:
                             self.spend.cost += reserve - cost
                             receipt.update(status="chat_retry_cost_reserved", charged_or_estimated_usd=reserve)
                             return None, backoff
-                        complete = output.rpartition("\n")[0] if receipt["content_is_text"] else ""
+                        complete_lines = output.rpartition("\n")[0] if receipt["content_is_text"] else ""
                         if (self.ingestion and response.status_code == 200 and receipt["finish_reason"] == "length"
-                                and retryable_chat_reply(receipt) and complete.strip()):
+                                and retryable_chat_reply(receipt) and complete_lines.strip()):
                             receipt.update(status="completed", cut_off_reply_used=True)
-                            print(f"Model call {receipt['call']} was cut off again; its complete lines were used",
+                            print(f"Model call {receipt['call']} was cut off; its complete lines were used",
                                   file=sys.stderr)
-                            return complete, None
+                            return complete_lines, None
                         raise ValueError(failure)
                 else:
                     output = self.embedding_array(result, payload["input"])
@@ -578,7 +594,9 @@ class Models:
         return await self.request("embedding", "/embeddings", {"model": self.config["embedding_model"], "input": texts})
 
 
-def engine(directory, models, *, building=False, workspace=None, parallelism=1, **options):
+def engine(directory, models, *, building=False, workspace=None, parallelism=1, extraction=None, **options):
+    if extraction:
+        options["addon_params"] = EXTRACTION_PROFILES[extraction]
     paced_embedding = (building and getattr(models, "ingestion", False) and getattr(models, "authorize", None)
                        and models.config.get("external_provider") == "openrouter")
     embedding_timeout = MODEL_TIMEOUT_SECONDS
@@ -624,8 +642,11 @@ def reusable(ready, prior, models):
         return False
 
 
-def index_config(models, corpus=None):
+def index_config(models, corpus=None, extraction=None):
     config = {"engine": ENGINE_VERSION, "prompts_sha256": digest({k: v for k, v in PROMPTS.items() if isinstance(v, (str, list))}), "chunk_characters": CHUNK_CHARACTERS, "models": {k: models.config[k] for k in ("chat_model", "embedding_model", "dimensions")}}
+    extraction = corpus.extraction if corpus else extraction
+    if extraction:
+        config["extraction"] = EXTRACTION_PROFILES[extraction]
     if corpus and any(r.get("chunking") == "slack-messages-v1" for r in corpus.records.values()):
         config["slack_chunking"] = {"version": 1, "target_characters": 3200, "root_context_characters": 1600}
     return config
@@ -772,7 +793,8 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         options["chunking_func"] = chunking
     if pipeline_documents:
         corpus = Corpus(snapshot, pipeline_documents)
-    rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism, **options)
+    rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism,
+                 extraction=corpus.extraction, **options)
     await rag.initialize_storages()
     try:
         if old:

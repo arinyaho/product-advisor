@@ -913,3 +913,17 @@ def test_a_request_resuming_after_a_cooldown_honors_one_set_while_it_was_spread(
 
     asyncio.run(run())
     assert min(sent[1:]) >= 2
+
+
+def test_bizmap_graphs_extract_in_korean_with_business_entity_types(monkeypatch, tmp_path):
+    monkeypatch.setattr(graph.context, "LightRAG", lambda **options: options)
+    models = SimpleNamespace(config={"chat_model": "chat", "embedding_model": "embedding", "dimensions": 2})
+    bizmap = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [record()]}))
+    other = graph.context.Corpus({"principal": "reader", "records": []})
+    built = graph.context.engine(tmp_path, models, building=True, extraction=bizmap.extraction)
+    assert built["addon_params"]["language"] == "Korean"
+    assert "Requirement" in built["addon_params"]["entity_types_guidance"]
+    assert "addon_params" not in graph.context.engine(tmp_path, models, building=True, extraction=other.extraction)
+    assert graph.context.index_config(models, bizmap)["extraction"] == built["addon_params"]
+    assert "extraction" not in graph.context.index_config(models, other)
+    assert graph.context.index_config(models, extraction="business")["extraction"] == built["addon_params"]
