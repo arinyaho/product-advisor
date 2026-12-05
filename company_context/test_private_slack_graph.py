@@ -843,7 +843,8 @@ def test_a_graph_build_asks_once_more_after_five_seconds_when_an_extraction_is_c
     assert (result, len(calls), waits) == ("complete graph" if finishes[-1] == "stop" else None, calls_made, [5])
 
 
-def test_a_graph_build_waits_out_a_chat_rate_limit_from_any_provider():
+@pytest.mark.parametrize("status", [429, 529])
+def test_a_graph_build_waits_out_a_chat_rate_limit_or_overload_from_any_provider(status):
     models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT, "chat_url": "https://api.anthropic.com/v1",
                                      "chat_model": "claude-haiku-5-5"}, ingestion=True)
     requests = []
@@ -852,7 +853,7 @@ def test_a_graph_build_waits_out_a_chat_rate_limit_from_any_provider():
         requests.append(url)
         request = httpx.Request("POST", url)
         if len(requests) == 1:
-            return httpx.Response(429, headers={"Retry-After": "1"}, request=request, json={"error": {}})
+            return httpx.Response(status, headers={"Retry-After": "1"}, request=request, json={"error": {}})
         return httpx.Response(200, request=request, json={"choices": [{"finish_reason": "stop", "message": {"content": "synthetic result"}}]})
 
     client = AsyncMock()
