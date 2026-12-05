@@ -30,6 +30,9 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from company_context import context
 
+# A textbook build stops at 100,000 extraction calls, about 160 million characters of 1,600-character chunks.
+MAX_CATALOG_CHARACTERS = 100_000_000
+
 LIMIT = 20 * 1024 * 1024
 MAX_BOOK_CHARACTERS = 50_000_000
 RECORD_CHARACTERS = 1_900_000
@@ -764,7 +767,7 @@ def main():
                     if book['filename'].lower().endswith('.epub'):
                         book['epub_index_version'] = 1
             if (size['index_records'] + sum(book['index_records'] for book in books) > context.MAX_SNAPSHOT_RECORDS
-                    or size['index_characters'] + sum(book['index_characters'] for book in books) > context.MAX_SNAPSHOT_CHARACTERS):
+                    or size['index_characters'] + sum(book['index_characters'] for book in books) > MAX_CATALOG_CHARACTERS):
                 raise ValueError("Textbook catalog exceeds the index size limits")
             title = title.strip() or textbook_title(filename, data)
             book = {'id': identity, 'title': title, 'filename': filename, 'sha256': digest, **size}
