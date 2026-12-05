@@ -149,15 +149,17 @@ def test_build_failure_reports_only_failure_category_and_last_progress(tmp_path,
     assert not (tmp_path / "index").exists()
 
 
-def published_generation(path, rows, profile):
+def published_generation(path, rows, profile, principal="private-slack-owner", config=None):
     path.mkdir(mode=0o700)
     index = path / "index"
     index.mkdir(mode=0o700)
     workspace = index / "index" / "company-context"
     workspace.mkdir(mode=0o700, parents=True)
     (path / "ready.json").write_text(json.dumps({"profile_id": profile[0]}))
-    prior = {"principal": "private-slack-owner", "records": rows}
-    (index / "ready.json").write_text(json.dumps({"snapshot": graph.context.digest(prior)}))
+    prior = {"principal": principal, "records": rows}
+    if config is None:
+        config = graph.context.index_config(SimpleNamespace(config=profile[1]), graph.context.Corpus(prior))
+    (index / "ready.json").write_text(json.dumps({"snapshot": graph.context.digest(prior), "config": config}))
     (index / "snapshot.json").write_text(json.dumps(prior))
     return path
 
@@ -182,7 +184,103 @@ def test_batch_reuses_verified_generation_and_preserves_unchanged_record_identit
     assert build.await_args.args[0]["records"] == [original, edited, added]
     assert build.await_args.kwargs["previous"] == previous / "index"
     assert result["source_count"] == 3
-    assert json.loads((candidate / "ready.json").read_text()) == result
+    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2", "slack:3"], [], 0)
+    assert json.loads((candidate / "ready.json").read_text()) == {
+        key: value for key, value in result.items() if key not in ("indexed", "retained", "remaining")}
+
+
+def planned_batch(candidate, request, profile, workspace_sources=False):
+    candidate.mkdir(mode=0o700)
+    seen = {}
+
+    async def build(source, index, models, *, previous, parallelism):
+        seen.update(records=source["records"], previous=previous,
+                    progress=json.loads((candidate / "build-progress.json").read_text()))
+
+    graph_store = SimpleNamespace(get_all_nodes=AsyncMock(return_value=[]), get_all_edges=AsyncMock(return_value=[]))
+    corpus = SimpleNamespace(records=request["records"], chunks=[])
+    with patch.object(graph.context, "build", build), \
+            patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, SimpleNamespace(
+                chunk_entity_relation_graph=graph_store)))), \
+            patch.object(graph.context, "close_engine", new_callable=AsyncMock):
+        result = asyncio.run(graph.build_batch(candidate, request, profile=profile, workspace_sources=workspace_sources))
+    assert not (candidate / "build-progress.json").exists()
+    return seen, result
+
+
+def message(number, sent, text="A synthetic message"):
+    return {**record(), "source_id": f"slack:{number}", "url": f"https://example.slack.com/archives/C123/p12{number}",
+            "occurred_at": sent, "text": text}
+
+
+def test_batch_builds_changed_records_before_newer_new_ones_and_withdraws_later_text_changes_until_built(
+        tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    kept = message(1, "2024-01-01T00:00:00+00:00")
+    old = message(2, "2025-01-02T09:00:00+00:00")
+    older = message(5, "2023-01-01T00:00:00+00:00")
+    oldest = message(6, "2022-01-01T00:00:00+00:00", text="API key sk-live-secret")
+    previous = published_generation(tmp_path / "previous", [kept, old, older, oldest], profile)
+    changed = {**old, "text": "Changed body"}
+    renamed = {**older, "title": "Renamed channel"}
+    redacted = {**oldest, "text": "[removed]"}
+    newest = message(3, "2026-11-30T18:00:00+09:00")
+    undated = message(4, None)
+    seen, result = planned_batch(tmp_path / "candidate", {
+        "revision": "a" * 64, "previous": str(previous),
+        "records": [undated, kept, redacted, renamed, changed, newest]}, profile)
+    assert seen["records"] == [kept, changed, older]
+    assert seen["previous"] == previous / "index"
+    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2"], ["slack:5"], 4)
+    assert seen["progress"] == {"processed_count": 1, "batch_total": 2, "retained_count": 1, "total_count": 6}
+
+
+def test_a_first_batch_takes_the_newest_documents_by_their_last_modification(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 2)
+    older, newer = workspace_document("drive"), workspace_document("notion")
+    older["updated_at"], newer["updated_at"] = "2025-01-02T09:00:00Z", "2026-11-30T09:00:00.000Z"
+    slack = message(1, "2026-06-01T00:00:00+00:00")
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "records": [older, slack, newer]},
+                                 profile, workspace_sources=True)
+    assert seen["records"] == [newer, slack] and seen["previous"] is None
+    assert (result["retained"], result["remaining"]) == ([], 1)
+
+
+def chunked_message(number, sent):
+    row = message(number, sent)
+    return {**row, "chunking": "slack-messages-v1",
+            "message_spans": [{"ts": "1.0", "url": row["url"], "start": 0, "end": len(row["text"])}]}
+
+
+def test_batches_over_records_with_and_without_slack_chunking_finish(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    plain, chunked = message(1, "2026-01-01T00:00:00+00:00"), chunked_message(2, "2024-01-01T00:00:00+00:00")
+    request = {"revision": "a" * 64, "records": [plain, chunked]}
+    seen, first = planned_batch(tmp_path / "first", request, profile)
+    assert (seen["records"], first["remaining"]) == ([plain], 1)
+    previous = published_generation(tmp_path / "previous", [plain], profile)
+    seen, second = planned_batch(tmp_path / "second", {**request, "previous": str(previous)}, profile)
+    assert (seen["records"], seen["previous"], second["remaining"]) == ([plain, chunked], previous / "index", 0)
+
+
+def test_a_previous_generation_built_with_another_index_configuration_is_rebuilt_in_batches(
+        tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    kept, newer = message(1, "2024-01-01T00:00:00+00:00"), message(2, "2026-11-30T09:00:00+00:00")
+    previous = published_generation(tmp_path / "previous", [kept], profile, config={"engine": "an earlier release"})
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
+                                                          "records": [kept, newer]}, profile)
+    assert seen["records"] == [newer] and seen["previous"] is None
+    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:2"], [], 1)
+
+
+def test_a_batch_that_only_withdraws_records_builds_once(tmp_path, profile):
+    kept, withdrawn = message(1, "2024-01-01T00:00:00+00:00"), message(2, "2025-01-01T00:00:00+00:00")
+    previous = published_generation(tmp_path / "previous", [kept, withdrawn], profile)
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
+                                                          "records": [kept]}, profile)
+    assert seen["records"] == [kept]
+    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1"], [], 0)
 
 
 @pytest.mark.parametrize("kind", ("relative", "self", "outside", "symlink", "unready", "tampered", "public"))
@@ -280,6 +378,15 @@ def test_graph_uses_external_endpoint_without_a_flag(tmp_path):
     assert "--permit-external-models" not in help_text
 
 
+def test_profile_changes_with_the_engine_index_configuration(tmp_path, monkeypatch):
+    root = tmp_path / "settings"
+    root.mkdir(mode=0o700)
+    graph.private_textbooks.write(root / "settings.json", SETTINGS)
+    before = graph.configured_profile(root)
+    monkeypatch.setattr(graph.context, "ENGINE_VERSION", "another-engine")
+    assert graph.configured_profile(root)[0] != before[0]
+
+
 def test_build_pins_profile_and_search_uses_frozen_models(tmp_path):
     settings_root, candidate = tmp_path / "settings", tmp_path / "candidate"
     settings_root.mkdir(mode=0o700)
@@ -318,7 +425,7 @@ def test_frozen_search_profile_retains_embedding_backup_without_retaining_chat_k
     openrouter, local = graph.private_textbooks.OPENROUTER, LOCAL
     config = {**graph.private_textbooks.OPENROUTER_DEFAULT, "dimensions": 2, "embedding_backup_url": local}
     fields = graph.approved_model_fields(config)
-    profile = graph.context.digest({"models": fields, "settings_revision": "test"})
+    profile = graph.profile_id(fields, "test")
     credentials = tmp_path / "model-credentials"
     credentials.mkdir(mode=0o700)
     key = credentials / "embedding.key"
