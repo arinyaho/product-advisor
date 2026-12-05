@@ -503,3 +503,30 @@ def test_a_graph_build_asks_once_more_when_an_extraction_is_cut_off(monkeypatch,
         with pytest.raises(RuntimeError, match="empty or truncated"):
             asyncio.run(model.extract("synthetic input"))
     assert (len(calls), waits, model.failed) == (2, [5], result is None)
+
+
+@pytest.mark.parametrize("replies, result", [(["timeout", "stop"], "complete graph"), (["timeout", "timeout"], None)])
+def test_a_graph_build_asks_once_more_when_an_extraction_times_out(monkeypatch, tmp_path, replies, result):
+    calls, waits = [], []
+
+    async def post(self, url, **kwargs):
+        calls.append(url)
+        if replies[len(calls) - 1] == "timeout":
+            raise httpx.ReadTimeout("synthetic", request=httpx.Request("POST", url))
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"choices": [
+            {"finish_reason": "stop", "message": {"content": "complete graph"}}]})
+
+    async def sleep(delay):
+        waits.append(delay)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    value = {**config(), "chat_url": "https://api.anthropic.com/v1", "chat_model": "claude-haiku-5-5"}
+    del value["external_provider"]
+    model = Models(value, receipts=tmp_path / "receipts", ingestion=True)
+    if result:
+        assert asyncio.run(model.extract("synthetic input")) == result
+    else:
+        with pytest.raises(RuntimeError):
+            asyncio.run(model.extract("synthetic input"))
+    assert (len(calls), waits, model.failed) == (2, [5], result is None)

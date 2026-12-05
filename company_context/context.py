@@ -32,6 +32,7 @@ CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
     "end_turn", "max_tokens", "stop_sequence", "tool_use", "safety",
     "internal_server_error", "server_error", "overloaded_error",
 }
+CHAT_TIMEOUTS = {"ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout"}
 CHUNK_CHARACTERS = 1600
 PROGRESS_SECONDS = 3
 MAX_SNAPSHOT_RECORDS = 100_000
@@ -321,7 +322,7 @@ class Models:
                 and row.get("endpoint") == "/embeddings" and row.get("http_status") == 429
             ) or (
                 row["status"] == "chat_retry_cost_reserved" and row.get("endpoint") == "/chat/completions"
-                and row.get("http_status") == 200 and retryable_chat_reply(row)
+                and (row.get("http_status") == 200 and retryable_chat_reply(row) or row.get("error_type") in CHAT_TIMEOUTS)
             )
         }
         for call, row in latest.items():
@@ -546,6 +547,9 @@ class Models:
             raise
         except Exception as error:
             receipt["error_type"] = type(error).__name__
+            if kind == "chat" and backoff is not None and receipt["error_type"] in CHAT_TIMEOUTS:
+                receipt["status"] = "chat_retry_cost_reserved"
+                return None, backoff
             if kind == "embedding":
                 recovered = await self.recover_embedding(error, endpoint, payload)
                 if recovered is not None:
