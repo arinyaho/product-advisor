@@ -885,3 +885,31 @@ def test_requests_waiting_on_a_cooldown_resume_spread_out(monkeypatch):
 
     asyncio.run(run())
     assert max(sent) - min(sent) >= .5
+
+
+def test_a_request_resuming_after_a_cooldown_honors_one_set_while_it_was_spread(monkeypatch):
+    models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
+    spreads = iter([0, .5, 1])
+    monkeypatch.setattr(graph, "uniform", lambda low, high: next(spreads, 0))
+    sent = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+
+        async def post(url, json, headers):
+            sent.append(loop.time() - start)
+            request = httpx.Request("POST", url)
+            if len(sent) == 1:
+                return httpx.Response(429, headers={"Retry-After": "2"}, request=request, json={"error": {}})
+            return httpx.Response(200, request=request, json={
+                "choices": [{"finish_reason": "stop", "message": {"content": "synthetic result"}}]})
+
+        client = AsyncMock()
+        client.__aenter__.return_value = SimpleNamespace(post=post)
+        models.cooldown_until = loop.time() + .1
+        with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+            await asyncio.gather(*(models.extract("Synthetic prompt") for _ in range(3)))
+
+    asyncio.run(run())
+    assert min(sent[1:]) >= 2

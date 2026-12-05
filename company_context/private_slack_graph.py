@@ -67,16 +67,11 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
             return await super()._request_once(kind, endpoint, payload, backoff, fallback)
         loop = asyncio.get_running_loop()
         for attempt in range(CHAT_RATE_LIMIT_RETRIES + 1):
-            waited = False
             while (remaining := self.cooldown_until - loop.time()) > 0 and not self.failed:
-                waited = True
                 try:
                     await asyncio.wait_for(self.model_failed.wait(), remaining)
                 except TimeoutError:
-                    continue
-            if waited and not self.failed:
-                # Requests released together after a rate limit would arrive as one burst and be limited again.
-                await asyncio.sleep(uniform(0, COOLDOWN_RELEASE_SPREAD))
+                    await asyncio.sleep(uniform(0, COOLDOWN_RELEASE_SPREAD))
             retry = self.chat_rate_limit if kind == "chat" and attempt < CHAT_RATE_LIMIT_RETRIES else None
             limited = False
 
