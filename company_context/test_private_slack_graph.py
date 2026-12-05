@@ -182,7 +182,39 @@ def test_batch_reuses_verified_generation_and_preserves_unchanged_record_identit
     assert build.await_args.args[0]["records"] == [original, edited, added]
     assert build.await_args.kwargs["previous"] == previous / "index"
     assert result["source_count"] == 3
-    assert json.loads((candidate / "ready.json").read_text()) == result
+    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2", "slack:3"], [], 0)
+    assert json.loads((candidate / "ready.json").read_text()) == {
+        key: value for key, value in result.items() if key not in ("indexed", "retained", "remaining")}
+
+
+def test_batch_builds_the_newest_pending_records_first_and_keeps_later_changes_at_their_prior_version(
+        tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+
+    def message(number, sent, text="A synthetic message"):
+        return {**record(), "source_id": f"slack:{number}", "url": f"https://example.slack.com/archives/C123/p12{number}",
+                "occurred_at": sent, "text": text}
+
+    kept = message(1, "2024-01-01T00:00:00+00:00")
+    old = message(2, "2025-01-02T09:00:00+00:00")
+    previous = published_generation(tmp_path / "previous", [kept, old], profile)
+    changed = {**old, "text": "Changed body"}
+    newest = message(3, "2026-11-30T09:00:00+00:00")
+    undated = message(4, None)
+    candidate = tmp_path / "candidate"
+    candidate.mkdir(mode=0o700)
+    graph_store = SimpleNamespace(get_all_nodes=AsyncMock(return_value=[]), get_all_edges=AsyncMock(return_value=[]))
+    corpus = SimpleNamespace(records=[kept, newest, old], chunks=[1, 2, 3])
+    with patch.object(graph.context, "build", new_callable=AsyncMock) as build, \
+            patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, SimpleNamespace(
+                chunk_entity_relation_graph=graph_store)))), \
+            patch.object(graph.context, "close_engine", new_callable=AsyncMock):
+        result = asyncio.run(graph.build_batch(candidate, {"revision": "a" * 64, "previous": str(previous),
+                                                           "records": [undated, kept, changed, newest]}, profile=profile))
+    assert build.await_args.args[0]["records"] == [kept, newest, old]
+    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:3"], ["slack:2"], 2)
+    assert json.loads((candidate / "build-progress.json").read_text()) == {
+        "processed_count": 1, "batch_total": 2, "retained_count": 1, "total_count": 4}
 
 
 @pytest.mark.parametrize("kind", ("relative", "self", "outside", "symlink", "unready", "tampered", "public"))

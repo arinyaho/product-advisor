@@ -25,6 +25,8 @@ NOTION_LINK = re.compile(r"https://www\.notion\.so/([a-f0-9]{32}|[a-f0-9]{8}(?:-
 PROVIDER_CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 CHAT_RATE_LIMIT_RETRIES = 2
 MAX_CHAT_RATE_LIMIT_WAIT = 30
+# Records extracted by one build-batch call; the caller publishes each batch before asking for the next.
+BATCH_SIZE = 100
 
 
 class FailureDiagnostics:
@@ -307,24 +309,53 @@ def previous_index(root, value, principal=SLACK_PRINCIPAL):
         raise ValueError("Previous Slack graph is incomplete") from failure
 
 
+def recency(row):
+    """When a record was written or last modified; an undated record counts as the oldest."""
+    value = row.get("occurred_at") or row.get("updated_at")
+    return context.timestamp(value) if value else datetime.min.replace(tzinfo=timezone.utc)
+
+
+def plan_batch(records, old_records):
+    """Split the requested records over the previous generation into this batch's records.
+
+    A record equal to its previous version apart from its capture time keeps that version. New and changed
+    records are built newest first, BATCH_SIZE at a time; a changed record outside this batch keeps its
+    previous version, because the engine withdraws every previous record missing from a build, and a new one
+    waits for a later batch.
+    """
+    unchanged, pending = [], []
+    for row in records:
+        old = old_records.get(row["source_id"])
+        if old and old == {**row, "collected_at": old["collected_at"]}:
+            unchanged.append(old)
+        else:
+            pending.append(row)
+    pending.sort(key=recency, reverse=True)
+    batch, later = pending[:BATCH_SIZE], pending[BATCH_SIZE:]
+    retained = [old_records[row["source_id"]] for row in later if row["source_id"] in old_records]
+    return unchanged, batch, retained, len(later)
+
+
 async def build_batch(root, request, *, profile=None, parallelism=1, workspace_sources=False):
     require_profile(request, profile)
     source = snapshot(request, workspace_sources=workspace_sources)
-    previous = None
+    previous, old_records = None, {}
     if "previous" in request:
         previous, prior = previous_index(root, request["previous"], source["principal"])
         previous_profile = json.loads((previous.parent / "ready.json").read_text()).get("profile_id")
         if previous_profile != (profile[0] if profile else None):
             raise ModelSettingsFailure("graph_model_profile_changed")
         old_records = {row["source_id"]: row for row in prior["records"]}
-        stable = []
-        for row in source["records"]:
-            old = old_records.get(row["source_id"])
-            # A new capture timestamp alone should not invalidate an existing document.
-            stable.append(old if old and old == {**row, "collected_at": old["collected_at"]} else row)
-        source["records"] = stable
-    return await build_generation(root, request["revision"], source, previous=previous, profile=profile,
-                                  parallelism=parallelism)
+    unchanged, batch, retained, remaining = plan_batch(source["records"], old_records)
+    indexed = unchanged + batch
+    (root / "build-progress.json").write_text(json.dumps({
+        "processed_count": len(unchanged), "batch_total": len(indexed),
+        "retained_count": len(retained), "total_count": len(source["records"])}))
+    source["records"] = indexed + retained
+    summary = await build_generation(root, request["revision"], source, previous=previous, profile=profile,
+                                     parallelism=parallelism)
+    return {**summary, "indexed": [row["source_id"] for row in indexed],
+            "retained": [row["source_id"] for row in retained], "remaining": remaining}
 
 
 async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1):
