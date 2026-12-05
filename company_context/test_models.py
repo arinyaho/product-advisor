@@ -476,14 +476,15 @@ def test_extraction_turns_off_haiku_thinking_on_the_anthropic_api(monkeypatch, m
     assert payloads[0].get("thinking") == thinking
 
 
-def test_a_cut_off_extraction_on_the_anthropic_api_is_asked_once_more(monkeypatch, tmp_path):
-    replies = [{"finish_reason": "length", "message": {"content": "partial graph"}},
-               {"finish_reason": "stop", "message": {"content": "complete graph"}}]
+@pytest.mark.parametrize("finishes, result", [(["length", "stop"], "complete graph"), (["length", "length"], None)])
+def test_a_graph_build_asks_once_more_when_an_extraction_is_cut_off(monkeypatch, tmp_path, finishes, result):
     calls, waits = [], []
 
     async def post(self, url, **kwargs):
         calls.append(url)
-        return httpx.Response(200, request=httpx.Request("POST", url), json={"choices": [replies[len(calls) - 1]]})
+        finish = finishes[len(calls) - 1]
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"choices": [
+            {"finish_reason": finish, "message": {"content": "complete graph" if finish == "stop" else "partial graph"}}]})
 
     async def sleep(delay):
         waits.append(delay)
@@ -492,6 +493,10 @@ def test_a_cut_off_extraction_on_the_anthropic_api_is_asked_once_more(monkeypatc
     monkeypatch.setattr(asyncio, "sleep", sleep)
     value = {**config(), "chat_url": "https://api.anthropic.com/v1", "chat_model": "claude-haiku-5-5"}
     del value["external_provider"]
-    model = Models(value, receipts=tmp_path / "receipts", authorize=lambda: None, ingestion=True)
-    assert asyncio.run(model.extract("synthetic input")) == "complete graph"
-    assert (len(calls), waits, model.failed) == (2, [5], False)
+    model = Models(value, receipts=tmp_path / "receipts", ingestion=True)
+    if result:
+        assert asyncio.run(model.extract("synthetic input")) == result
+    else:
+        with pytest.raises(RuntimeError, match="empty or truncated"):
+            asyncio.run(model.extract("synthetic input"))
+    assert (len(calls), waits, model.failed) == (2, [5], result is None)
