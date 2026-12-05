@@ -88,7 +88,7 @@ def test_operator_review_rechecks_the_exact_notion_replacement(tmp_path, monkeyp
         workspace = index / ("company-" + digest(str(index))[:20])
         workspace.mkdir(parents=True)
         sync.write_json(directory / "snapshot.json", snapshot)
-        sync.write_json(directory / "checkpoint-config.json", index_config(models))
+        sync.write_json(directory / "checkpoint-config.json", index_config(models, corpus))
         sync.write_json(workspace / "kv_store_doc_status.json", {identity: {"status": "failed"} for identity in corpus.document_ids.values()})
         sync.write_json(workspace / "kv_store_full_docs.json", {identity: {"parse_format": "raw", "process_options": "C", "content": identity} for identity in corpus.document_ids.values()})
         raise RuntimeError("synthetic failure after persistent checkpoint")
@@ -108,7 +108,7 @@ def test_operator_review_rechecks_the_exact_notion_replacement(tmp_path, monkeyp
     validate_checkpoint(expected, models, checkpoint, 4)
     resumed_from = checkpoint
     state.update(phase="reviewed", reviewed_builds=[{"candidate": str(checkpoint)}],
-                 resume_candidate={"path": str(checkpoint), "snapshot": revision, "config": index_config(models)})
+                 resume_candidate={"path": str(checkpoint), "snapshot": revision, "config": index_config(models, expected)})
     sync.write_json(state_path, state)
     rows = json.loads((tmp_path / "old/snapshot.json").read_text())["records"]
     batch = ({"principal": PRINCIPAL, "records": rows, "collection": {"completed_at": OLD}}, {})

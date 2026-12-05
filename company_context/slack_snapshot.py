@@ -8,10 +8,9 @@ from pathlib import Path
 import sqlite3
 
 from company_context.collect_slack import channel_allowed, status
-from company_context.context import SLACK_CHUNKING
 
 
-CHUNK_TARGET = SLACK_CHUNKING["target_characters"]
+CHUNK_TARGET = 3200
 TIMELINE_GAP = 30 * 60
 TIMELINE_MESSAGES = 100
 TIMELINE_CHARACTERS = 32_000

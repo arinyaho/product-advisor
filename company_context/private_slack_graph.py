@@ -319,8 +319,8 @@ def plan_batch(records, old_records):
     """Split the requested records over the previous generation into this batch's records.
 
     A record equal to its previous version apart from its capture time keeps that version. Changed records
-    are built before new ones, so an edit or a redaction replaces its published text in the first batch, and
-    each group goes newest first, BATCH_SIZE records at a time. A changed record outside this batch keeps its
+    are built before new ones, so edits and redactions replace their published text before new records are added,
+    and each group goes newest first, BATCH_SIZE records at a time. A changed record outside this batch keeps its
     previous version, because the engine withdraws every previous record missing from a build, and a new one
     waits for a later batch.
     """
@@ -352,7 +352,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
 
     def choose(models):
         """Plan over the previous generation only when context.build will reuse it with these models."""
-        reuse = previous is not None and json.loads((previous / "ready.json").read_text()).get("config") == context.index_config(models)
+        reuse = previous is not None and context.reusable(json.loads((previous / "ready.json").read_text()), prior, models)
         old_records = {row["source_id"]: row for row in prior["records"]} if reuse else {}
         unchanged, batch, retained, remaining = plan_batch(source["records"], old_records)
         plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining)

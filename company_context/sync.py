@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 from company_context.collect_slack import Slack, collect, inventory, open_store
-from company_context.context import Corpus, Models, build, close_engine, open_index, slack_channel_id, digest, index_config, timestamp, validate_checkpoint
+from company_context.context import Corpus, Models, build, close_engine, open_index, slack_channel_id, digest, index_config, reusable, timestamp, validate_checkpoint
 from company_context.slack_snapshot import capture_epoch, export_snapshot
 
 
@@ -262,7 +262,7 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
     parallelism = getattr(args, "index_parallelism", 1)
     if resume:
         validate_checkpoint(corpus, models, resume, parallelism)
-        if digest(review["config"]) != digest(index_config(models)):
+        if digest(review["config"]) != digest(index_config(models, corpus)):
             raise ValueError("Recovery requires the reviewed index configuration")
         if candidate.exists() or candidate.is_symlink():
             raise ValueError("The recovery candidate path already exists")
@@ -273,7 +273,7 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
     try:
         # Legacy pilot snapshots have a different reader/chunking contract and need a fresh build.
         base = previous if previous_snapshot and previous_snapshot.get("collection", {}).get("kind") in ("slack_channel_capture", "company_capture") else None
-        if base and json.loads((base / "ready.json").read_text())["config"] != index_config(models):
+        if base and not reusable(json.loads((base / "ready.json").read_text()), previous_snapshot, models):
             base = None
         if resume:
             await build(snapshot, candidate, models, parallelism=parallelism, resume=resume)

@@ -158,7 +158,7 @@ def published_generation(path, rows, profile, principal="private-slack-owner", c
     (path / "ready.json").write_text(json.dumps({"profile_id": profile[0]}))
     prior = {"principal": principal, "records": rows}
     if config is None:
-        config = graph.context.index_config(SimpleNamespace(config=profile[1]))
+        config = graph.context.index_config(SimpleNamespace(config=profile[1]), graph.context.Corpus(prior))
     (index / "ready.json").write_text(json.dumps({"snapshot": graph.context.digest(prior), "config": config}))
     (index / "snapshot.json").write_text(json.dumps(prior))
     return path
