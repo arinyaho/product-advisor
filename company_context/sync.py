@@ -273,7 +273,7 @@ async def publish_snapshot(args, snapshot, state, previous, refresh, updates):
     try:
         # Legacy pilot snapshots have a different reader/chunking contract and need a fresh build.
         base = previous if previous_snapshot and previous_snapshot.get("collection", {}).get("kind") in ("slack_channel_capture", "company_capture") else None
-        if base and not reusable(json.loads((base / "ready.json").read_text()), previous_snapshot, models):
+        if base and not reusable(json.loads((base / "ready.json").read_text()), previous_snapshot, models, corpus.extraction_profile):
             base = None
         if resume:
             await build(snapshot, candidate, models, parallelism=parallelism, resume=resume)

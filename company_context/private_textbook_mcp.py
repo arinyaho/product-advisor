@@ -10,6 +10,7 @@ import stat
 import sys
 
 from anyio import CancelScope
+from lightrag.query_validation import meets_min_rag_query_weight
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import StrictInt
@@ -67,11 +68,11 @@ def create_app(root, token_file):
 
     @mcp.tool()
     async def search_book(query: str, k: StrictInt = 5, mode: str = 'mix') -> dict:
-        """Search all books in the active private index. Query must be 3..8000 characters,
-        k is 1..20, and mode is mix or naive. Filtering by book is not supported."""
+        """Search all books in the active private index. Query must be at most 8000 characters and weigh at least 3,
+        where a Korean, Chinese or Japanese character weighs 2 and any other character 1; k is 1..20, and mode is mix or naive. Filtering by book is not supported."""
         query = query.strip()
-        if mode not in ('mix', 'naive') or not 1 <= k <= 20 or not 3 <= len(query) <= 8000:
-            raise ToolError('Use mode mix/naive, k 1..20 and a query of 3..8000 characters')
+        if mode not in ('mix', 'naive') or not 1 <= k <= 20 or len(query) > 8000 or not meets_min_rag_query_weight(query):
+            raise ToolError('Use mode mix/naive, k 1..20 and a query of up to 8000 characters that weighs at least 3, where a Korean, Chinese or Japanese character weighs 2 and any other character 1')
         async def run():
             async with lock:
                 return await search_worker(root, {'query': query, 'k': k, 'mode': mode})
