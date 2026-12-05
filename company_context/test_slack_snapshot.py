@@ -128,3 +128,14 @@ def test_whitespace_is_preserved_and_archive_notices_are_system_only():
     original=' \t\n  '
     assert message_block('https://workspace.slack.com/','C001',{'ts':'10','user':'U1','text':original}).endswith('\n'+original+'\n\n')
     assert not has_human_content([{'ts':'10','user':'U1','subtype':'channel_archive'},{'ts':'11','user':'U1','subtype':'channel_unarchive'}])
+
+
+def test_changing_slack_chunking_parameters_changes_only_chunked_record_identity(monkeypatch):
+    from company_context import context
+    chunked = source([{'ts': '10', 'user': 'U1', 'text': 'original'}], kind='timeline')
+    plain = {key: value for key, value in chunked.items() if key not in ('chunking', 'message_spans')} | {'source_id': 'plain'}
+    before = Corpus({'principal': 'reader', 'records': [chunked, plain]}).document_ids
+    monkeypatch.setattr(context, 'SLACK_CHUNKING', {**context.SLACK_CHUNKING, 'target_characters': 6400})
+    after = Corpus({'principal': 'reader', 'records': [chunked, plain]}).document_ids
+    assert before[chunked['source_id']] != after[chunked['source_id']]
+    assert before['plain'] == after['plain']

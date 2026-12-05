@@ -158,7 +158,7 @@ def published_generation(path, rows, profile, principal="private-slack-owner", c
     (path / "ready.json").write_text(json.dumps({"profile_id": profile[0]}))
     prior = {"principal": principal, "records": rows}
     if config is None:
-        config = graph.context.index_config(SimpleNamespace(config=profile[1]), graph.context.Corpus(prior))
+        config = graph.context.index_config(SimpleNamespace(config=profile[1]))
     (index / "ready.json").write_text(json.dumps({"snapshot": graph.context.digest(prior), "config": config}))
     (index / "snapshot.json").write_text(json.dumps(prior))
     return path
@@ -243,6 +243,23 @@ def test_a_first_batch_takes_the_newest_documents_by_their_last_modification(tmp
                                  profile, workspace_sources=True)
     assert seen["records"] == [newer, slack] and seen["previous"] is None
     assert (result["retained"], result["remaining"]) == ([], 1)
+
+
+def chunked_message(number, sent):
+    row = message(number, sent)
+    return {**row, "chunking": "slack-messages-v1",
+            "message_spans": [{"ts": "1.0", "url": row["url"], "start": 0, "end": len(row["text"])}]}
+
+
+def test_batches_over_records_with_and_without_slack_chunking_finish(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    plain, chunked = message(1, "2026-01-01T00:00:00+00:00"), chunked_message(2, "2024-01-01T00:00:00+00:00")
+    request = {"revision": "a" * 64, "records": [plain, chunked]}
+    seen, first = planned_batch(tmp_path / "first", request, profile)
+    assert (seen["records"], first["remaining"]) == ([plain], 1)
+    previous = published_generation(tmp_path / "previous", [plain], profile)
+    seen, second = planned_batch(tmp_path / "second", {**request, "previous": str(previous)}, profile)
+    assert (seen["records"], seen["previous"], second["remaining"]) == ([plain, chunked], previous / "index", 0)
 
 
 def test_a_previous_generation_built_with_another_index_configuration_is_rebuilt_in_batches(

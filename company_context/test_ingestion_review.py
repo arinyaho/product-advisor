@@ -335,7 +335,7 @@ def test_mismatched_recovery_snapshot_preserves_operator_approval(tmp_path, monk
     checkpoint = tmp_path / "releases" / version[:24]
     checkpoint.mkdir(parents=True)
     sync.write_json(checkpoint / "snapshot.json", snapshot)
-    approval = {"path": str(checkpoint), "snapshot": version, "config": index_config(models, Corpus(snapshot))}
+    approval = {"path": str(checkpoint), "snapshot": version, "config": index_config(models)}
     state = {"phase": "build_failed", "candidate": str(checkpoint), "blocked_snapshots": [version],
              "reviewed_builds": [{"candidate": str(checkpoint)}], "resume_candidate": approval}
     sync.write_json(tmp_path / "sync.json", state)
@@ -398,7 +398,7 @@ def test_sync_resumes_from_the_completed_capture(tmp_path, monkeypatch, revoked)
     capture_path = Path(state["pending_database"])
     original_capture = capture_path.read_bytes()
     state.update(phase="reviewed", reviewed_builds=[{"candidate": str(checkpoint)}],
-                 resume_candidate={"path": str(checkpoint), "snapshot": version, "config": index_config(models, Corpus(snapshot))})
+                 resume_candidate={"path": str(checkpoint), "snapshot": version, "config": index_config(models)})
     sync.write_json(state_path, state)
     models.interrupt = models.failed = False
     if revoked:

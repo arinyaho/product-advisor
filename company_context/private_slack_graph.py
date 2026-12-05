@@ -352,20 +352,14 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
 
     def choose(models):
         """Plan over the previous generation only when context.build will reuse it with these models."""
-        old_records = {row["source_id"]: row for row in prior["records"]} if previous else {}
-        split = plan_batch(source["records"], old_records)
-        payload = {**source, "records": [*split[0], *split[1], *split[2]]}
-        config = json.loads((previous / "ready.json").read_text()).get("config") if previous else None
-        if old_records and config != context.index_config(models, context.Corpus(payload)):
-            old_records = {}
-            split = plan_batch(source["records"], old_records)
-            payload = {**source, "records": [*split[1], *split[2]]}
-        unchanged, batch, retained, remaining = split
+        reuse = previous is not None and json.loads((previous / "ready.json").read_text()).get("config") == context.index_config(models)
+        old_records = {row["source_id"]: row for row in prior["records"]} if reuse else {}
+        unchanged, batch, retained, remaining = plan_batch(source["records"], old_records)
         plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining)
         progress.write_text(json.dumps({
             "processed_count": len(unchanged), "batch_total": len(unchanged) + len(batch),
             "retained_count": len(retained), "total_count": len(source["records"])}))
-        return payload, previous if old_records else None
+        return {**source, "records": unchanged + batch + retained}, previous if reuse else None
 
     try:
         summary = await build_generation(root, request["revision"], source, profile=profile,

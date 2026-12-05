@@ -33,6 +33,8 @@ CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
     "internal_server_error", "server_error", "overloaded_error",
 }
 CHUNK_CHARACTERS = 1600
+# A chunked Slack record's chunks depend on these parameters, so they are part of its document identity.
+SLACK_CHUNKING = {"version": 1, "target_characters": 3200, "root_context_characters": 1600}
 PROGRESS_SECONDS = 3
 MAX_SNAPSHOT_RECORDS = 100_000
 MAX_SNAPSHOT_CHARACTERS = 100_000_000
@@ -160,10 +162,11 @@ class Corpus:
             if identity in self.records:
                 raise ValueError("Duplicate source identity; choose one current revision per snapshot")
             self.records[identity] = source
-            self.document_ids[identity] = "doc-" + digest(source)
+            chunked = source.get("chunking") == "slack-messages-v1"
+            self.document_ids[identity] = "doc-" + digest({**source, "chunking_parameters": SLACK_CHUNKING} if chunked else source)
             self.native_document_chunks[self.document_ids[identity]] = []
             self.source_chunks[identity] = []
-            if source.get("chunking") == "slack-messages-v1":
+            if chunked:
                 from company_context.slack_snapshot import chunk_ranges
                 ranges = chunk_ranges(source)
             elif source.get("chunking") is None:
@@ -177,7 +180,7 @@ class Corpus:
                     chunk["messages"] = [m for m in source["message_spans"] if m["end"] > start and m["start"] < end]
                     root = next((m for m in source["message_spans"] if m["ts"] == source.get("thread_ts")), None)
                     if root and start >= root["end"]:
-                        stop = min(root["end"], root["start"] + 1600)
+                        stop = min(root["end"], root["start"] + SLACK_CHUNKING["root_context_characters"])
                         chunk["root_context"] = {"text": source["text"][root["start"]:stop], "start": root["start"], "end": stop, "truncated": stop < root["end"], "url": root["url"]}
                 chunk["chunk_id"] = "source-" + digest(chunk)[:32]
                 self.chunks[chunk["chunk_id"]] = chunk
@@ -588,10 +591,8 @@ async def close_engine(rag):
     await rag.finalize_storages()
 
 
-def index_config(models, corpus=None):
+def index_config(models):
     config = {"engine": ENGINE_VERSION, "prompts_sha256": digest({k: v for k, v in PROMPTS.items() if isinstance(v, (str, list))}), "chunk_characters": CHUNK_CHARACTERS, "models": {k: models.config[k] for k in ("chat_model", "embedding_model", "dimensions")}}
-    if corpus and any(r.get("chunking") == "slack-messages-v1" for r in corpus.records.values()):
-        config["slack_chunking"] = {"version": 1, "target_characters": 3200, "root_context_characters": 1600}
     return config
 
 
@@ -603,7 +604,7 @@ def validate_checkpoint(corpus, models, checkpoint, parallelism):
     if parallelism <= 1 or (checkpoint / "ready.json").exists():
         raise ValueError("Recovery requires an unfinished parallel checkpoint")
     config_path = checkpoint / "checkpoint-config.json"
-    if not config_path.is_file() or digest(json.loads(config_path.read_text())) != digest(index_config(models, corpus)):
+    if not config_path.is_file() or digest(json.loads(config_path.read_text())) != digest(index_config(models)):
         raise ValueError("The checkpoint index configuration is missing or differs from the reviewed configuration")
     index = (checkpoint / "index").resolve()
     workspace = index / ("company-" + digest(str(index))[:20])
@@ -679,7 +680,7 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     (directory / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False))
     if parallelism > 1:
-        (directory / "checkpoint-config.json").write_text(json.dumps(index_config(models, corpus)))
+        (directory / "checkpoint-config.json").write_text(json.dumps(index_config(models)))
     workspace = "company-" + digest(str((directory / "index").resolve()))[:20]
     old = None
     if previous:
@@ -688,7 +689,7 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         ready = json.loads((previous / "ready.json").read_text())
         if prior["principal"] != corpus.principal or ready["snapshot"] != digest(prior):
             raise ValueError("Incremental builds require the same reader and a matching snapshot")
-        if ready["config"] == index_config(models, corpus):
+        if ready["config"] == index_config(models):
             pipeline_documents.update(ready.get("pipeline_documents", []))
             old = Corpus(prior, pipeline_documents)
             shutil.copytree(previous / "index", directory / "index")
@@ -789,7 +790,7 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         await verify_chunks(corpus, rag)
     finally:
         await close_engine(rag)
-    ready = {"snapshot": corpus.version, "principal": corpus.principal, "source_count": len(corpus.records), "chunk_count": len(corpus.chunks), "config": index_config(models, corpus), "model_calls": models.calls, "workspace": workspace}
+    ready = {"snapshot": corpus.version, "principal": corpus.principal, "source_count": len(corpus.records), "chunk_count": len(corpus.chunks), "config": index_config(models), "model_calls": models.calls, "workspace": workspace}
     if pipeline_documents:
         ready["pipeline_documents"] = sorted(pipeline_documents)
     (directory / "ready.json").write_text(json.dumps(ready, ensure_ascii=False))
@@ -800,7 +801,7 @@ async def open_index(directory, models):
     directory = Path(directory)
     ready = json.loads((directory / "ready.json").read_text())
     corpus = Corpus(json.loads((directory / "snapshot.json").read_text()), set(ready.get("pipeline_documents", [])))
-    if ready["snapshot"] != corpus.version or ready["config"] != index_config(models, corpus):
+    if ready["snapshot"] != corpus.version or ready["config"] != index_config(models):
         raise ValueError("Snapshot or model configuration differs from the completed build")
     rag = engine(directory / "index", models, workspace=ready.get("workspace", "company-context"))
     await rag.initialize_storages()
