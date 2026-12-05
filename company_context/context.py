@@ -894,8 +894,8 @@ def graph_context(corpus, data, tokenizer, budget=6000):
 
 
 async def search(corpus, rag, query, mode="mix", k=5):
-    if mode not in ("mix", "naive") or type(k) is not int or not 1 <= k <= 20 or not 3 <= len(query.strip()) <= 8000:
-        raise ValueError("Use mode mix/naive, k 1..20 and a query of 3..8000 characters")
+    if mode not in ("mix", "naive") or type(k) is not int or not 1 <= k <= 20 or not 2 <= len(query.strip()) <= 8000:
+        raise ValueError("Use mode mix/naive, k 1..20 and a query of 2..8000 characters")
     result = {"snapshot": corpus.version, "retrieval": {"requested_mode": mode, "actual_mode": None, "status": "unavailable", "fallback": False, "profile": "graph-source-context-v3"}, "evidence_status": "unavailable", "results": [], "graph": [], "graph_coverage": {"native_records": 0, "returned": 0, "omitted": 0, "untraceable": 0, "tokens": 0, "token_limit": 6000}}
     if not corpus.records:
         result["retrieval"].update(actual_mode=mode, status="ready")
