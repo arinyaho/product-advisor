@@ -589,7 +589,7 @@ async def close_engine(rag):
 
 
 def reusable(ready, prior, models):
-    """Whether an index's own records were built as this code would build them, so a build can extend it."""
+    """Compares against the configuration of the index's own records: the incoming snapshot may add records whose chunking changes the configuration."""
     try:
         return ready.get("config") == index_config(models, Corpus(prior))
     except ValueError:

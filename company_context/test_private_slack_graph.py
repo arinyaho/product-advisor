@@ -190,7 +190,6 @@ def test_batch_reuses_verified_generation_and_preserves_unchanged_record_identit
 
 
 def planned_batch(candidate, request, profile, workspace_sources=False):
-    """Run build_batch without a model; return what it built, its reply, and its plan while building."""
     candidate.mkdir(mode=0o700)
     seen = {}
 

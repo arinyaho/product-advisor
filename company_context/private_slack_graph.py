@@ -26,7 +26,6 @@ NOTION_LINK = re.compile(r"https://www\.notion\.so/([a-f0-9]{32}|[a-f0-9]{8}(?:-
 PROVIDER_CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 CHAT_RATE_LIMIT_RETRIES = 2
 MAX_CHAT_RATE_LIMIT_WAIT = 30
-# Records extracted by one build-batch call; the caller publishes each batch before asking for the next.
 BATCH_SIZE = 100
 
 
@@ -317,20 +316,12 @@ def previous_index(root, value, principal=SLACK_PRINCIPAL):
 
 
 def recency(row):
-    """When a record was written or last modified; an undated record counts as the oldest."""
     value = row.get("occurred_at") or row.get("updated_at")
     return context.timestamp(value) if value else datetime.min.replace(tzinfo=timezone.utc)
 
 
 def plan_batch(records, old_records):
-    """Split the requested records over the previous generation into this batch's records.
-
-    A record equal to its previous version apart from its capture time keeps that version. Changed records
-    are built before new ones, and each group goes newest first, BATCH_SIZE records at a time. A changed record
-    outside this batch keeps its previous version when only its metadata changed, and is withdrawn until its own
-    batch when its text or link changed, so an edit or a redaction never republishes the earlier text. A new record
-    waits for a later batch.
-    """
+    """A changed record outside this batch keeps its previous version only when its text and link are unchanged, so an edit or a redaction never republishes the earlier text."""
     unchanged, pending = [], []
     for row in records:
         old = old_records.get(row["source_id"])
