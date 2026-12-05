@@ -5,6 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
+from types import SimpleNamespace
 import os
 from pathlib import Path
 from random import uniform
@@ -151,6 +152,12 @@ def approved_model_fields(values):
         raise ModelSettingsFailure() from None
 
 
+def profile_id(fields, revision):
+    """Identify the models and the engine's index configuration; an engine that indexes differently needs new generations."""
+    index = context.index_config(SimpleNamespace(config=fields))
+    return context.digest({"models": fields, "settings_revision": revision, "index": index})
+
+
 def configured_profile(settings_root):
     try:
         path = Path(settings_root)
@@ -181,7 +188,7 @@ def configured_profile(settings_root):
                     raise ModelSettingsFailure()
                 if key:
                     keys[role + "_key"] = key
-        return context.digest({"models": fields, "settings_revision": revision}), {**fields, **keys}, revision
+        return profile_id(fields, revision), {**fields, **keys}, revision
     except ModelSettingsFailure:
         raise
     except (AttributeError, OSError, TypeError, ValueError):
@@ -202,7 +209,7 @@ def frozen_model(root, ready):
         private_path(path, stat.S_ISREG)
         config = json.loads(path.read_text())
         fields = approved_model_fields(config)
-        if context.digest({"models": fields, "settings_revision": config["settings_revision"]}) != field:
+        if profile_id(fields, config["settings_revision"]) != field:
             raise ModelSettingsFailure()
         for role in private_textbooks.MODEL_ROLES:
             key = role + "_key_file"
@@ -319,9 +326,9 @@ def plan_batch(records, old_records):
     """Split the requested records over the previous generation into this batch's records.
 
     A record equal to its previous version apart from its capture time keeps that version. Changed records
-    are built before new ones, so edits and redactions replace their published text before new records are added,
-    and each group goes newest first, BATCH_SIZE records at a time. A changed record outside this batch keeps its
-    previous version, because the engine withdraws every previous record missing from a build, and a new one
+    are built before new ones, and each group goes newest first, BATCH_SIZE records at a time. A changed record
+    outside this batch keeps its previous version when only its metadata changed, and is withdrawn until its own
+    batch when its text or link changed, so an edit or a redaction never republishes the earlier text. A new record
     waits for a later batch.
     """
     unchanged, pending = [], []
@@ -334,7 +341,8 @@ def plan_batch(records, old_records):
     pending.sort(key=recency, reverse=True)
     pending.sort(key=lambda row: row["source_id"] not in old_records)
     batch, later = pending[:BATCH_SIZE], pending[BATCH_SIZE:]
-    retained = [old_records[row["source_id"]] for row in later if row["source_id"] in old_records]
+    retained = [old_records[row["source_id"]] for row in later if row["source_id"] in old_records
+                and (old_records[row["source_id"]]["text"], old_records[row["source_id"]]["url"]) == (row["text"], row["url"])]
     return unchanged, batch, retained, len(later)
 
 

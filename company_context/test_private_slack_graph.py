@@ -214,24 +214,26 @@ def message(number, sent, text="A synthetic message"):
             "occurred_at": sent, "text": text}
 
 
-def test_batch_builds_changed_records_before_newer_new_ones_and_keeps_later_changes_at_their_prior_version(
+def test_batch_builds_changed_records_before_newer_new_ones_and_withdraws_later_text_changes_until_built(
         tmp_path, profile, monkeypatch):
     monkeypatch.setattr(graph, "BATCH_SIZE", 1)
     kept = message(1, "2024-01-01T00:00:00+00:00")
     old = message(2, "2025-01-02T09:00:00+00:00")
     older = message(5, "2023-01-01T00:00:00+00:00")
-    previous = published_generation(tmp_path / "previous", [kept, old, older], profile)
+    oldest = message(6, "2022-01-01T00:00:00+00:00", text="API key sk-live-secret")
+    previous = published_generation(tmp_path / "previous", [kept, old, older, oldest], profile)
     changed = {**old, "text": "Changed body"}
-    redacted = {**older, "text": "Redacted body"}
+    renamed = {**older, "title": "Renamed channel"}
+    redacted = {**oldest, "text": "[removed]"}
     newest = message(3, "2026-11-30T18:00:00+09:00")
     undated = message(4, None)
     seen, result = planned_batch(tmp_path / "candidate", {
         "revision": "a" * 64, "previous": str(previous),
-        "records": [undated, kept, redacted, changed, newest]}, profile)
+        "records": [undated, kept, redacted, renamed, changed, newest]}, profile)
     assert seen["records"] == [kept, changed, older]
     assert seen["previous"] == previous / "index"
-    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2"], ["slack:5"], 3)
-    assert seen["progress"] == {"processed_count": 1, "batch_total": 2, "retained_count": 1, "total_count": 5}
+    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2"], ["slack:5"], 4)
+    assert seen["progress"] == {"processed_count": 1, "batch_total": 2, "retained_count": 1, "total_count": 6}
 
 
 def test_a_first_batch_takes_the_newest_documents_by_their_last_modification(tmp_path, profile, monkeypatch):
@@ -377,6 +379,15 @@ def test_graph_uses_external_endpoint_without_a_flag(tmp_path):
     assert "--permit-external-models" not in help_text
 
 
+def test_profile_changes_with_the_engine_index_configuration(tmp_path, monkeypatch):
+    root = tmp_path / "settings"
+    root.mkdir(mode=0o700)
+    graph.private_textbooks.write(root / "settings.json", SETTINGS)
+    before = graph.configured_profile(root)
+    monkeypatch.setattr(graph.context, "ENGINE_VERSION", "another-engine")
+    assert graph.configured_profile(root)[0] != before[0]
+
+
 def test_build_pins_profile_and_search_uses_frozen_models(tmp_path):
     settings_root, candidate = tmp_path / "settings", tmp_path / "candidate"
     settings_root.mkdir(mode=0o700)
@@ -415,7 +426,7 @@ def test_frozen_search_profile_retains_embedding_backup_without_retaining_chat_k
     openrouter, local = graph.private_textbooks.OPENROUTER, LOCAL
     config = {**graph.private_textbooks.OPENROUTER_DEFAULT, "dimensions": 2, "embedding_backup_url": local}
     fields = graph.approved_model_fields(config)
-    profile = graph.context.digest({"models": fields, "settings_revision": "test"})
+    profile = graph.profile_id(fields, "test")
     credentials = tmp_path / "model-credentials"
     credentials.mkdir(mode=0o700)
     key = credentials / "embedding.key"
