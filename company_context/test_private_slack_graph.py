@@ -235,6 +235,28 @@ def test_batch_builds_changed_records_before_newer_new_ones_and_withdraws_later_
     assert seen["progress"] == {"processed_count": 1, "batch_total": 2, "retained_count": 1, "total_count": 6}
 
 
+def test_a_document_that_only_gains_its_modification_time_keeps_its_extraction(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    undated = {**workspace_document("drive"), "source_revision": "r1"}
+    previous = published_generation(tmp_path / "previous", [undated], profile, principal=graph.WORKSPACE_PRINCIPAL)
+    dated = {**undated, "updated_at": "2026-11-30T09:00:00+00:00", "collected_at": "2026-12-06T00:00:00+00:00"}
+    added = workspace_document("notion")
+    seen, result = planned_batch(tmp_path / "candidate", {
+        "revision": "a" * 64, "previous": str(previous), "records": [dated, added]}, profile, workspace_sources=True)
+    assert seen["records"] == [undated, added]
+    assert (result["indexed"], result["retained"], result["remaining"]) == ([undated["source_id"], added["source_id"]], [], 0)
+
+
+def test_a_workspace_of_150_million_characters_can_be_planned():
+    document = workspace_document("drive")
+    body = "계약 검토 일정과 납품 요구 " * 125_000
+    rows = [{**document, "source_id": f"drive:Doc{number}", "url": f"https://drive.google.com/file/d/Doc{number}/view",
+             "text": body, "provider_scope": {**document["provider_scope"], "resource_id": f"Doc{number}"}}
+            for number in range(75)]
+    assert sum(len(row["text"]) for row in rows) == 150_000_000
+    graph.snapshot({"revision": "a" * 64, "records": rows}, workspace_sources=True)
+
+
 def test_a_first_batch_takes_the_newest_documents_by_their_last_modification(tmp_path, profile, monkeypatch):
     monkeypatch.setattr(graph, "BATCH_SIZE", 2)
     older, newer = workspace_document("drive"), workspace_document("notion")

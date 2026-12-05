@@ -321,11 +321,11 @@ def recency(row):
 
 
 def plan_batch(records, old_records):
-    """A changed record outside this batch keeps its previous version only when its text and link are unchanged, so an edit or a redaction never republishes the earlier text."""
+    """A record whose only changes are its capture and modification times keeps its previous extraction. A changed record outside this batch keeps its previous version only when its text and link are unchanged, so an edit or a redaction never republishes the earlier text."""
     unchanged, pending = [], []
     for row in records:
         old = old_records.get(row["source_id"])
-        if old and old == {**row, "collected_at": old["collected_at"]}:
+        if old and old == {**row, **{key: old.get(key) for key in ("collected_at", "updated_at")}}:
             unchanged.append(old)
         else:
             pending.append(row)
