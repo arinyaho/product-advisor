@@ -320,20 +320,30 @@ def recency(row):
     return context.timestamp(value) if value else datetime.min.replace(tzinfo=timezone.utc)
 
 
+TIMESTAMP_KEYS = ("collected_at", "updated_at")
+
+
+def same_apart_from_timestamps(old, row):
+    return old == {**row, **{key: old.get(key) for key in TIMESTAMP_KEYS}}
+
+
+def same_text_and_link(old, row):
+    return (old["text"], old["url"]) == (row["text"], row["url"])
+
+
 def plan_batch(records, old_records):
-    """A record whose only changes are its capture and modification times keeps its previous extraction. A changed record outside this batch keeps its previous version only when its text and link are unchanged, so an edit or a redaction never republishes the earlier text."""
     unchanged, pending = [], []
     for row in records:
         old = old_records.get(row["source_id"])
-        if old and old == {**row, **{key: old.get(key) for key in ("collected_at", "updated_at")}}:
+        if old and same_apart_from_timestamps(old, row):
             unchanged.append(old)
         else:
             pending.append(row)
     pending.sort(key=recency, reverse=True)
     pending.sort(key=lambda row: row["source_id"] not in old_records)
     batch, later = pending[:BATCH_SIZE], pending[BATCH_SIZE:]
-    retained = [old_records[row["source_id"]] for row in later if row["source_id"] in old_records
-                and (old_records[row["source_id"]]["text"], old_records[row["source_id"]]["url"]) == (row["text"], row["url"])]
+    retained = [old_records[row["source_id"]] for row in later
+                if row["source_id"] in old_records and same_text_and_link(old_records[row["source_id"]], row)]
     return unchanged, batch, retained, len(later)
 
 

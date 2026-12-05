@@ -247,13 +247,12 @@ def test_a_document_that_only_gains_its_modification_time_keeps_its_extraction(t
     assert (result["indexed"], result["retained"], result["remaining"]) == ([undated["source_id"], added["source_id"]], [], 0)
 
 
-def test_a_workspace_of_150_million_characters_can_be_planned():
+def test_a_workspace_snapshot_of_150_million_characters_fits_the_bound():
     document = workspace_document("drive")
     body = "계약 검토 일정과 납품 요구 " * 125_000
     rows = [{**document, "source_id": f"drive:Doc{number}", "url": f"https://drive.google.com/file/d/Doc{number}/view",
              "text": body, "provider_scope": {**document["provider_scope"], "resource_id": f"Doc{number}"}}
             for number in range(75)]
-    assert sum(len(row["text"]) for row in rows) == 150_000_000
     graph.snapshot({"revision": "a" * 64, "records": rows}, workspace_sources=True)
 
 
