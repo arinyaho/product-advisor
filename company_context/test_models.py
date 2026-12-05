@@ -460,8 +460,10 @@ def test_model_client_never_follows_redirects_or_reads_proxy_env(monkeypatch):
     assert seen["follow_redirects"] is False and seen["trust_env"] is False
 
 
-@pytest.mark.parametrize("model, thinking", [("claude-haiku-5-5", {"type": "disabled"}), ("claude-opus-5-5", None)])
-def test_extraction_turns_off_haiku_thinking_on_the_anthropic_api(monkeypatch, model, thinking):
+@pytest.mark.parametrize("model, thinking, budget", [
+    ("claude-haiku-5-5", {"type": "disabled"}, 16384), ("claude-opus-5-5", None, 8192)])
+def test_extraction_turns_off_haiku_thinking_and_doubles_its_output_budget_on_the_anthropic_api(
+        monkeypatch, model, thinking, budget):
     payloads = []
 
     async def post(self, url, **kwargs):
@@ -474,6 +476,7 @@ def test_extraction_turns_off_haiku_thinking_on_the_anthropic_api(monkeypatch, m
     del value["external_provider"]
     assert asyncio.run(Models(value).extract("synthetic input")) == "complete graph"
     assert payloads[0].get("thinking") == thinking
+    assert payloads[0]["max_tokens"] == budget
 
 
 @pytest.mark.parametrize("finishes, result", [(["length", "stop"], "complete graph"), (["length", "length"], None)])

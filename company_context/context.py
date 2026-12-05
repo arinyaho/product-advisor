@@ -550,11 +550,12 @@ class Models:
         messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + (history_messages or []) + [{"role": "user", "content": prompt}]
         model = self.config["chat_model"]
         payload = {"model": model, "messages": messages, "max_tokens": 8192}
-        # Adaptive thinking can exhaust the completion budget before extraction is complete.
+        # Adaptive thinking can exhaust the completion budget before extraction is complete, and a dense chunk
+        # can list more entities than 8,192 tokens hold; Haiku 5.5 accepts up to 128K output tokens.
         if self.config.get("external_provider") == "openrouter" and model == "anthropic/claude-haiku-5.5":
-            payload["reasoning"] = {"enabled": False}
+            payload.update(max_tokens=16384, reasoning={"enabled": False})
         elif host(self.config["chat_url"]) == "api.anthropic.com" and model == "claude-haiku-5-5":
-            payload["thinking"] = {"type": "disabled"}
+            payload.update(max_tokens=16384, thinking={"type": "disabled"})
         return await self.request("chat", "/chat/completions", payload)
 
     async def embed(self, texts):

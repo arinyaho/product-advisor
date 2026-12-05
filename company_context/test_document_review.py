@@ -246,7 +246,7 @@ def test_haiku_graph_extraction_reserves_output_for_evidence(monkeypatch, tmp_pa
     receipt = tmp_path / "requests.jsonl"
     async def post(*args, **kwargs):
         payload = kwargs["json"]
-        assert payload["max_tokens"] == 8192
+        assert payload["max_tokens"] == 16384
         assert payload["provider"] == {"max_price": prices, "allow_fallbacks": True, "require_parameters": True}
         done = payload.get("reasoning") == {"enabled": False}
         return httpx.Response(200, request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions"), json={
