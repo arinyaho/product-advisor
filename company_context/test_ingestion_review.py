@@ -529,3 +529,13 @@ def test_incomplete_slack_capture_allows_document_publication(tmp_path, monkeypa
     [(parallelism, slack_batch, capture)] = observed
     assert parallelism == 4 and slack_batch is None
     assert Path(capture).is_file()
+
+
+def test_a_two_character_korean_query_is_searched():
+    from types import SimpleNamespace
+    from company_context.context import search
+    result = asyncio.run(search(SimpleNamespace(version="v", records=[]), None, "코다"))
+    assert result["results"] == []
+    for short in (" 코 ", "AI"):
+        with pytest.raises(ValueError):
+            asyncio.run(search(SimpleNamespace(version="v", records=[]), None, short))

@@ -26,14 +26,18 @@ NOTION_LINK = re.compile(r"https://www\.notion\.so/([a-f0-9]{32}|[a-f0-9]{8}(?:-
 PROVIDER_CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 CHAT_RATE_LIMIT_RETRIES = 2
 MAX_CHAT_RATE_LIMIT_WAIT = 30
+COOLDOWN_RELEASE_SPREAD = 5
 BATCH_SIZE = 100
+EXTRACTION_PROFILE = "business"
 
 
 class FailureDiagnostics:
     failure_code = None
+    cut_off_replies = 0
 
     def record_receipt(self, receipt):
         super().record_receipt(receipt)
+        self.cut_off_replies += bool(receipt.get("cut_off_reply_used"))
         if (receipt["status"] in ("completed", "chat_retry_cost_reserved")
                 or receipt.get("embedding_backup") == "completed" or self.failure_code):
             return
@@ -70,7 +74,7 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
                 try:
                     await asyncio.wait_for(self.model_failed.wait(), remaining)
                 except TimeoutError:
-                    continue
+                    await asyncio.sleep(uniform(0, COOLDOWN_RELEASE_SPREAD))
             retry = self.chat_rate_limit if kind == "chat" and attempt < CHAT_RATE_LIMIT_RETRIES else None
             limited = False
 
@@ -158,7 +162,7 @@ def approved_model_fields(values):
 
 def profile_id(fields, revision):
     """Identify the models and the engine's index configuration; an engine that indexes differently needs new generations."""
-    index = context.index_config(SimpleNamespace(config=fields))
+    index = context.index_config(SimpleNamespace(config=fields), extraction_profile=EXTRACTION_PROFILE)
     return context.digest({"models": fields, "settings_revision": revision, "index": index})
 
 
@@ -280,7 +284,8 @@ def snapshot(request, *, workspace_sources=False):
     for row in records:
         if not source_is_approved(row, workspace_sources):
             raise ValueError("Invalid graph source")
-    result = {"principal": WORKSPACE_PRINCIPAL if workspace_sources else SLACK_PRINCIPAL, "records": records}
+    result = {"principal": WORKSPACE_PRINCIPAL if workspace_sources else SLACK_PRINCIPAL, "records": records,
+              "extraction_profile": EXTRACTION_PROFILE}
     context.Corpus(result)
     return result
 
@@ -366,7 +371,8 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
 
     def choose(models):
         """Plan over the previous generation only when context.build will reuse it with these models."""
-        reuse = previous is not None and context.reusable(json.loads((previous / "ready.json").read_text()), prior, models)
+        reuse = previous is not None and context.reusable(json.loads((previous / "ready.json").read_text()), prior, models,
+                                                                   source["extraction_profile"])
         old_records = {row["source_id"]: row for row in prior["records"]} if reuse else {}
         unchanged, batch, retained, remaining = plan_batch(source["records"], old_records)
         plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining)
@@ -412,6 +418,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
             counts = {"revision": revision, "source_count": len(corpus.records),
                       "chunk_count": len(corpus.chunks), "node_count": len(nodes), "relation_count": len(edges)}
             counts["profile_id"] = profile[0]
+            counts["cut_off_replies"] = models.cut_off_replies
         finally:
             await context.close_engine(rag)
         if key_file := config.pop("chat_key_file", None):

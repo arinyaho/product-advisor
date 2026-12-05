@@ -156,7 +156,7 @@ def published_generation(path, rows, profile, principal="private-slack-owner", c
     workspace = index / "index" / "company-context"
     workspace.mkdir(mode=0o700, parents=True)
     (path / "ready.json").write_text(json.dumps({"profile_id": profile[0]}))
-    prior = {"principal": principal, "records": rows}
+    prior = {"principal": principal, "records": rows, "extraction_profile": graph.EXTRACTION_PROFILE}
     if config is None:
         config = graph.context.index_config(SimpleNamespace(config=profile[1]), graph.context.Corpus(prior))
     (index / "ready.json").write_text(json.dumps({"snapshot": graph.context.digest(prior), "config": config}))
@@ -861,3 +861,87 @@ def test_a_graph_build_waits_out_a_chat_rate_limit_or_overload_from_any_provider
     with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
         assert asyncio.run(models.extract("Synthetic prompt")) == "synthetic result"
     assert len(requests) == 2 and not models.failed
+
+
+def test_requests_waiting_on_a_cooldown_resume_spread_out(monkeypatch):
+    models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
+    spreads = iter([0, .3, .6])
+    monkeypatch.setattr(graph, "uniform", lambda low, high: next(spreads))
+    sent = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        async def post(url, json, headers):
+            sent.append(loop.time())
+            return httpx.Response(200, request=httpx.Request("POST", url), json={
+                "choices": [{"finish_reason": "stop", "message": {"content": "synthetic result"}}]})
+
+        client = AsyncMock()
+        client.__aenter__.return_value = SimpleNamespace(post=post)
+        models.cooldown_until = loop.time() + .2
+        with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+            await asyncio.gather(*(models.extract("Synthetic prompt") for _ in range(3)))
+
+    asyncio.run(run())
+    assert max(sent) - min(sent) >= .5
+
+
+def test_a_request_resuming_after_a_cooldown_honors_one_set_while_it_was_spread(monkeypatch):
+    models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
+    spreads = iter([0, .5, 1])
+    monkeypatch.setattr(graph, "uniform", lambda low, high: next(spreads, 0))
+    sent = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+
+        async def post(url, json, headers):
+            sent.append(loop.time() - start)
+            request = httpx.Request("POST", url)
+            if len(sent) == 1:
+                return httpx.Response(429, headers={"Retry-After": "2"}, request=request, json={"error": {}})
+            return httpx.Response(200, request=request, json={
+                "choices": [{"finish_reason": "stop", "message": {"content": "synthetic result"}}]})
+
+        client = AsyncMock()
+        client.__aenter__.return_value = SimpleNamespace(post=post)
+        models.cooldown_until = loop.time() + .1
+        with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+            await asyncio.gather(*(models.extract("Synthetic prompt") for _ in range(3)))
+
+    asyncio.run(run())
+    assert min(sent[1:]) >= 2
+
+
+def test_bizmap_graphs_extract_in_korean_with_business_entity_types(monkeypatch, tmp_path):
+    monkeypatch.setattr(graph.context, "LightRAG", lambda **options: options)
+    models = SimpleNamespace(config={"chat_model": "chat", "embedding_model": "embedding", "dimensions": 2})
+    bizmap = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [record()]}))
+    other = graph.context.Corpus({"principal": "reader", "records": []})
+    built = graph.context.engine(tmp_path, models, building=True, extraction_profile=bizmap.extraction_profile)
+    assert built["addon_params"]["language"] == "Korean"
+    assert "Requirement" in built["addon_params"]["entity_types_guidance"]
+    assert "addon_params" not in graph.context.engine(tmp_path, models, building=True, extraction_profile=other.extraction_profile)
+    assert graph.context.index_config(models, bizmap)["extraction_profile"] == built["addon_params"]
+    assert "extraction_profile" not in graph.context.index_config(models, other)
+    assert graph.context.index_config(models, extraction_profile="business")["extraction_profile"] == built["addon_params"]
+
+
+def test_a_build_counts_the_cut_off_replies_it_used():
+    models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
+    for call, flag in enumerate((True, False, True)):
+        models.record_receipt({"call": call, "status": "completed"} | ({"cut_off_reply_used": True} if flag else {}))
+    assert models.cut_off_replies == 2
+
+
+def test_an_index_extracted_under_another_profile_is_not_reused():
+    models = SimpleNamespace(config={"chat_model": "chat", "embedding_model": "embedding", "dimensions": 2})
+    prior = {"principal": "reader", "records": []}
+    ready = {"config": graph.context.index_config(models, graph.context.Corpus(prior))}
+    assert graph.context.reusable(ready, prior, models, None)
+    assert not graph.context.reusable(ready, prior, models, graph.EXTRACTION_PROFILE)
+    for invalid in ([], {}):
+        with pytest.raises(ValueError):
+            graph.context.Corpus({**prior, "extraction_profile": invalid})
