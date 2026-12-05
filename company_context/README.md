@@ -213,7 +213,7 @@ The server listens on `127.0.0.1` by default and on the address given by `--host
 credential for every HTTP request. Beyond loopback the token is the only control and travels in clear over plain HTTP, so bind it only on a private network such as a compose network. The root must be the same owner-only directory
 used for textbook management. `search_book(query, k=5, mode="mix")` searches all
 books in the active index; book filtering is not supported. The query must have
-at most 8000 non-padding characters and at least 3, or 2 Korean, Chinese or Japanese, `k` must be 1–20, and mode is `mix` or `naive`.
+at most 8000 non-padding characters and weigh at least 3, where a Korean, Chinese or Japanese character weighs 2 and any other character 1; `k` must be 1–20, and mode is `mix` or `naive`.
 Searches are serialized and time out after 110 seconds, including time waiting for
 the search slot. Each search runs in a separate worker process that selects the
 active version and discards private diagnostics.
