@@ -232,6 +232,8 @@ def retryable_chat_reply(receipt):
     reason, native = receipt.get("finish_reason"), receipt.get("native_finish_reason")
     if reason == "error":
         return native in (None, "error", "internal_server_error", "server_error", "overloaded_error")
+    if reason == "length":
+        return True
     return (reason == "stop" and receipt.get("content_is_text", True) is True
             and receipt.get("has_content") is False and native in CHAT_NATIVE_STOPS)
 
@@ -381,7 +383,7 @@ class Models:
 
     async def request(self, kind, endpoint, payload):
         fallback = self.embedding_fallback_url if kind == "embedding" and self.authorize else None
-        if self.ingestion and self.authorize and self.config.get("external_provider") == "openrouter":
+        if self.ingestion and self.authorize and (kind == "chat" or self.config.get("external_provider") == "openrouter"):
             if kind == "embedding":
                 await asyncio.sleep(1)
                 backoffs = INDEX_EMBEDDING_BACKOFF
@@ -544,9 +546,11 @@ class Models:
         messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + (history_messages or []) + [{"role": "user", "content": prompt}]
         model = self.config["chat_model"]
         payload = {"model": model, "messages": messages, "max_tokens": 8192}
+        # Adaptive thinking can exhaust the completion budget before extraction is complete.
         if self.config.get("external_provider") == "openrouter" and model == "anthropic/claude-haiku-5.5":
-            # Adaptive thinking can exhaust the completion budget before extraction is complete.
             payload["reasoning"] = {"enabled": False}
+        elif (urlsplit(self.config["chat_url"]).hostname or "").rstrip(".") == "api.anthropic.com" and model == "claude-haiku-5-5":
+            payload["thinking"] = {"type": "disabled"}
         return await self.request("chat", "/chat/completions", payload)
 
     async def embed(self, texts):
