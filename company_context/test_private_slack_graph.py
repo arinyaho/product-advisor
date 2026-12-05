@@ -478,10 +478,8 @@ def test_frozen_search_profile_retains_embedding_backup_without_retaining_chat_k
     assert requests[-1][2] == {}
 
 
-def test_openrouter_chat_retry_after_pauses_other_model_calls(monkeypatch):
-    openrouter = graph.private_textbooks.OPENROUTER
-    models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT,
-                                    "external_provider": "openrouter"}, ingestion=True)
+def test_a_chat_retry_after_pauses_other_model_calls(monkeypatch):
+    models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
     requests = []
 
     async def run():
@@ -518,10 +516,8 @@ def test_openrouter_chat_retry_after_pauses_other_model_calls(monkeypatch):
     assert not models.failed and models.failure_code is None
 
 
-def test_openrouter_terminal_failure_releases_requests_waiting_on_cooldown(monkeypatch):
-    openrouter = graph.private_textbooks.OPENROUTER
-    models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT,
-                                    "external_provider": "openrouter"}, ingestion=True)
+def test_a_terminal_failure_releases_requests_waiting_on_cooldown(monkeypatch):
+    models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
 
     async def run():
         second_started = asyncio.Event()
@@ -549,10 +545,8 @@ def test_openrouter_terminal_failure_releases_requests_waiting_on_cooldown(monke
 
 
 @pytest.mark.parametrize(("retry_after", "expected_requests"), (("0", 3), ("45", 1)))
-def test_openrouter_chat_retry_caps_attempts_and_long_waits(monkeypatch, retry_after, expected_requests):
-    openrouter = graph.private_textbooks.OPENROUTER
-    models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT,
-                                    "external_provider": "openrouter"}, ingestion=True)
+def test_a_chat_retry_caps_attempts_and_long_waits(monkeypatch, retry_after, expected_requests):
+    models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
 
     async def post(url, json, headers):
         return httpx.Response(429, headers={"Retry-After": retry_after}, request=httpx.Request("POST", url),
@@ -822,9 +816,8 @@ def test_blank_openrouter_key_is_rejected_by_the_profile(tmp_path):
 
 
 @pytest.mark.parametrize("finishes, calls_made", [(["length", "stop"], 2), (["length", "length"], 2)])
-def test_an_openrouter_graph_build_asks_once_more_after_five_seconds_when_an_extraction_is_cut_off(finishes, calls_made):
-    models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT, "external_provider": "openrouter"},
-                                    ingestion=True)
+def test_a_graph_build_asks_once_more_after_five_seconds_when_an_extraction_is_cut_off(finishes, calls_made):
+    models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
     calls, waits = [], []
 
     async def post(url, json, headers):
@@ -850,7 +843,7 @@ def test_an_openrouter_graph_build_asks_once_more_after_five_seconds_when_an_ext
     assert (result, len(calls), waits) == ("complete graph" if finishes[-1] == "stop" else None, calls_made, [5])
 
 
-def test_an_anthropic_graph_build_waits_out_a_chat_rate_limit(monkeypatch):
+def test_a_graph_build_waits_out_a_chat_rate_limit_from_any_provider():
     models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT, "chat_url": "https://api.anthropic.com/v1",
                                      "chat_model": "claude-haiku-5-5"}, ingestion=True)
     requests = []
