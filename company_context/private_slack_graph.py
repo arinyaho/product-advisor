@@ -72,11 +72,16 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
                 except TimeoutError:
                     continue
             retry = self.chat_rate_limit if kind == "chat" and attempt < CHAT_RATE_LIMIT_RETRIES else None
+            limited = False
+
+            def rate_limit(headers, attempt=attempt):
+                nonlocal limited
+                limited = True
+                return retry(headers, attempt)
+
             output, delay = await super()._request_once(
-                kind, endpoint, payload, backoff, fallback,
-                chat_rate_limit=(lambda headers: retry(headers, attempt)) if retry else None,
-            )
-            if delay is None or retry is None:
+                kind, endpoint, payload, backoff, fallback, chat_rate_limit=rate_limit if retry else None)
+            if delay is None or not limited:
                 return output, delay
 
     def chat_rate_limit(self, headers, attempt):

@@ -287,7 +287,7 @@ def test_embedding_fallback_accepts_any_administrator_endpoint():
     [
         ("error", "private partial response", None, True),
         ("stop", "  ", None, True),
-        ("length", "private partial response", None, False),
+        ("length", "private partial response", None, True),
         ("content_filter", "", None, False),
         ("stop", "", "private refusal", False),
     ],
@@ -458,3 +458,45 @@ def test_model_client_never_follows_redirects_or_reads_proxy_env(monkeypatch):
     with pytest.raises(RuntimeError):
         asyncio.run(Models(config()).embed(["synthetic text"]))
     assert seen["follow_redirects"] is False and seen["trust_env"] is False
+
+
+@pytest.mark.parametrize("model, thinking", [("claude-haiku-5-5", {"type": "disabled"}), ("claude-opus-5-5", None)])
+def test_extraction_turns_off_haiku_thinking_on_the_anthropic_api(monkeypatch, model, thinking):
+    payloads = []
+
+    async def post(self, url, **kwargs):
+        payloads.append(kwargs["json"])
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [{"finish_reason": "stop", "message": {"content": "complete graph"}}]})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    value = {**config(), "chat_url": "https://api.anthropic.com/v1", "chat_model": model}
+    del value["external_provider"]
+    assert asyncio.run(Models(value).extract("synthetic input")) == "complete graph"
+    assert payloads[0].get("thinking") == thinking
+
+
+@pytest.mark.parametrize("finishes, result", [(["length", "stop"], "complete graph"), (["length", "length"], None)])
+def test_a_graph_build_asks_once_more_when_an_extraction_is_cut_off(monkeypatch, tmp_path, finishes, result):
+    calls, waits = [], []
+
+    async def post(self, url, **kwargs):
+        calls.append(url)
+        finish = finishes[len(calls) - 1]
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"choices": [
+            {"finish_reason": finish, "message": {"content": "complete graph" if finish == "stop" else "partial graph"}}]})
+
+    async def sleep(delay):
+        waits.append(delay)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    value = {**config(), "chat_url": "https://api.anthropic.com/v1", "chat_model": "claude-haiku-5-5"}
+    del value["external_provider"]
+    model = Models(value, receipts=tmp_path / "receipts", ingestion=True)
+    if result:
+        assert asyncio.run(model.extract("synthetic input")) == result
+    else:
+        with pytest.raises(RuntimeError, match="empty or truncated"):
+            asyncio.run(model.extract("synthetic input"))
+    assert (len(calls), waits, model.failed) == (2, [5], result is None)
