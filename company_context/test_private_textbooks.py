@@ -424,10 +424,11 @@ def test_epub_preserves_blocks_and_omits_scripts_in_prefixed_xhtml():
     ]
 
 
-@pytest.mark.parametrize('limit,threshold', [('MAX_SNAPSHOT_CHARACTERS', 15), ('MAX_SNAPSHOT_RECORDS', 1)])
+@pytest.mark.parametrize('module,limit,threshold', [(private, 'MAX_CATALOG_CHARACTERS', 15),
+                                                     (private.context, 'MAX_SNAPSHOT_RECORDS', 1)])
 @pytest.mark.parametrize('legacy', [False, True])
-def test_upload_rejects_catalog_growth_past_corpus_limits(tmp_path, monkeypatch, limit, threshold, legacy):
-    monkeypatch.setattr(private.context, limit, threshold, raising=False)
+def test_upload_rejects_catalog_growth_past_corpus_limits(tmp_path, monkeypatch, module, limit, threshold, legacy):
+    monkeypatch.setattr(module, limit, threshold)
     monkeypatch.setattr(private.os, 'umask', lambda _: None)
     monkeypatch.setattr(sys, 'argv', ['private_textbooks.py', '--root', str(tmp_path), 'upload'])
 

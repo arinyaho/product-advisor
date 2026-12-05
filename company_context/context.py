@@ -35,7 +35,7 @@ CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
 CHUNK_CHARACTERS = 1600
 PROGRESS_SECONDS = 3
 MAX_SNAPSHOT_RECORDS = 100_000
-MAX_SNAPSHOT_CHARACTERS = 100_000_000
+MAX_SNAPSHOT_CHARACTERS = 300_000_000
 JIRA_TENANT = re.compile(r"[a-z0-9-]+\.atlassian\.net")
 JIRA_PROJECT = re.compile(r"[A-Z][A-Z0-9_]{0,29}")
 JIRA_ISSUE_ID = re.compile(r"[0-9]{1,32}")
@@ -105,7 +105,7 @@ class Corpus:
         if not isinstance(rows, list) or len(rows) > MAX_SNAPSHOT_RECORDS:
             raise ValueError("Provide at most 100000 authorized source records")
         if sum(len(r.get("text", "")) for r in rows if isinstance(r.get("text"), str)) > MAX_SNAPSHOT_CHARACTERS:
-            raise ValueError("Snapshot exceeds the 100 million character memory bound")
+            raise ValueError(f"Snapshot exceeds the {MAX_SNAPSHOT_CHARACTERS:,} character memory bound")
         self.snapshot = snapshot
         self.principal = snapshot["principal"]
         self.records, self.chunks, self.by_content = {}, {}, {}
