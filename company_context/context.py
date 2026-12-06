@@ -45,6 +45,7 @@ JIRA_TENANT = re.compile(r"[a-z0-9-]+\.atlassian\.net")
 JIRA_PROJECT = re.compile(r"[A-Z][A-Z0-9_]{0,29}")
 JIRA_ISSUE_ID = re.compile(r"[0-9]{1,32}")
 JIRA_CONNECTION = re.compile(r"[a-f0-9]{64}")
+SLACK_MENTION = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
 
 
 def digest(value):
@@ -119,10 +120,21 @@ class Corpus:
         self.extraction_profile = snapshot.get("extraction_profile")
         if self.extraction_profile not in (None, *EXTRACTION_PROFILES):
             raise ValueError("Unknown extraction profile")
+        self.people = snapshot.get("people", {})
+        if not isinstance(self.people, dict) or any(
+                not isinstance(key, str) or not key.strip() or not isinstance(entry, dict) or set(entry) != {"name", "aliases"}
+                or not isinstance(entry["name"], str) or not entry["name"].strip() or not isinstance(entry["aliases"], list)
+                or any(not isinstance(alias, str) or not alias.strip() for alias in entry["aliases"])
+                for key, entry in self.people.items()):
+            raise ValueError("The people directory maps each person_id to a name and a list of aliases")
+        # The business profile names authors by person_id; a missing key is the earlier shape and must fail.
+        self.requires_person_id = self.extraction_profile == "business"
+        self.keyword_index = None
         self.records, self.chunks, self.by_content = {}, {}, {}
         self.document_ids, self.native_chunks = {}, {}
         self.native_document_chunks = {}
         self.source_chunks = {}
+        self.chunk_people = {}
         for source in rows:
             for key in ("source_id", "source_type", "url", "title", "text"):
                 if not isinstance(source.get(key), str) or not source[key].strip():
@@ -131,8 +143,12 @@ class Corpus:
                 raise ValueError("Unknown source type")
             if source.get("record_kind") not in ("source", "summary"):
                 raise ValueError("Records are sources or summaries, never verified facts")
-            if "author" not in source or not (source["author"] is None or isinstance(source["author"], str)):
-                raise ValueError("Provide the author or an explicit null when unknown")
+            resolved = dict(source, author=self.author(source)[1])
+            if "message_spans" in source:
+                if not isinstance(source["message_spans"], list) or not all(isinstance(span, dict) for span in source["message_spans"]):
+                    raise ValueError("Message spans must exactly partition captured text")
+                resolved["message_spans"] = [dict(span, author=self.author(span)[1]) if "person_id" in span else span
+                                             for span in source["message_spans"]]
             source_url(source["url"])
             validate_slack_source(source)
             if "provider_scope" in source:
@@ -171,7 +187,8 @@ class Corpus:
             if identity in self.records:
                 raise ValueError("Duplicate source identity; choose one current revision per snapshot")
             self.records[identity] = source
-            self.document_ids[identity] = "doc-" + digest(source)
+            # Real names enter identity because the header shows them; aliases and other people do not.
+            self.document_ids[identity] = "doc-" + digest(resolved)
             self.native_document_chunks[self.document_ids[identity]] = []
             self.source_chunks[identity] = []
             if source.get("chunking") == "slack-messages-v1":
@@ -182,16 +199,24 @@ class Corpus:
             else:
                 raise ValueError("Unknown source chunking version")
             for start, end in ranges:
-                chunk = {key: value for key, value in source.items() if key not in ("text", "message_spans")}
+                chunk = {key: value for key, value in resolved.items() if key not in ("text", "message_spans", "person_id")}
                 chunk.update(start=start, end=end, text=source["text"][start:end])
+                authors = [self.author(source)]
                 if "message_spans" in source:
-                    chunk["messages"] = [m for m in source["message_spans"] if m["end"] > start and m["start"] < end]
+                    held = [m for m in source["message_spans"] if m["end"] > start and m["start"] < end]
+                    authors = [self.author(m) for m in held]
+                    chunk["messages"] = [{key: value for key, value in m.items() if key != "person_id"}
+                                         for m in resolved["message_spans"] if m["end"] > start and m["start"] < end]
                     root = next((m for m in source["message_spans"] if m["ts"] == source.get("thread_ts")), None)
                     if root and start >= root["end"]:
                         stop = min(root["end"], root["start"] + 1600)
                         chunk["root_context"] = {"text": source["text"][root["start"]:stop], "start": root["start"], "end": stop, "truncated": stop < root["end"], "url": root["url"]}
                 chunk["chunk_id"] = "source-" + digest(chunk)[:32]
                 self.chunks[chunk["chunk_id"]] = chunk
+                people = [{"person_id": person, "name": name, "role": "author"} for person, name in authors if name]
+                people += [{"person_id": person, "name": self.people[person]["name"], "role": "mentioned"}
+                           for person in SLACK_MENTION.findall(chunk["text"]) if person in self.people]
+                self.chunk_people[chunk["chunk_id"]] = list({json.dumps(row): row for row in people}.values())
                 self.source_chunks[identity].append(chunk["chunk_id"])
                 rendered = sanitize_text_for_encoding(self.render(chunk))
                 self.by_content[rendered] = chunk
@@ -202,6 +227,19 @@ class Corpus:
                 self.native_chunks[native_id] = chunk
                 self.native_document_chunks[self.document_ids[identity]].append(native_id)
         self.version = digest(snapshot)
+
+    def author(self, row):
+        """Return (person_id, name) for a record's or message span's author."""
+        if "person_id" not in row:
+            if self.requires_person_id:
+                raise ValueError("Business snapshots name every record and message span author by person_id, or null with an author name")
+        elif row["person_id"] is not None:
+            if row["person_id"] not in self.people or "author" in row:
+                raise ValueError("A person_id names a people directory entry and replaces the author name")
+            return row["person_id"], self.people[row["person_id"]]["name"]
+        if "author" not in row or not (row["author"] is None or isinstance(row["author"], str)):
+            raise ValueError("Provide the author or an explicit null when unknown")
+        return None, row["author"]
 
     @staticmethod
     def render(chunk):

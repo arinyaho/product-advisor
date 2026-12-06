@@ -29,7 +29,7 @@ def profile(tmp_path_factory):
 
 def record():
     return {"source_id": "slack:1", "source_type": "slack", "url": "https://example.slack.com/archives/C123/p123",
-            "title": "Synthetic", "text": "A synthetic message", "author": None, "record_kind": "source",
+            "title": "Synthetic", "text": "A synthetic message", "person_id": None, "author": None, "record_kind": "source",
             "collected_at": "2026-01-01T00:00:00+00:00", "updated_at": None, "occurred_at": None,
             "slack_conversation": {"id": "C123", "is_im": False, "is_mpim": False, "is_private": False}}
 
@@ -57,6 +57,18 @@ def test_only_authorized_slack_sources_and_canonical_links():
     payload["records"][0]["slack_conversation"]["is_private"] = True
     with pytest.raises(ValueError):
         graph.snapshot(payload)
+
+
+def test_bizmap_snapshots_carry_the_people_directory_and_reject_the_author_name_shape():
+    people = {"U1": {"name": "김민수", "aliases": ["minsu"]}}
+    row = {**record(), "person_id": "U1"}
+    del row["author"]
+    assert graph.snapshot({"revision": "a" * 64, "records": [row], "people": people})["people"] == people
+    with pytest.raises(ValueError):
+        graph.snapshot({"revision": "a" * 64, "records": [row]})
+    old = {key: value for key, value in record().items() if key != "person_id"}
+    with pytest.raises(ValueError, match="person_id"):
+        graph.snapshot({"revision": "a" * 64, "records": [old], "people": people})
 
 
 def test_workspace_sources_are_explicitly_enabled_and_canonical():
@@ -278,7 +290,7 @@ def test_a_first_batch_takes_the_newest_documents_by_their_last_modification(tmp
 def chunked_message(number, sent):
     row = message(number, sent)
     return {**row, "chunking": "slack-messages-v1",
-            "message_spans": [{"ts": "1.0", "url": row["url"], "start": 0, "end": len(row["text"])}]}
+            "message_spans": [{"ts": "1.0", "url": row["url"], "person_id": None, "author": None, "start": 0, "end": len(row["text"])}]}
 
 
 def test_batches_over_records_with_and_without_slack_chunking_finish(tmp_path, profile, monkeypatch):

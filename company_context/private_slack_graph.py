@@ -285,7 +285,7 @@ def snapshot(request, *, workspace_sources=False):
         if not source_is_approved(row, workspace_sources):
             raise ValueError("Invalid graph source")
     result = {"principal": WORKSPACE_PRINCIPAL if workspace_sources else SLACK_PRINCIPAL, "records": records,
-              "extraction_profile": EXTRACTION_PROFILE}
+              "people": request.get("people", {}), "extraction_profile": EXTRACTION_PROFILE}
     context.Corpus(result)
     return result
 
