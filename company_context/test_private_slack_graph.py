@@ -144,6 +144,19 @@ def test_search_rejects_a_generation_without_a_profile(tmp_path):
         asyncio.run(graph.search(tmp_path, {"query": "Synthetic decision"}))
 
 
+def test_a_generation_built_under_another_business_profile_refuses_search_as_a_settings_change(tmp_path, monkeypatch):
+    root = tmp_path / "generation"
+    root.mkdir(mode=0o700)
+    fields = graph.approved_model_fields(SETTINGS)
+    with monkeypatch.context() as earlier:
+        earlier.setitem(graph.context.EXTRACTION_PROFILES, "business", {"language": "Korean", "entity_types_guidance": "earlier"})
+        graph.private_textbooks.write(root / "ready.json", {"profile_id": graph.profile_id(fields, "r1")})
+    graph.private_textbooks.write(root / "model-config.json", {**fields, "settings_revision": "r1"})
+    with pytest.raises(graph.ModelSettingsFailure) as refused:
+        asyncio.run(graph.search(root, {"query": "Synthetic decision"}))
+    assert refused.value.code == "graph_model_settings_invalid"
+
+
 def test_failed_build_leaves_no_ready_candidate(tmp_path, profile):
     async def fail(*args, **kwargs):
         (tmp_path / "index").mkdir()
