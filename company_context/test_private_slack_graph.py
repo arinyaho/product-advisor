@@ -29,7 +29,7 @@ def profile(tmp_path_factory):
 
 def record():
     return {"source_id": "slack:1", "source_type": "slack", "url": "https://example.slack.com/archives/C123/p123",
-            "title": "Synthetic", "text": "A synthetic message", "author": None, "record_kind": "source",
+            "title": "Synthetic", "text": "A synthetic message", "person_id": None, "author": None, "record_kind": "source",
             "collected_at": "2026-01-01T00:00:00+00:00", "updated_at": None, "occurred_at": None,
             "slack_conversation": {"id": "C123", "is_im": False, "is_mpim": False, "is_private": False}}
 
@@ -57,6 +57,18 @@ def test_only_authorized_slack_sources_and_canonical_links():
     payload["records"][0]["slack_conversation"]["is_private"] = True
     with pytest.raises(ValueError):
         graph.snapshot(payload)
+
+
+def test_bizmap_snapshots_carry_the_people_directory_and_reject_the_author_name_shape():
+    people = {"U1": {"name": "김민수", "aliases": ["minsu"]}}
+    row = {**record(), "person_id": "U1"}
+    del row["author"]
+    assert graph.snapshot({"revision": "a" * 64, "records": [row], "people": people})["people"] == people
+    with pytest.raises(ValueError):
+        graph.snapshot({"revision": "a" * 64, "records": [row]})
+    old = {key: value for key, value in record().items() if key != "person_id"}
+    with pytest.raises(ValueError, match="person_id"):
+        graph.snapshot({"revision": "a" * 64, "records": [old], "people": people})
 
 
 def test_workspace_sources_are_explicitly_enabled_and_canonical():
@@ -99,6 +111,14 @@ def test_output_sources_come_only_from_snapshot():
     assert safe["results"][0]["title"] == "Synthetic"
 
 
+def test_graph_relations_reach_bizmap_with_their_relation_types():
+    corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [record()]}))
+    result = {"graph": [{"kind": "relationship", "source": "김민수", "target": "과제", "relation_types": ["담당", "참여"], "directed": True,
+                         "description": "Derived", "sources": [{"url": record()["url"]}]}], "results": []}
+    item = graph.safe_results(result, corpus)["graph"][0]
+    assert (item["from"], item["to"], item["relation_types"], item["directed"]) == ("김민수", "과제", ["담당", "참여"], True)
+
+
 def test_workspace_search_outputs_only_snapshot_canonical_document_links():
     row = workspace_document("drive")
     extra = workspace_document("notion")["url"]
@@ -122,6 +142,19 @@ def test_search_rejects_a_generation_without_a_profile(tmp_path):
     graph.private_textbooks.write(tmp_path / "ready.json", {})
     with pytest.raises(graph.ModelSettingsFailure):
         asyncio.run(graph.search(tmp_path, {"query": "Synthetic decision"}))
+
+
+def test_a_generation_built_under_another_business_profile_refuses_search_as_a_settings_change(tmp_path, monkeypatch):
+    root = tmp_path / "generation"
+    root.mkdir(mode=0o700)
+    fields = graph.approved_model_fields(SETTINGS)
+    with monkeypatch.context() as earlier:
+        earlier.setitem(graph.context.EXTRACTION_PROFILES, "business", {"language": "Korean", "entity_types_guidance": "earlier"})
+        graph.private_textbooks.write(root / "ready.json", {"profile_id": graph.profile_id(fields, "r1")})
+    graph.private_textbooks.write(root / "model-config.json", {**fields, "settings_revision": "r1"})
+    with pytest.raises(graph.ModelSettingsFailure) as refused:
+        asyncio.run(graph.search(root, {"query": "Synthetic decision"}))
+    assert refused.value.code == "graph_model_settings_invalid"
 
 
 def test_failed_build_leaves_no_ready_candidate(tmp_path, profile):
@@ -149,14 +182,14 @@ def test_build_failure_reports_only_failure_category_and_last_progress(tmp_path,
     assert not (tmp_path / "index").exists()
 
 
-def published_generation(path, rows, profile, principal="private-slack-owner", config=None):
+def published_generation(path, rows, profile, principal="private-slack-owner", config=None, people=None):
     path.mkdir(mode=0o700)
     index = path / "index"
     index.mkdir(mode=0o700)
     workspace = index / "index" / "company-context"
     workspace.mkdir(mode=0o700, parents=True)
     (path / "ready.json").write_text(json.dumps({"profile_id": profile[0]}))
-    prior = {"principal": principal, "records": rows, "extraction_profile": graph.EXTRACTION_PROFILE}
+    prior = {"principal": principal, "records": rows, "extraction_profile": graph.EXTRACTION_PROFILE, **({"people": people} if people else {})}
     if config is None:
         config = graph.context.index_config(SimpleNamespace(config=profile[1]), graph.context.Corpus(prior))
     (index / "ready.json").write_text(json.dumps({"snapshot": graph.context.digest(prior), "config": config}))
@@ -235,6 +268,22 @@ def test_batch_builds_changed_records_before_newer_new_ones_and_withdraws_later_
     assert seen["progress"] == {"processed_count": 1, "batch_total": 2, "retained_count": 1, "total_count": 6}
 
 
+def test_a_changed_real_name_counts_toward_the_batch_and_is_not_retained(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    people = {"U1": {"name": "김민수", "aliases": []}, "U2": {"name": "김예은", "aliases": []}}
+    authored = {**message(1, "2026-01-03T00:00:00+00:00"), "person_id": "U1"}
+    mentioning = message(2, "2026-01-02T00:00:00+00:00", text="<@U1> 확인 부탁해요")
+    other = {**message(3, "2026-01-01T00:00:00+00:00"), "person_id": "U2"}
+    for row in (authored, other):
+        del row["author"]
+    previous = published_generation(tmp_path / "previous", [authored, mentioning, other], profile, people=people)
+    renamed = {**people, "U1": {"name": "김민수(퇴사)", "aliases": []}}
+    seen, result = planned_batch(tmp_path / "candidate", {
+        "revision": "a" * 64, "previous": str(previous), "people": renamed, "records": [authored, mentioning, other]}, profile)
+    assert seen["records"] == [other, authored]
+    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:3", "slack:1"], [], 1)
+
+
 def test_a_document_that_only_gains_its_modification_time_keeps_its_extraction(tmp_path, profile, monkeypatch):
     monkeypatch.setattr(graph, "BATCH_SIZE", 1)
     undated = {**workspace_document("drive"), "source_revision": "r1"}
@@ -270,7 +319,7 @@ def test_a_first_batch_takes_the_newest_documents_by_their_last_modification(tmp
 def chunked_message(number, sent):
     row = message(number, sent)
     return {**row, "chunking": "slack-messages-v1",
-            "message_spans": [{"ts": "1.0", "url": row["url"], "start": 0, "end": len(row["text"])}]}
+            "message_spans": [{"ts": "1.0", "url": row["url"], "person_id": None, "author": None, "start": 0, "end": len(row["text"])}]}
 
 
 def test_batches_over_records_with_and_without_slack_chunking_finish(tmp_path, profile, monkeypatch):
@@ -924,9 +973,9 @@ def test_bizmap_graphs_extract_in_korean_with_business_entity_types(monkeypatch,
     assert built["addon_params"]["language"] == "Korean"
     assert "Requirement" in built["addon_params"]["entity_types_guidance"]
     assert "addon_params" not in graph.context.engine(tmp_path, models, building=True, extraction_profile=other.extraction_profile)
-    assert graph.context.index_config(models, bizmap)["extraction_profile"] == built["addon_params"]
+    assert graph.context.index_config(models, bizmap)["extraction_profile"] == graph.context.ontology.PROFILE
     assert "extraction_profile" not in graph.context.index_config(models, other)
-    assert graph.context.index_config(models, extraction_profile="business")["extraction_profile"] == built["addon_params"]
+    assert graph.context.index_config(models, extraction_profile="business")["extraction_profile"] == graph.context.ontology.PROFILE
 
 
 def test_a_build_counts_the_cut_off_replies_it_used():

@@ -285,7 +285,7 @@ def snapshot(request, *, workspace_sources=False):
         if not source_is_approved(row, workspace_sources):
             raise ValueError("Invalid graph source")
     result = {"principal": WORKSPACE_PRINCIPAL if workspace_sources else SLACK_PRINCIPAL, "records": records,
-              "extraction_profile": EXTRACTION_PROFILE}
+              "people": request.get("people", {}), "extraction_profile": EXTRACTION_PROFILE}
     context.Corpus(result)
     return result
 
@@ -341,11 +341,18 @@ def same_text_and_link(old, row):
     return (old["text"], old["url"]) == (row["text"], row["url"])
 
 
-def plan_batch(records, old_records):
+def same_names(row, people, old_people):
+    try:
+        return context.named_source(row, people, True) == context.named_source(row, old_people, True)
+    except ValueError:
+        return False
+
+
+def plan_batch(records, old_records, people, old_people):
     unchanged, pending = [], []
     for row in records:
         old = old_records.get(row["source_id"])
-        if old and same_apart_from_timestamps(old, row):
+        if old and same_apart_from_timestamps(context.named_source(old, old_people, True), context.named_source(row, people, True)):
             unchanged.append(old)
         else:
             pending.append(row)
@@ -353,7 +360,8 @@ def plan_batch(records, old_records):
     pending.sort(key=lambda row: row["source_id"] not in old_records)
     batch, later = pending[:BATCH_SIZE], pending[BATCH_SIZE:]
     retained = [old_records[row["source_id"]] for row in later
-                if row["source_id"] in old_records and same_text_and_link(old_records[row["source_id"]], row)]
+                if row["source_id"] in old_records and same_text_and_link(old_records[row["source_id"]], row)
+                and same_names(old_records[row["source_id"]], people, old_people)]
     return unchanged, batch, retained, len(later)
 
 
@@ -374,7 +382,8 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         reuse = previous is not None and context.reusable(json.loads((previous / "ready.json").read_text()), prior, models,
                                                                    source["extraction_profile"])
         old_records = {row["source_id"]: row for row in prior["records"]} if reuse else {}
-        unchanged, batch, retained, remaining = plan_batch(source["records"], old_records)
+        unchanged, batch, retained, remaining = plan_batch(source["records"], old_records, context.directory(source["people"]),
+                                                           context.directory(prior.get("people", {}) if reuse else {}))
         plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining)
         progress.write_text(json.dumps({
             "processed_count": len(unchanged), "batch_total": len(unchanged) + len(batch),
@@ -455,8 +464,8 @@ def safe_results(result, corpus, *, workspace_sources=False):
         if row["kind"] == "entity":
             item["name"] = str(row.get("name", ""))[:500]
         else:
-            item["from"] = str(row.get("source", ""))[:500]
-            item["to"] = str(row.get("target", ""))[:500]
+            item.update({"from": str(row.get("source", ""))[:500], "to": str(row.get("target", ""))[:500],
+                         "relation_types": row["relation_types"], "directed": row["directed"]})
         graph.append(item)
     results = [{"url": row["url"], "title": allowed[row["url"]], "text": row["text"][:4000]}
                for row in result.get("results", [])[:10] if row.get("url") in allowed and isinstance(row.get("text"), str)]
