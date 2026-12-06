@@ -440,7 +440,10 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
             json.dump(counts, stream)
         temporary.replace(root / "ready.json")
         published = True
-        context.save_responses(root.parent / RESPONSE_STORE, index, request, previous)
+        try:
+            context.save_responses(root.parent / RESPONSE_STORE, index, request, previous)
+        except OSError as failure:
+            print(f"Extraction responses were not stored: {failure}", file=sys.stderr)
         return counts
     except ModelSettingsFailure:
         raise

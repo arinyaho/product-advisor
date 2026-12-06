@@ -997,6 +997,15 @@ def test_a_batch_that_fails_after_its_build_writes_no_responses(tmp_path, profil
     assert not (tmp_path / "extraction-responses.json").exists()
 
 
+def test_a_published_generation_stays_built_when_its_responses_cannot_be_stored(tmp_path, profile, capsys):
+    MarkerModels.prompts = []
+    with patch.object(graph.context, "save_responses", side_effect=OSError("synthetic disk full")):
+        first = generation(tmp_path, "generation-1", [marker_record(1, "KEPTMARK")], profile)
+    assert generation_extractions(first)
+    assert not (tmp_path / "extraction-responses.json").exists()
+    assert "synthetic disk full" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("content", ("", "{not json", '{"slack:1": "synthetic"}', "[]"))
 def test_an_unreadable_store_counts_as_empty_and_is_rewritten(tmp_path, content, profile):
     MarkerModels.prompts = []
