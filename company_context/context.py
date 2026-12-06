@@ -24,7 +24,7 @@ from lightrag.utils import EmbeddingFunc, TruncatedResponse, sanitize_text_for_e
 from lightrag.utils_pipeline import make_custom_chunk_id
 import numpy as np
 
-from company_context import ontology
+from company_context import keywords, ontology
 
 
 ENGINE_VERSION = "1.5.7"
@@ -905,7 +905,8 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         await verify_chunks(corpus, rag)
     finally:
         await close_engine(rag)
-    ready = {"snapshot": corpus.version, "principal": corpus.principal, "source_count": len(corpus.records), "chunk_count": len(corpus.chunks), "config": index_config(models, corpus), "model_calls": models.calls, "workspace": workspace}
+    keywords.write(corpus, directory / keywords.FILE)
+    ready = {"snapshot": corpus.version, "principal": corpus.principal, "source_count": len(corpus.records), "chunk_count": len(corpus.chunks), "config": index_config(models, corpus), "model_calls": models.calls, "workspace": workspace, "keyword_index": keywords.FILE}
     if pipeline_documents:
         ready["pipeline_documents"] = sorted(pipeline_documents)
     (directory / "ready.json").write_text(json.dumps(ready, ensure_ascii=False))
@@ -918,6 +919,12 @@ async def open_index(directory, models):
     corpus = Corpus(json.loads((directory / "snapshot.json").read_text()), set(ready.get("pipeline_documents", [])))
     if ready["snapshot"] != corpus.version or ready["config"] != index_config(models, corpus):
         raise ValueError("Snapshot or model configuration differs from the completed build")
+    # Generations published before the keyword index search graph-only; one built with it must keep it.
+    if "keyword_index" in ready:
+        if ready["keyword_index"] != keywords.FILE or not (directory / keywords.FILE).is_file():
+            raise ValueError("The generation's keyword index is missing")
+        keywords.check(directory / keywords.FILE, corpus)
+        corpus.keyword_index = directory / keywords.FILE
     rag = engine(directory / "index", models, workspace=ready.get("workspace", "company-context"))
     await rag.initialize_storages()
     try:
@@ -988,7 +995,8 @@ async def search(corpus, rag, query, mode="mix", k=5):
     if (mode not in ("mix", "naive") or type(k) is not int or not 1 <= k <= 20 or len(query.strip()) > 8000
             or not meets_min_rag_query_weight(query)):
         raise ValueError("Use mode mix/naive, k 1..20 and a query of up to 8000 characters that weighs at least 3, where a Korean, Chinese or Japanese character weighs 2 and any other character 1")
-    result = {"snapshot": corpus.version, "retrieval": {"requested_mode": mode, "actual_mode": None, "status": "unavailable", "fallback": False, "profile": "graph-source-context-v3"}, "evidence_status": "unavailable", "results": [], "graph": [], "graph_coverage": {"native_records": 0, "returned": 0, "omitted": 0, "untraceable": 0, "tokens": 0, "token_limit": 6000}}
+    result = {"snapshot": corpus.version, "retrieval": {"requested_mode": mode, "actual_mode": None, "status": "unavailable", "fallback": False, "profile": "graph-source-context-v3",
+                                                        "keyword_index": "ready" if corpus.keyword_index else "absent"}, "evidence_status": "unavailable", "results": [], "graph": [], "graph_coverage": {"native_records": 0, "returned": 0, "omitted": 0, "untraceable": 0, "tokens": 0, "token_limit": 6000}}
     if not corpus.records:
         result["retrieval"].update(actual_mode=mode, status="ready")
         result["evidence_status"] = "no_matches"
@@ -1002,6 +1010,10 @@ async def search(corpus, rag, query, mode="mix", k=5):
         for hit in raw.get("data", {}).get("chunks", []):
             chunk = corpus.by_content[hit["content"]]
             selected[chunk["chunk_id"]] = chunk
+        ranked = [list(selected)]
+        if corpus.keyword_index:
+            ranked += keywords.search(corpus.keyword_index, query, corpus.people)
+        fused = keywords.fuse(ranked)
         data = raw.get("data", {})
         if mode == "mix" and (data.get("entities") or data.get("relationships")):
             types = {row["entity_name"]: row.get("entity_type") for row in data.get("entities", [])}
@@ -1010,9 +1022,9 @@ async def search(corpus, rag, query, mode="mix", k=5):
                 nodes = await rag.chunk_entity_relation_graph.get_nodes_batch(missing)
                 types.update({name: (node or {}).get("entity_type") for name, node in nodes.items()})
             result["graph"], result["graph_coverage"] = graph_context(corpus, data, rag.tokenizer, types)
-        result["results"] = [corpus.read(identity) for identity in list(selected)[:k]]
+        result["results"] = [corpus.read(identity) for identity in fused[:k]]
         result["retrieval"].update(actual_mode=mode, status="ready")
-        result["evidence_status"] = "candidates_require_source_review" if selected or result["graph"] else "no_matches"
+        result["evidence_status"] = "candidates_require_source_review" if fused or result["graph"] else "no_matches"
         return result
     except Exception as error:
         result["retrieval"]["error_type"] = type(error).__name__
