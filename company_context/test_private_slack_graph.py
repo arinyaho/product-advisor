@@ -111,12 +111,12 @@ def test_output_sources_come_only_from_snapshot():
     assert safe["results"][0]["title"] == "Synthetic"
 
 
-def test_graph_relations_reach_bizmap_with_their_relation_type():
+def test_graph_relations_reach_bizmap_with_their_relation_types():
     corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [record()]}))
-    result = {"graph": [{"kind": "relationship", "source": "김민수", "target": "과제", "relation_type": "담당", "directed": True,
+    result = {"graph": [{"kind": "relationship", "source": "김민수", "target": "과제", "relation_types": ["담당", "참여"], "directed": True,
                          "description": "Derived", "sources": [{"url": record()["url"]}]}], "results": []}
     item = graph.safe_results(result, corpus)["graph"][0]
-    assert (item["from"], item["to"], item["relation_type"], item["directed"]) == ("김민수", "과제", "담당", True)
+    assert (item["from"], item["to"], item["relation_types"], item["directed"]) == ("김민수", "과제", ["담당", "참여"], True)
 
 
 def test_workspace_search_outputs_only_snapshot_canonical_document_links():

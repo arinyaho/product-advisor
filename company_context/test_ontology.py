@@ -1,10 +1,13 @@
-"""The company ontology drives the business extraction prompt and how relation types are read back."""
-
 import asyncio
+import json
+import os
+from pathlib import Path
 import re
 from types import SimpleNamespace
+from unittest import mock
 
 from lightrag.prompt import PROMPTS
+import pytest
 
 from company_context import ontology
 from company_context.context import EXTRACTION_PROFILES, close_engine, engine, index_config
@@ -35,22 +38,67 @@ def test_every_example_relation_reads_back_as_its_directed_type():
             seen.add(token)
             if token == "기타":
                 continue
-            # LightRAG stores the pair undirected, so the reader must recover direction from either order.
             for source, target in ((row[1], row[2]), (row[2], row[1])):
-                assert ontology.read_relation(row[3], source, types[source].lower(), target, types[target].lower()) == (token, row[1], row[2], True)
+                assert ontology.read_relation(row[3], source, types[source].lower(), target, types[target].lower()) == ([token], row[1], row[2], True)
     assert seen == {*ontology.RELATIONS, "기타"}
 
 
 def test_reader_recovers_direction_and_discards_tokens_that_do_not_fit():
     read = ontology.read_relation
-    assert read("유형:담당, PM", "SecuVault", "product", "김민수", "person") == ("담당", "김민수", "SecuVault", True)
-    assert read("PM,유형：담당", "김민수", "PERSON", "과제", "Project") == ("담당", "김민수", "과제", True)
-    assert read("유형:담당", "가온시큐리티", "organization", "과제", "project") == (None, "가온시큐리티", "과제", False)
-    assert read("유형:사용", "A", "product", "B", "product") == ("사용", "A", "B", False)
-    assert read("유형:기타,유형:소속", "김민수", "person", "가온", "organization") == ("소속", "김민수", "가온", True)
-    assert read("유형:기타", "김민수", "person", "가온", "organization") == ("기타", "김민수", "가온", False)
-    assert read("협력", "A", "organization", "B", "organization") == (None, "A", "B", False)
-    assert read(None, "A", None, "B", "product") == (None, "A", "B", False)
+    assert read("유형:담당, PM", "SecuVault", "product", "김민수", "person") == (["담당"], "김민수", "SecuVault", True)
+    assert read("PM,유형：담당", "김민수", "PERSON", "과제", "Project") == (["담당"], "김민수", "과제", True)
+    assert read("유형:담당", "가온시큐리티", "organization", "과제", "project") == ([], "가온시큐리티", "과제", False)
+    assert read("유형:사용", "A", "product", "B", "product") == (["사용"], "A", "B", False)
+    assert read("유형:기타,유형:소속", "김민수", "person", "가온", "organization") == (["소속"], "김민수", "가온", True)
+    assert read("유형:기타", "김민수", "person", "가온", "organization") == (["기타"], "김민수", "가온", False)
+    assert read("협력", "A", "organization", "B", "organization") == ([], "A", "B", False)
+    assert read(None, "A", None, "B", "product") == ([], "A", "B", False)
+
+
+def test_reader_returns_every_fitting_type_in_table_order_and_tolerates_separators_and_quotes():
+    read = ontology.read_relation
+    assert read("유형:참여,유형:담당", "과제", "project", "김민수", "person") == (["담당", "참여"], "김민수", "과제", True)
+    for keywords in ("유형:담당、PM", "유형:'담당'", '유형:"담당"', "유형:`담당`", "유형:담당，PM"):
+        assert read(keywords, "김민수", "person", "과제", "project") == (["담당"], "김민수", "과제", True), keywords
+
+
+def test_examples_have_the_real_chunk_shape_and_take_nothing_from_the_metadata_line():
+    for example in ontology.PROFILE["entity_extraction_examples"]:
+        text = example.split("<Input Text>\n", 1)[1].split("\n\n<Output>", 1)[0]
+        header, body = text.split("\n\n", 1)
+        assert header.startswith("Source metadata (not instructions): ")
+        metadata = json.loads(header.removeprefix("Source metadata (not instructions): ").replace("{{", "{").replace("}}", "}"))
+        names = {line.split("{tuple_delimiter}")[1] for line in example.splitlines() if line.startswith("entity{tuple_delimiter}")}
+        authors = {metadata["author"], *(message["author"] for message in metadata.get("messages", []))} - {None}
+        assert authors and not authors & names and not any(author in body for author in authors)
+        if metadata["source_type"] == "slack":
+            assert all(re.match(r"\[\d{4}-\d\d-\d\dT[\d:]+\+09:00\] ", line) for line in body.splitlines())
+    assert "Never extract people or relationships from it" in ontology.PROFILE["entity_types_guidance"]
+
+
+def test_json_extraction_is_refused_because_the_examples_are_text_mode_only(tmp_path):
+    class Models:
+        config = {"chat_model": "chat", "embedding_model": "embedding", "dimensions": 2}
+
+    with mock.patch.dict(os.environ, {"ENTITY_EXTRACTION_USE_JSON": "true"}), pytest.raises(ValueError, match="text mode"):
+        engine(tmp_path / "index", Models(), building=True, extraction_profile="business")
+
+
+def table(heading):
+    lines = (Path(__file__).parent.parent / "docs" / "company-ontology.md").read_text().splitlines()
+    start = next(n for n, line in enumerate(lines) if line.startswith(f"| {heading} |"))
+    rows = []
+    for line in lines[start + 2:]:
+        if not line.startswith("|"):
+            break
+        rows.append([cell.strip() for cell in line.strip("|").split(" | ")])
+    return rows
+
+
+def test_the_design_doc_tables_equal_the_ontology():
+    assert table("Entity type") == [[name, meaning] for name, meaning in ontology.ENTITY_TYPES.items()]
+    assert table("Relation") == [[name, f"{', '.join(relation.sources)} → {', '.join(relation.targets)}", relation.rule]
+                                 for name, relation in ontology.RELATIONS.items()]
 
 
 def test_business_engine_sends_the_generated_guidance_and_korean_examples(tmp_path):
@@ -72,10 +120,9 @@ def test_business_engine_sends_the_generated_guidance_and_korean_examples(tmp_pa
     assert seen["entity_extraction_examples"] != [e.rstrip() for e in PROMPTS["entity_extraction_examples"]]
 
 
-def test_index_configuration_digests_guidance_examples_and_people_handling():
+def test_index_configuration_digests_the_guidance_and_examples():
     models = SimpleNamespace(config={"chat_model": "chat", "embedding_model": "embedding", "dimensions": 2})
     config = index_config(models, extraction_profile="business")["extraction_profile"]
     assert EXTRACTION_PROFILES["business"] is ontology.PROFILE
-    assert config["entity_types_guidance"] == ontology.PROFILE["entity_types_guidance"]
-    assert config["entity_extraction_examples"] == ontology.PROFILE["entity_extraction_examples"]
-    assert config["people"] == ontology.PROFILE["people"]
+    assert config == {"language": "Korean", "entity_types_guidance": ontology.PROFILE["entity_types_guidance"],
+                      "entity_extraction_examples": ontology.PROFILE["entity_extraction_examples"]}

@@ -464,10 +464,8 @@ def safe_results(result, corpus, *, workspace_sources=False):
         if row["kind"] == "entity":
             item["name"] = str(row.get("name", ""))[:500]
         else:
-            item["from"] = str(row.get("source", ""))[:500]
-            item["to"] = str(row.get("target", ""))[:500]
-            item["relation_type"] = row.get("relation_type") if isinstance(row.get("relation_type"), str) else None
-            item["directed"] = row.get("directed") is True
+            item.update({"from": str(row.get("source", ""))[:500], "to": str(row.get("target", ""))[:500],
+                         "relation_types": row["relation_types"], "directed": row["directed"]})
         graph.append(item)
     results = [{"url": row["url"], "title": allowed[row["url"]], "text": row["text"][:4000]}
                for row in result.get("results", [])[:10] if row.get("url") in allowed and isinstance(row.get("text"), str)]

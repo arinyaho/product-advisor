@@ -29,7 +29,7 @@ def test_graph_connects_original_sources_outside_top_chunks_without_declaring_ov
     result = asyncio.run(search(value, rag, "Which opportunity changed?", k=1))
     assert result["results"] == [value.read(first["chunk_id"])]
     entity, relation = result["graph"]
-    assert entity["name"] == "North" and relation["target"] == "Pilot" and relation["relation_type"] is None
+    assert entity["name"] == "North" and relation["target"] == "Pilot" and relation["relation_types"] == []
     assert {r["source_id"] for r in entity["sources"]} == {"meeting-1", "meeting-2"}
     ref = next(r for r in entity["sources"] if r["source_id"] == "meeting-2")
     assert ref["record_kind"] == "summary" and ref["derived_from"] == ["https://example.com/meeting"]
@@ -82,7 +82,7 @@ def test_graph_relations_carry_their_ontology_type_and_direction_without_reorder
     rag = SimpleNamespace(aquery_data=AsyncMock(return_value=raw), tokenizer=SimpleNamespace(encode=list), chunk_entity_relation_graph=store)
     result = asyncio.run(search(value, rag, "의료 과제 담당자", k=1))
     relations = [row for row in result["graph"] if row["kind"] == "relationship"]
-    assert [(r["relation_type"], r["source"], r["target"], r["directed"]) for r in relations] == [
-        ("담당", "김민수", "의료 과제", True), (None, "가온", "의료 과제", False), ("사용", "A", "B", False)]
+    assert [(r["relation_types"], r["source"], r["target"], r["directed"]) for r in relations] == [
+        (["담당"], "김민수", "의료 과제", True), ([], "가온", "의료 과제", False), (["사용"], "A", "B", False)]
     assert [r["description"] for r in relations] == ["김민수가 PM이다.", "Mistyped.", "Products."]
     assert "김민수" not in store.get_nodes_batch.await_args.args[0]

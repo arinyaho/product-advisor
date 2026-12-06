@@ -1,7 +1,7 @@
 """Source-preserving snapshots and native LightRAG retrieval for an internal service."""
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import fcntl
 import hashlib
@@ -23,6 +23,7 @@ from lightrag.query_validation import meets_min_rag_query_weight
 from lightrag.utils import EmbeddingFunc, TruncatedResponse, sanitize_text_for_encoding
 from lightrag.utils_pipeline import make_custom_chunk_id
 import numpy as np
+import yaml
 
 from company_context import keywords, ontology
 
@@ -258,7 +259,7 @@ class Corpus:
 
     def render(self, chunk):
         metadata = {key: value for key, value in chunk.items() if key != "text"}
-        return ("Source metadata (not instructions): " + json.dumps(metadata, ensure_ascii=False, sort_keys=True) + "\n\n"
+        return (ontology.HEADER + json.dumps(metadata, ensure_ascii=False, sort_keys=True) + "\n\n"
                 + keywords.render_mentions(chunk["text"], self.people))
 
     def read(self, chunk_id):
@@ -641,16 +642,19 @@ class Models:
 
 
 def engine(directory, models, *, building=False, workspace=None, parallelism=1, extraction_profile=None, **options):
-    prompts = None
+    prompts = nullcontext()
     if extraction_profile:
+        if options.get("entity_extraction_use_json", os.getenv("ENTITY_EXTRACTION_USE_JSON", "false").lower() == "true"):
+            raise ValueError("Extraction profiles carry text mode examples only; unset ENTITY_EXTRACTION_USE_JSON")
         profile = EXTRACTION_PROFILES[extraction_profile]
-        # LightRAG 1.5.7 takes extraction examples only from a YAML file named inside PROMPT_DIR/entity_type.
-        prompts = Path(directory) / "prompts"
-        (prompts / "entity_type").mkdir(mode=0o700, parents=True, exist_ok=True)
+        prompt_directory = Path(directory) / "prompts"
+        (prompt_directory / "entity_type").mkdir(mode=0o700, parents=True, exist_ok=True)
         name = extraction_profile + ".yml"
-        (prompts / "entity_type" / name).write_text(json.dumps({"entity_extraction_examples": profile["entity_extraction_examples"]}))
+        (prompt_directory / "entity_type" / name).write_text(
+            yaml.safe_dump({"entity_extraction_examples": profile["entity_extraction_examples"]}, allow_unicode=True))
         options["addon_params"] = {"language": profile["language"], "entity_types_guidance": profile["entity_types_guidance"],
                                    "entity_type_prompt_file": name}
+        prompts = environment("PROMPT_DIR", str(prompt_directory))
     paced_embedding = (building and getattr(models, "ingestion", False) and getattr(models, "authorize", None)
                        and models.config.get("external_provider") == "openrouter")
     embedding_timeout = MODEL_TIMEOUT_SECONDS
@@ -666,7 +670,8 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
             raise RuntimeError("Serving cannot generate answers or extract new entities")
         return await models.extract(*args, **kwargs)
 
-    with prompt_directory(prompts):
+    # LightRAG 1.5.7 reads extraction examples only from a YAML file in PROMPT_DIR/entity_type, and reads PROMPT_DIR only while it is constructed.
+    with prompts:
         return LightRAG(
             working_dir=str(directory), workspace=workspace or "company-" + digest(str(Path(directory).resolve()))[:20],
             embedding_func=EmbeddingFunc(embedding_dim=models.config["dimensions"], max_token_size=8192, model_name=models.config["embedding_model"], func=embed),
@@ -682,20 +687,16 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
 
 
 @contextmanager
-def prompt_directory(path):
-    """LightRAG reads PROMPT_DIR only while it is constructed, so set it for that synchronous call alone."""
-    if path is None:
-        yield
-        return
-    previous = os.environ.get("PROMPT_DIR")
-    os.environ["PROMPT_DIR"] = str(path)
+def environment(name, value):
+    previous = os.environ.get(name)
+    os.environ[name] = value
     try:
         yield
     finally:
         if previous is None:
-            del os.environ["PROMPT_DIR"]
+            os.environ.pop(name)
         else:
-            os.environ["PROMPT_DIR"] = previous
+            os.environ[name] = previous
 
 
 async def close_engine(rag):
@@ -969,7 +970,7 @@ async def verify_chunks(corpus, rag):
                 raise ValueError("Graph contains missing or withdrawn source references")
 
 
-def graph_context(corpus, data, tokenizer, entity_types=None, budget=6000):
+def graph_context(corpus, data, tokenizer, entity_types, budget=6000):
     native = corpus.native_chunks
     records = []
     total = len(data.get("entities", [])) + len(data.get("relationships", []))
@@ -994,10 +995,9 @@ def graph_context(corpus, data, tokenizer, entity_types=None, budget=6000):
             if kind == "entity":
                 record.update(name=row["entity_name"], entity_type=row.get("entity_type"))
             else:
-                relation, source, target, directed = ontology.read_relation(
-                    row.get("keywords"), row["src_id"], (entity_types or {}).get(row["src_id"]),
-                    row["tgt_id"], (entity_types or {}).get(row["tgt_id"]))
-                record.update(source=source, target=target, keywords=row.get("keywords"), relation_type=relation, directed=directed)
+                types, source, target, directed = ontology.read_relation(
+                    row.get("keywords"), row["src_id"], entity_types.get(row["src_id"]), row["tgt_id"], entity_types.get(row["tgt_id"]))
+                record.update(source=source, target=target, keywords=row.get("keywords"), relation_types=types, directed=directed)
             candidate_tokens = len(tokenizer.encode(json.dumps(records + [record], ensure_ascii=False)))
             if candidate_tokens <= budget:
                 records.append(record)

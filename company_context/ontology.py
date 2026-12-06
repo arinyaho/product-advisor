@@ -1,6 +1,26 @@
-"""The company ontology: entity and relation types that generate the `business` extraction profile and read relation types back."""
-
+import json
 import re
+from typing import NamedTuple
+
+
+class Relation(NamedTuple):
+    sources: tuple
+    targets: tuple
+    rule: str
+
+
+class ExampleEntity(NamedTuple):
+    name: str
+    type: str
+    description: str
+
+
+class ExampleRelation(NamedTuple):
+    source: str
+    target: str
+    relation: str
+    keyword: str
+    description: str
 
 
 ENTITY_TYPES = {
@@ -15,69 +35,81 @@ ENTITY_TYPES = {
     "Document": "A named written document: proposal, plan, contract, report, specification or minutes, with its version when stated",
 }
 
-# name: (from types, to types, meaning and extraction rule)
 RELATIONS = {
-    "소속": (("Person",), ("Organization",), "Works for or belongs to it"),
-    "담당": (("Person",), ("Project", "Deliverable", "Product", "Organization"), "The text names the person as PM, 책임자, 담당자 or owner of it (for an Organization, the account owner). The role word goes in the description"),
-    "참여": (("Person",), ("Project", "Event"), "The text names the person as a member or attendee. Writing a message is not participation"),
-    "발주": (("Organization",), ("Project",), "Orders, funds or administers the project (발주처, 전담기관, 주무부처)"),
-    "수요": (("Organization",), ("Project",), "Will use or buy the result (수요처, 수요기관, 실증기관), only when the text says so"),
-    "수행": (("Organization",), ("Project",), "Carries it out, as 주관, 공동, 참여 or 위탁 기관; the role goes in the description"),
-    "요구": (("Project", "Organization"), ("Requirement",), "Imposes the requirement. Organization only when no project is named"),
-    "대응": (("Deliverable", "Product"), ("Requirement",), "Is built or used to meet the requirement; whether it is met goes in the description"),
-    "산출": (("Project",), ("Deliverable", "Product"), "The project produces it as an output"),
-    "사용": (("Project", "Deliverable", "Product"), ("Product", "Technology"), "Uses it as is. The default when a product link is stated without detail"),
-    "확장": (("Project", "Deliverable"), ("Product",), "Adds to or develops the product"),
-    "일정": (("Event",), ("Project", "Deliverable"), "The milestone belongs to it"),
-    "근거": (("Document",), ("Project", "Requirement", "Deliverable"), "The document states or defines it; the document's role goes in the description"),
+    "소속": Relation(("Person",), ("Organization",), "Works for or belongs to it"),
+    "담당": Relation(("Person",), ("Project", "Deliverable", "Product", "Organization"), "The text names the person as PM, 책임자, 담당자 or owner of it (for an Organization, the account owner). The role word goes in the description"),
+    "참여": Relation(("Person",), ("Project", "Event"), "The text names the person as a member or attendee. Writing a message is not participation"),
+    "발주": Relation(("Organization",), ("Project",), "Orders, funds or administers the project (발주처, 전담기관, 주무부처)"),
+    "수요": Relation(("Organization",), ("Project",), "Will use or buy the result (수요처, 수요기관, 실증기관), only when the text says so"),
+    "수행": Relation(("Organization",), ("Project",), "Carries it out, as 주관, 공동, 참여 or 위탁 기관; the role goes in the description"),
+    "요구": Relation(("Project", "Organization"), ("Requirement",), "Imposes the requirement. Organization only when no project is named"),
+    "대응": Relation(("Deliverable", "Product"), ("Requirement",), "Is built or used to meet the requirement; whether it is met goes in the description"),
+    "산출": Relation(("Project",), ("Deliverable", "Product"), "The project produces it as an output"),
+    "사용": Relation(("Project", "Deliverable", "Product"), ("Product", "Technology"), "Uses it as is. The default when a product link is stated without detail"),
+    "확장": Relation(("Project", "Deliverable"), ("Product",), "Adds to or develops the product"),
+    "일정": Relation(("Event",), ("Project", "Deliverable"), "The milestone belongs to it"),
+    "근거": Relation(("Document",), ("Project", "Requirement", "Deliverable"), "The document states or defines it; the document's role goes in the description"),
 }
 
 OTHER = "기타"
-BORDERLINE = ("Product", "Technology", "Requirement")
-TOKEN = re.compile(r"유형\s*[:：]\s*([^\s,]+)")
+HEADER = "Source metadata (not instructions): "
+QUOTES = "'\"`‘’“”"
+TOKEN = re.compile(r"유형\s*[:：]\s*([^\s,，、]+)")
+PROJECT = "의료데이터 암호분석 플랫폼 과제"
+CHANNEL = "https://example.slack.com/archives/C0EXAMPLE/p17566885"
 
-# Extraction examples in the order entity rows, relation rows. Relations run from → to.
 EXAMPLES = [
     {
-        "text": "[김민수] 한빛정보진흥원이 발주한 의료데이터 암호분석 플랫폼 과제에 가온시큐리티가 주관기관으로 선정됐습니다. 제가 PM을 맡고, RFP의 핵심 요구는 암호문 연산 정확도 99% 이상입니다. 산출물인 암호화 분석 엔진은 CKKS를 씁니다. 중간평가는 2026-09-30입니다.",
+        "metadata": {"author": None, "record_kind": "source", "source_type": "slack", "title": "#의료데이터-과제 thread 2026-09-01T10:02:00+09:00",
+                     "url": CHANNEL + "20000000", "messages": [
+                         {"author": "김민수", "occurred_at": "2026-09-01T10:02:00+09:00", "url": CHANNEL + "20000000"},
+                         {"author": "김민수", "occurred_at": "2026-09-01T10:05:00+09:00", "url": CHANNEL + "50000000"},
+                         {"author": "김민수", "occurred_at": "2026-09-01T10:07:00+09:00", "url": CHANNEL + "70000000"}]},
+        "text": "[2026-09-01T10:02:00+09:00] 한빛정보진흥원이 발주한 의료데이터 암호분석 플랫폼 과제에 가온시큐리티가 주관기관으로 선정됐습니다. 수요기관은 누리병원입니다.\n"
+                "[2026-09-01T10:05:00+09:00] PM은 제가 맡고, 가온시큐리티 소속 @박지은 님이 과제 참여 인력으로 등록됐습니다.\n"
+                "[2026-09-01T10:07:00+09:00] RFP의 핵심 요구는 암호문 연산 정확도 99% 이상입니다. 과제 산출물인 암호화 분석 엔진이 이 요구에 대응하고 CKKS를 씁니다. 중간평가는 2026-09-30입니다.",
         "entities": [
-            ("의료데이터 암호분석 플랫폼 과제", "Project", "한빛정보진흥원이 발주하고 가온시큐리티가 주관하는 R&D 과제이다."),
-            ("한빛정보진흥원", "Organization", "의료데이터 암호분석 플랫폼 과제를 발주한 전담기관이다."),
-            ("가온시큐리티", "Organization", "의료데이터 암호분석 플랫폼 과제의 주관기관이다."),
-            ("김민수", "Person", "가온시큐리티 소속으로 의료데이터 암호분석 플랫폼 과제의 PM이다."),
-            ("암호문 연산 정확도", "Requirement", "과제 RFP가 요구하는 암호문 연산 정확도이며 목표는 99% 이상이다."),
-            ("암호화 분석 엔진", "Deliverable", "의료데이터 암호분석 플랫폼 과제가 만드는 분석 엔진이다."),
-            ("CKKS", "Technology", "암호화 분석 엔진이 쓰는 동형암호 방식이다."),
-            ("의료데이터 암호분석 플랫폼 과제 중간평가 2026-09-30", "Event", "의료데이터 암호분석 플랫폼 과제의 중간평가 일정이다."),
+            ExampleEntity(PROJECT, "Project", "한빛정보진흥원이 발주하고 가온시큐리티가 주관기관으로 수행하는 과제이다."),
+            ExampleEntity("한빛정보진흥원", "Organization", "의료데이터 암호분석 플랫폼 과제를 발주했다."),
+            ExampleEntity("가온시큐리티", "Organization", "의료데이터 암호분석 플랫폼 과제의 주관기관으로 선정됐다."),
+            ExampleEntity("누리병원", "Organization", "의료데이터 암호분석 플랫폼 과제의 수요기관이다."),
+            ExampleEntity("박지은", "Person", "가온시큐리티 소속이며 의료데이터 암호분석 플랫폼 과제의 참여 인력으로 등록됐다."),
+            ExampleEntity("암호문 연산 정확도", "Requirement", "과제 RFP의 핵심 요구이며 목표는 99% 이상이다."),
+            ExampleEntity("암호화 분석 엔진", "Deliverable", "과제 산출물이며 암호문 연산 정확도 요구에 대응하고 CKKS를 쓴다."),
+            ExampleEntity("CKKS", "Technology", "암호화 분석 엔진이 쓰는 방식이다."),
+            ExampleEntity(PROJECT + " 중간평가 2026-09-30", "Event", "의료데이터 암호분석 플랫폼 과제의 중간평가 일정이다."),
         ],
         "relations": [
-            ("한빛정보진흥원", "의료데이터 암호분석 플랫폼 과제", "발주", "전담기관", "한빛정보진흥원이 과제를 발주했다."),
-            ("가온시큐리티", "의료데이터 암호분석 플랫폼 과제", "수행", "주관기관", "가온시큐리티가 주관기관으로 과제를 수행한다."),
-            ("김민수", "가온시큐리티", "소속", "", "김민수는 가온시큐리티 소속이다."),
-            ("김민수", "의료데이터 암호분석 플랫폼 과제", "담당", "PM", "김민수가 과제의 PM을 맡는다."),
-            ("의료데이터 암호분석 플랫폼 과제", "암호문 연산 정확도", "요구", "RFP", "과제 RFP가 암호문 연산 정확도 99% 이상을 요구한다."),
-            ("의료데이터 암호분석 플랫폼 과제", "암호화 분석 엔진", "산출", "", "과제의 산출물이 암호화 분석 엔진이다."),
-            ("암호화 분석 엔진", "암호문 연산 정확도", "대응", "", "암호화 분석 엔진이 정확도 요구에 대응하며 충족 여부는 아직 언급되지 않았다."),
-            ("암호화 분석 엔진", "CKKS", "사용", "", "암호화 분석 엔진이 CKKS를 쓴다."),
-            ("의료데이터 암호분석 플랫폼 과제 중간평가 2026-09-30", "의료데이터 암호분석 플랫폼 과제", "일정", "중간평가", "2026-09-30 중간평가는 과제의 일정이다."),
+            ExampleRelation("한빛정보진흥원", PROJECT, "발주", "", "한빛정보진흥원이 과제를 발주했다."),
+            ExampleRelation("가온시큐리티", PROJECT, "수행", "주관기관", "가온시큐리티가 주관기관으로 과제를 수행한다."),
+            ExampleRelation("누리병원", PROJECT, "수요", "수요기관", "누리병원이 과제의 수요기관이다."),
+            ExampleRelation("박지은", "가온시큐리티", "소속", "", "박지은은 가온시큐리티 소속이다."),
+            ExampleRelation("박지은", PROJECT, "참여", "참여 인력", "박지은이 과제 참여 인력으로 등록됐다."),
+            ExampleRelation(PROJECT, "암호문 연산 정확도", "요구", "RFP", "과제 RFP가 암호문 연산 정확도 99% 이상을 요구한다."),
+            ExampleRelation(PROJECT, "암호화 분석 엔진", "산출", "", "암호화 분석 엔진이 과제의 산출물이다."),
+            ExampleRelation("암호화 분석 엔진", "암호문 연산 정확도", "대응", "", "암호화 분석 엔진이 정확도 요구에 대응하며 충족 여부는 언급되지 않았다."),
+            ExampleRelation("암호화 분석 엔진", "CKKS", "사용", "", "암호화 분석 엔진이 CKKS를 쓴다."),
+            ExampleRelation(PROJECT + " 중간평가 2026-09-30", PROJECT, "일정", "중간평가", "2026-09-30 중간평가는 과제의 일정이다."),
         ],
     },
     {
-        "text": "스마트시티 데이터 보호 사업 제안서 v2에 따르면 누리시청이 실증기관으로 사업 결과를 도입한다. 이 사업은 가온시큐리티의 SecuVault에 키 관리 기능을 추가한다. 박지은 선임연구원이 사업 참여 인력으로 등록됐다. 누리시청은 2025년에도 가온시큐리티와 협력했다.",
+        "metadata": {"author": "이서연", "record_kind": "source", "source_type": "docs", "title": "스마트시티 데이터 보호 사업 제안서 v2",
+                     "url": "https://drive.google.com/file/d/EXAMPLE/view"},
+        "text": "스마트시티 데이터 보호 사업 제안서 v2는 사업의 범위를 정의한다. 이 사업은 가온시큐리티의 SecuVault에 키 관리 기능을 추가한다. "
+                "사업 책임자는 정우진 수석이다. 누리시청과 가온시큐리티는 2025년에도 협력했다.",
         "entities": [
-            ("스마트시티 데이터 보호 사업", "Project", "누리시청이 실증기관으로 참여하는 사업이다."),
-            ("스마트시티 데이터 보호 사업 제안서 v2", "Document", "스마트시티 데이터 보호 사업의 제안서 2판이다."),
-            ("누리시청", "Organization", "스마트시티 데이터 보호 사업의 실증기관이다."),
-            ("가온시큐리티", "Organization", "SecuVault를 판매하는 회사이다."),
-            ("SecuVault", "Product", "가온시큐리티의 제품이며 이 사업에서 키 관리 기능이 추가된다."),
-            ("박지은", "Person", "스마트시티 데이터 보호 사업에 참여하는 선임연구원이다."),
+            ExampleEntity("스마트시티 데이터 보호 사업", "Project", "가온시큐리티의 SecuVault에 키 관리 기능을 추가하는 사업이다."),
+            ExampleEntity("스마트시티 데이터 보호 사업 제안서 v2", "Document", "스마트시티 데이터 보호 사업의 범위를 정의하는 제안서 2판이다."),
+            ExampleEntity("가온시큐리티", "Organization", "SecuVault를 가진 회사이며 2025년에 누리시청과 협력했다."),
+            ExampleEntity("SecuVault", "Product", "가온시큐리티의 제품이며 스마트시티 데이터 보호 사업에서 키 관리 기능이 추가된다."),
+            ExampleEntity("정우진", "Person", "스마트시티 데이터 보호 사업의 책임자인 수석이다."),
+            ExampleEntity("누리시청", "Organization", "2025년에도 가온시큐리티와 협력했다."),
         ],
         "relations": [
-            ("스마트시티 데이터 보호 사업 제안서 v2", "스마트시티 데이터 보호 사업", "근거", "제안서", "제안서 v2가 사업의 범위와 실증기관을 기술한다."),
-            ("누리시청", "스마트시티 데이터 보호 사업", "수요", "실증기관", "누리시청이 실증기관으로 사업 결과를 도입한다."),
-            ("스마트시티 데이터 보호 사업", "SecuVault", "확장", "키 관리", "사업이 SecuVault에 키 관리 기능을 추가한다."),
-            ("박지은", "스마트시티 데이터 보호 사업", "참여", "", "박지은이 사업 참여 인력으로 등록됐다."),
-            ("누리시청", "가온시큐리티", OTHER, "협력", "누리시청과 가온시큐리티는 2025년에도 협력했다."),
+            ExampleRelation("스마트시티 데이터 보호 사업 제안서 v2", "스마트시티 데이터 보호 사업", "근거", "제안서", "제안서 v2가 사업의 범위를 정의한다."),
+            ExampleRelation("스마트시티 데이터 보호 사업", "SecuVault", "확장", "키 관리", "사업이 SecuVault에 키 관리 기능을 추가한다."),
+            ExampleRelation("정우진", "스마트시티 데이터 보호 사업", "담당", "책임자", "정우진 수석이 사업 책임자이다."),
+            ExampleRelation("누리시청", "가온시큐리티", OTHER, "협력", "누리시청과 가온시큐리티는 2025년에도 협력했다."),
         ],
     },
 ]
@@ -85,16 +117,15 @@ EXAMPLES = [
 
 def guidance():
     entity_lines = "\n".join(f"- {name}: {meaning}" for name, meaning in ENTITY_TYPES.items())
-    relation_lines = "\n".join(f"- 유형:{name} ({', '.join(sources)} → {', '.join(targets)}): {rule}"
-                               for name, (sources, targets, rule) in RELATIONS.items())
-    product, technology, requirement = BORDERLINE
+    relation_lines = "\n".join(f"- 유형:{name} ({', '.join(relation.sources)} → {', '.join(relation.targets)}): {relation.rule}"
+                               for name, relation in RELATIONS.items())
     return f"""Classify each entity using one of the following types. If no type fits, use `Other`.
 
 {entity_lines}
 
-Borderline names are settled in this order: a sold proper name is a {product}, a named standard or algorithm is a {technology}, a demanded capability phrase is a {requirement}.
+Borderline names are settled in this order: a sold proper name is a Product, a named standard or algorithm is a Technology, a demanded capability phrase is a Requirement.
 
-The `Source metadata` line before each text only says where the text came from. Never extract entities or relationships from it. Extract a Person only where the text itself names the person.
+The `Source metadata` line before each text only says where the text came from. Never extract people or relationships from it; extract a Person only where the text itself names the person.
 
 Relationship types: put exactly one keyword `유형:<name>` first in relationship_keywords, using a name below, or `유형:{OTHER}` when none fits; other keywords may follow, separated by commas. Write the source entity and the target entity in the listed direction, and only between entities of the listed types.
 
@@ -106,41 +137,39 @@ Write each type name exactly as listed: entity types in English, relationship ty
 def examples():
     rendered = []
     for example in EXAMPLES:
-        types = {name: kind for name, kind, _ in example["entities"]}
-        rows = [f"entity{{tuple_delimiter}}{name}{{tuple_delimiter}}{kind}{{tuple_delimiter}}{description}"
-                for name, kind, description in example["entities"]]
-        for source, target, relation, extra, description in example["relations"]:
-            if relation != OTHER and read_relation(f"유형:{relation}", source, types[source], target, types[target])[1:] != (source, target, True):
-                raise ValueError(f"Example relation {source} → {target} does not fit {relation}")
-            keywords = ",".join(filter(None, (f"유형:{relation}", extra)))
-            rows.append(f"relation{{tuple_delimiter}}{source}{{tuple_delimiter}}{target}{{tuple_delimiter}}{keywords}{{tuple_delimiter}}{description}")
-        rendered.append("<Input Text>\n" + example["text"] + "\n\n<Output>\n" + "\n".join(rows) + "\n{completion_delimiter}")
+        source = HEADER + json.dumps(example["metadata"], ensure_ascii=False, sort_keys=True) + "\n\n" + example["text"]
+        rows = [f"entity{{tuple_delimiter}}{row.name}{{tuple_delimiter}}{row.type}{{tuple_delimiter}}{row.description}"
+                for row in example["entities"]]
+        rows += [f"relation{{tuple_delimiter}}{row.source}{{tuple_delimiter}}{row.target}{{tuple_delimiter}}"
+                 f"{','.join(filter(None, (f'유형:{row.relation}', row.keyword)))}{{tuple_delimiter}}{row.description}"
+                 for row in example["relations"]]
+        # LightRAG fills the delimiters with str.format, so the metadata's braces are doubled.
+        rendered.append("<Input Text>\n" + source.replace("{", "{{").replace("}", "}}") + "\n\n<Output>\n" + "\n".join(rows) + "\n{completion_delimiter}")
     return rendered
 
 
 def read_relation(keywords, source, source_type, target, target_type):
-    """Return (relation type, from, to, directed) for a graph edge.
-
-    LightRAG keeps one undirected edge per pair with the merged keyword set of every extraction, so the
-    type comes from its `유형:` token and the direction from the two entities' types. A token whose types
-    do not fit is discarded; `기타` is kept only when no typed token fits.
-    """
-    names = set(TOKEN.findall(keywords or ""))
+    """LightRAG keeps one undirected edge per entity pair, with the merged keywords of every extraction of that pair."""
+    names = {name.strip(QUOTES) for name in TOKEN.findall(keywords or "")}
     first, second = (source_type or "").lower(), (target_type or "").lower()
-    for name, (sources, targets, _) in RELATIONS.items():
-        if name not in names:
-            continue
-        sources, targets = {t.lower() for t in sources}, {t.lower() for t in targets}
+    types, directions = [], set()
+    for name, relation in RELATIONS.items():
+        sources, targets = {kind.lower() for kind in relation.sources}, {kind.lower() for kind in relation.targets}
         forward, backward = first in sources and second in targets, second in sources and first in targets
-        if forward or backward:
-            return (name, source, target, False) if forward and backward else (name, source, target, True) if forward else (name, target, source, True)
-    return (OTHER if OTHER in names else None), source, target, False
+        if name in names and (forward or backward):
+            types.append(name)
+            directions.add((forward, backward))
+    if not types:
+        return ([OTHER] if OTHER in names else []), source, target, False
+    if directions == {(True, False)}:
+        return types, source, target, True
+    if directions == {(False, True)}:
+        return types, target, source, True
+    return types, source, target, False
 
 
 PROFILE = {
     "language": "Korean",
     "entity_types_guidance": guidance(),
     "entity_extraction_examples": examples(),
-    # Chunk headers carry the author's real name from the snapshot's people directory; see context.Corpus.
-    "people": "person-id-directory-v1",
 }
