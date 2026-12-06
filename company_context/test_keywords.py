@@ -99,11 +99,13 @@ def test_directory_names_match_with_honorifics_particles_and_spacing_but_not_as_
     assert person("김민수진") == person("이가은님은요") == []
 
 
-def test_a_word_outside_the_directory_keeps_its_prefix_and_adds_its_stem_only_as_a_whole_word(tmp_path):
-    value = business([named("a", "U1", "박지은 보고서"), named("b", "U1", "박지훈 보고서"), named("c", "U1", "박지 보고서")], {"U1": {"name": "김민수", "aliases": []}})
+def test_a_word_and_its_particle_free_stem_are_searched_as_prefixes_while_a_directory_name_stays_whole(tmp_path):
+    value = business([named("a", "U1", "예산에서 빠진 항목"), named("b", "U1", "회의록 정리"), named("c", "U1", "박지훈 보고서"), named("d", "U2", "일정")],
+                     {"U1": {"name": "김민수", "aliases": []}, "U2": {"name": "박지은", "aliases": []}})
     path = written(tmp_path, value)
-    assert sorted(source_ids(value, keywords.search(path, "박지은", value.people)[0])) == ["drive:a", "drive:c"]
-    assert source_ids(value, keywords.search(path, "박지은이", value.people)[0]) == ["drive:a"]
+    assert source_ids(value, keywords.search(path, "예산을", value.people)[0]) == ["drive:a"]
+    assert source_ids(value, keywords.search(path, "회의를", value.people)[0]) == ["drive:b"]
+    assert source_ids(value, keywords.search(path, "박지은이", value.people)[0]) == ["drive:d"]
 
 
 def test_queries_titles_and_names_match_in_either_unicode_form(tmp_path):

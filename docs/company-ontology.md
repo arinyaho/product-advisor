@@ -62,7 +62,7 @@ Each build writes `keywords.sqlite` beside the generation: an SQLite FTS5 index 
 |---|---|
 | Words | The query is NFC-normalized and split on whitespace into at most 32 distinct words without edge punctuation. |
 | Names | A run of up to four words names a directory person when, ignoring spacing and edge punctuation, it equals the person's name or alias followed by an optional 님 or 씨 and an optional particle (김민수님이, 민수씨). The longest name wins, so a directory 이가 does not take the query 이가은. |
-| Other words | A word is searched as a prefix as written, plus its stem without one trailing particle as a whole word: 박지은 searches `"박지은"* OR "박지"`, which does not match 박지훈. |
+| Other words | A word is searched as a prefix as written and as its stem without one trailing particle: 예산을 searches `"예산을"* OR "예산"*`, which finds 예산에서 and 예산안. A directory name is searched as a prefix of the whole name, so 박지은 does not match 박지훈. |
 | Word list | Chunks holding every word, ordered by `bm25` with weights 1, 3 and 3 for text, title and people; when fewer than 20 match, chunks whose text or title holds any word are added. |
 | Person list | With a named person, that person's chunks from `chunk_people`: those whose text or title holds one of the other words, ordered by `bm25`, or newest first by message time when no other word remains. |
 | Fusion | The graph result's chunk order and these lists are fused by reciprocal rank fusion with offset 60, each list cut at 50, keeping the graph order among ties, in both `mix` and `naive`. Chunks only the keyword lists found are read from the corpus; entities and relations come from the graph result unchanged. |

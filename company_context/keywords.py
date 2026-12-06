@@ -133,7 +133,7 @@ def terms(pairs, people):
             start += count
             continue
         word, stem = pairs[start]
-        group = "(" + phrase(word) + "*" + (" OR " + phrase(stem) if stem != word else "") + ")"
+        group = "(" + phrase(word) + "*" + (" OR " + phrase(stem) + "*" if stem != word else "") + ")"
         groups.append(group)
         rest.append(group)
         start += 1
