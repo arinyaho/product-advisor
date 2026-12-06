@@ -150,8 +150,8 @@ def test_a_generation_built_under_another_business_profile_refuses_search_as_a_s
     fields = graph.approved_model_fields(SETTINGS)
     with monkeypatch.context() as earlier:
         earlier.setitem(graph.context.EXTRACTION_PROFILES, "business", {"language": "Korean", "entity_types_guidance": "earlier"})
-        graph.private_textbooks.write(root / "ready.json", {"profile_id": graph.profile_id(fields, "r1")})
-    graph.private_textbooks.write(root / "model-config.json", {**fields, "settings_revision": "r1"})
+        graph.private_textbooks.write(root / "ready.json", {"profile_id": graph.profile_id(fields)})
+    graph.private_textbooks.write(root / "model-config.json", fields)
     with pytest.raises(graph.ModelSettingsFailure) as refused:
         asyncio.run(graph.search(root, {"query": "Synthetic decision"}))
     assert refused.value.code == "graph_model_settings_invalid"
@@ -459,6 +459,90 @@ def test_profile_changes_with_the_engine_index_configuration(tmp_path, monkeypat
     assert graph.configured_profile(root)[0] != before[0]
 
 
+def test_profile_ignores_the_settings_file_identity_and_the_keys(tmp_path):
+    root = tmp_path / "settings"
+    root.mkdir(mode=0o700)
+    settings = {**SETTINGS, "chat_key": "synthetic-chat"}
+    graph.private_textbooks.write(root / "settings.json", settings)
+    before = graph.configured_profile(root)
+    graph.private_textbooks.write(root / "settings.json", settings)
+    assert graph.configured_profile(root)[0] == before[0]
+    graph.private_textbooks.write(root / "settings.json", {**settings, "chat_key": "rotated", "embedding_key": "added"})
+    assert graph.configured_profile(root)[0] == before[0]
+    for change in ({"chat_model": "another"}, {"embedding_model": "another"}, {"dimensions": 512},
+                   {"chat_url": "http://other:11434/v1"}):
+        graph.private_textbooks.write(root / "settings.json", {**settings, **change})
+        assert graph.configured_profile(root)[0] != before[0], change
+
+
+def test_resaved_settings_keep_a_built_generation_searchable(tmp_path):
+    root, generation = tmp_path / "settings", tmp_path / "generation"
+    root.mkdir(mode=0o700)
+    generation.mkdir(mode=0o700)
+    settings = {**SETTINGS, "chat_key": "synthetic-chat"}
+    graph.private_textbooks.write(root / "settings.json", settings)
+    profile = graph.configured_profile(root)
+    fields = graph.approved_model_fields(settings)
+    graph.private_textbooks.write(generation / "ready.json", {"profile_id": profile[0]})
+    graph.private_textbooks.write(generation / "model-config.json", fields)
+    request = {"revision": "a" * 64, "records": [record()], "profile_id": profile[0]}
+    for saved in (settings, {**settings, "chat_key": "rotated"}):
+        graph.private_textbooks.write(root / "settings.json", saved)
+        graph.require_profile(request, graph.configured_profile(root))
+        assert graph.frozen_model(generation, {"profile_id": profile[0]}, graph.configured_profile(root))["chat_model"] == "chat"
+    graph.private_textbooks.write(root / "settings.json", {**settings, "chat_model": "another"})
+    with pytest.raises(graph.ModelSettingsFailure, match="graph_model_profile_changed"):
+        graph.require_profile(request, graph.configured_profile(root))
+    with pytest.raises(graph.ModelSettingsFailure, match="graph_model_profile_changed"):
+        graph.frozen_model(generation, {"profile_id": profile[0]}, graph.configured_profile(root))
+
+
+def test_a_rotated_key_reaches_a_built_generation_and_no_key_is_copied_into_it(tmp_path):
+    settings_root, candidate = tmp_path / "settings", tmp_path / "candidate"
+    settings_root.mkdir(mode=0o700)
+    candidate.mkdir(mode=0o700)
+    settings = {**SETTINGS, "embedding_key": "old-key"}
+    graph.private_textbooks.write(settings_root / "settings.json", settings)
+    profile = graph.configured_profile(settings_root)
+    request = {"revision": "a" * 64, "records": [record()], "profile_id": profile[0]}
+    valid = {"old-key"}
+    sent = []
+
+    async def post(url, json, headers):
+        sent.append(headers)
+        response = httpx.Response(200 if headers.get("Authorization", "")[7:] in valid else 401,
+                                  request=httpx.Request("POST", url),
+                                  json={"data": [{"index": 0, "embedding": [1] * SETTINGS["dimensions"]}]})
+        return response
+
+    async def open_index(_index, models):
+        await models.embed(["Synthetic question"])
+        return corpus, rag
+
+    graph_store = SimpleNamespace(get_all_nodes=AsyncMock(return_value=[]), get_all_edges=AsyncMock(return_value=[]))
+    rag = SimpleNamespace(chunk_entity_relation_graph=graph_store)
+    corpus = SimpleNamespace(records={"slack:1": record()}, chunks=[1], principal=graph.SLACK_PRINCIPAL)
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    with patch.object(graph.context, "build", new_callable=AsyncMock), \
+            patch.object(graph.context, "open_index", open_index), \
+            patch.object(graph.context, "save_responses"), \
+            patch.object(graph.context, "search", AsyncMock(return_value={"retrieval": {"status": "ready"}})), \
+            patch.object(graph.context, "close_engine", new_callable=AsyncMock), \
+            patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        asyncio.run(graph.build_batch(candidate, request, profile=profile))
+        assert not (candidate / "model-credentials").exists()
+        assert "_key" not in (candidate / "model-config.json").read_text()
+        valid.clear()
+        valid.add("new-key")
+        graph.private_textbooks.write(settings_root / "settings.json", {**settings, "embedding_key": "new-key"})
+        arguments = SimpleNamespace(root=str(candidate), model_settings_root=str(settings_root), command="search",
+                                    parallelism=1, workspace_sources=False)
+        with patch.object(graph.sys, "stdin", StringIO('{"query": "Synthetic question"}')):
+            assert graph.main(arguments) == {"graph": [], "results": []}
+    assert sent[-1] == {"Authorization": "Bearer new-key"}
+
+
 def test_build_pins_profile_and_search_uses_frozen_models(tmp_path):
     settings_root, candidate = tmp_path / "settings", tmp_path / "candidate"
     settings_root.mkdir(mode=0o700)
@@ -479,36 +563,30 @@ def test_build_pins_profile_and_search_uses_frozen_models(tmp_path):
         result = asyncio.run(graph.build_batch(candidate, request, profile=profile))
         assert isinstance(build.await_args.args[2], graph.ConfiguredModels)
         assert result["profile_id"] == profile[0]
-        graph.private_textbooks.write(settings_file, {**settings, "embedding_key": "rotated-credential"})
+        graph.private_textbooks.write(settings_file, {**settings, "chat_model": "another-chat"})
         changed = graph.configured_profile(settings_root)
         assert changed[0] != profile[0]
         with pytest.raises(graph.ModelSettingsFailure, match="graph_model_profile_changed"):
             asyncio.run(graph.build_batch(tmp_path / "second", request, profile=changed))
         build.assert_awaited_once()
-        assert asyncio.run(graph.search(candidate, {"query": "Original evidence"})) == {"graph": [], "results": []}
+        assert asyncio.run(graph.search(candidate, {"query": "Original evidence"}, profile=profile)) == {"graph": [], "results": []}
         model = open_index.await_args.args[1]
         assert model.config["embedding_model"] == settings["embedding_model"]
         assert model.config["dimensions"] == settings["dimensions"]
-        assert graph.Path(model.config["embedding_key_file"]).read_text() == "synthetic-embedding"
+        assert model.config["embedding_key"] == "synthetic-embedding"
     assert (candidate / "model-config.json").stat().st_mode & 0o777 == 0o600
     assert "synthetic-embedding" not in (candidate / "model-config.json").read_text()
 
 
-def test_frozen_search_profile_retains_embedding_backup_without_retaining_chat_key(tmp_path, monkeypatch):
+def test_frozen_search_profile_keeps_the_embedding_backup_and_sends_it_no_key(tmp_path, monkeypatch):
     openrouter, local = graph.private_textbooks.OPENROUTER, LOCAL
-    config = {**graph.private_textbooks.OPENROUTER_DEFAULT, "dimensions": 2, "embedding_backup_url": local}
-    fields = graph.approved_model_fields(config)
-    profile = graph.profile_id(fields, "test")
-    credentials = tmp_path / "model-credentials"
-    credentials.mkdir(mode=0o700)
-    key = credentials / "embedding.key"
-    key.write_text("synthetic-provider-key")
-    key.chmod(0o600)
-    graph.private_textbooks.write(tmp_path / "model-config.json", {
-        **config, "embedding_key_file": str(key), "settings_revision": "test",
-    })
-    frozen = graph.frozen_model(tmp_path, {"profile_id": profile})
-    assert "chat_key_file" not in frozen
+    config = {**graph.private_textbooks.OPENROUTER_DEFAULT, "dimensions": 2, "embedding_backup_url": local,
+              "chat_key": "synthetic-chat-key", "embedding_key": "synthetic-provider-key"}
+    graph.private_textbooks.write(tmp_path / "settings.json", config)
+    profile = graph.configured_profile(tmp_path)
+    graph.private_textbooks.write(tmp_path / "model-config.json", graph.approved_model_fields(config))
+    frozen = graph.frozen_model(tmp_path, {"profile_id": profile[0]}, profile)
+    assert "embedding_backup_key" not in frozen
     models = graph.ConfiguredModels(frozen)
     requests = []
 
@@ -642,7 +720,7 @@ def test_native_batch_reopens_previous_and_extracts_only_new_source(tmp_path, pr
         assert any(added["text"] in prompt for prompt in prompts)
         assert all(original["text"] not in prompt for prompt in prompts)
         for root, records in ((previous, [original]), (candidate, [original, added])):
-            result = await graph.search(root, {"query": "Pilot evaluation"})
+            result = await graph.search(root, {"query": "Pilot evaluation"}, profile=profile)
             assert {row["url"] for row in result["results"]} == {row["url"] for row in records}
 
     with patch.object(graph, "ConfiguredModels", Models):
@@ -688,7 +766,7 @@ def test_parallel_batch_appends_to_a_serial_generation_with_searchable_provenanc
         for row in rows[1:]:
             assert any(row["text"] in prompt for prompt in seen)
         for path, subset in ((previous, rows[:1]), (candidate, rows)):
-            reply = await graph.search(path, {"query": "Pilot evaluation"})
+            reply = await graph.search(path, {"query": "Pilot evaluation"}, profile=profile)
             assert {row["url"] for row in reply["results"]} == {row["url"] for row in subset}
 
     with patch.object(graph, "ConfiguredModels", Models):
@@ -724,12 +802,12 @@ def test_workspace_generations_append_and_search_without_crossing_the_slack_scop
         }, workspace_sources=True, parallelism=2, profile=profile)
         assert summary["source_count"] == 3
         for path, rows in ((previous, [slack, drive]), (candidate, [slack, drive, notion])):
-            reply = await graph.search(path, {"query": "Pilot evaluation"}, workspace_sources=True)
+            reply = await graph.search(path, {"query": "Pilot evaluation"}, profile=profile, workspace_sources=True)
             assert {item["url"] for item in reply["results"]} == {row["url"] for row in rows}
         for path, workspace_sources in ((slack_only, True), (candidate, False)):
             with patch.object(graph.context, "search", new_callable=AsyncMock) as retrieve:
                 with pytest.raises(ValueError, match="scope differs"):
-                    await graph.search(path, {"query": "Pilot evaluation"}, workspace_sources=workspace_sources)
+                    await graph.search(path, {"query": "Pilot evaluation"}, profile=profile, workspace_sources=workspace_sources)
                 retrieve.assert_not_awaited()
 
     with patch.object(graph, "ConfiguredModels", Models):
@@ -791,7 +869,7 @@ def run_marker_batches(tmp_path, first, second, profile, parallelism=1):
         summary = await graph.build_batch(candidate, {"revision": "b" * 64, "records": second,
                                                       "previous": str(previous)}, parallelism=parallelism, profile=profile)
         assert summary["source_count"] == len(second)
-        reply = await graph.search(candidate, {"query": "Vendor update"})
+        reply = await graph.search(candidate, {"query": "Vendor update"}, profile=profile)
         assert {row["url"] for row in reply["results"]} == {row["url"] for row in second}
         return previous, candidate
 
@@ -1103,6 +1181,22 @@ def test_blank_openrouter_key_is_rejected_by_the_profile(tmp_path):
     graph.private_textbooks.write(root / "settings.json", settings)
     with pytest.raises(graph.ModelSettingsFailure):
         graph.configured_profile(root)
+
+
+def test_a_search_runs_while_the_openrouter_chat_key_it_never_sends_is_blank(tmp_path):
+    settings_root, generation = tmp_path / "settings", tmp_path / "generation"
+    settings_root.mkdir(mode=0o700)
+    generation.mkdir(mode=0o700)
+    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "embedding_key": "k"}
+    graph.private_textbooks.write(settings_root / "settings.json", settings)
+    arguments = SimpleNamespace(root=str(generation), model_settings_root=str(settings_root), command="search",
+                                parallelism=1, workspace_sources=False)
+    with patch.object(graph, "search", AsyncMock(return_value={"graph": [], "results": []})) as search, \
+            patch.object(graph.sys, "stdin", StringIO('{"query": "Synthetic question"}')):
+        assert graph.main(arguments) == {"graph": [], "results": []}
+    profile_id, config = search.await_args.kwargs["profile"]
+    assert profile_id == graph.profile_id(graph.approved_model_fields(settings))
+    assert config["embedding_key"] == "k" and "chat_key" not in config
 
 
 @pytest.mark.parametrize("finishes, calls_made", [(["length", "stop"], 2), (["length", "length"], 2)])
