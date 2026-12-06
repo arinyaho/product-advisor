@@ -1,7 +1,7 @@
 """Source-preserving snapshots and native LightRAG retrieval for an internal service."""
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import fcntl
 import hashlib
@@ -23,6 +23,9 @@ from lightrag.query_validation import meets_min_rag_query_weight
 from lightrag.utils import EmbeddingFunc, TruncatedResponse, sanitize_text_for_encoding
 from lightrag.utils_pipeline import make_custom_chunk_id
 import numpy as np
+import yaml
+
+from company_context import keywords, ontology
 
 
 ENGINE_VERSION = "1.5.7"
@@ -100,19 +103,40 @@ def validate_slack_source(source):
         raise ValueError("Slack private channels require the reader's confirmed membership")
 
 
-EXTRACTION_PROFILES = {"business": {"language": "Korean", "entity_types_guidance": """Classify each entity using one of the following types. If no type fits, use `Other`.
+EXTRACTION_PROFILES = {"business": ontology.PROFILE}
 
-- Project: A business engagement of the company, such as an R&D program, a commercial deal or a contracted task (사업, 과제, 과업)
-- Organization: Customers, partners, government agencies, institutions and teams, including the company's own departments
-- Person: Named individuals, with their role or affiliation when the text states it
-- Requirement: Something a customer, contract, program or regulation requires (요구사항, 규격, 조건)
-- Deliverable: Something the company has to produce or submit for a project (산출물, 보고서, 납품물)
-- Product: Products, solutions and services, the company's own or a third party's
-- Technology: Technical methods, algorithms and standards
-- Event: Meetings, reviews, contract signings, deadlines and other dated occurrences
-- Document: Named documents such as proposals, contracts, specifications and minutes
 
-Write each type name exactly as listed, in English."""}}
+def directory(people):
+    if not isinstance(people, dict) or any(
+            not isinstance(key, str) or not key.strip() or not isinstance(entry, dict) or set(entry) != {"name", "aliases"}
+            or not isinstance(entry["name"], str) or not entry["name"].strip() or not isinstance(entry["aliases"], list)
+            or any(not isinstance(alias, str) or not alias.strip() for alias in entry["aliases"])
+            for key, entry in people.items()):
+        raise ValueError("The people directory maps each person_id to a name and a list of aliases")
+    return {key: {"name": keywords.nfc(entry["name"]), "aliases": [keywords.nfc(alias) for alias in entry["aliases"]]}
+            for key, entry in people.items()}
+
+
+def author(row, people, requires_person_id):
+    if "person_id" not in row:
+        if requires_person_id:
+            raise ValueError("Business snapshots name every record and message span author by person_id, or null with an author name")
+    elif row["person_id"] is not None:
+        if row["person_id"] not in people or "author" in row:
+            raise ValueError("A person_id names a people directory entry and replaces the author name")
+        return people[row["person_id"]]["name"]
+    if "author" not in row or not (row["author"] is None or isinstance(row["author"], str)):
+        raise ValueError("Provide the author or an explicit null when unknown")
+    return row["author"]
+
+
+def named_source(source, people, requires_person_id):
+    named = dict(source, author=author(source, people, requires_person_id), text=keywords.render_mentions(source["text"], people))
+    if "message_spans" in source:
+        if not isinstance(source["message_spans"], list) or not all(isinstance(span, dict) for span in source["message_spans"]):
+            raise ValueError("Message spans must exactly partition captured text")
+        named["message_spans"] = [dict(span, author=author(span, people, requires_person_id)) for span in source["message_spans"]]
+    return named
 
 
 class Corpus:
@@ -129,10 +153,15 @@ class Corpus:
         self.extraction_profile = snapshot.get("extraction_profile")
         if self.extraction_profile not in (None, *EXTRACTION_PROFILES):
             raise ValueError("Unknown extraction profile")
+        self.people = directory(snapshot.get("people", {}))
+        requires_person_id = self.extraction_profile == "business"
+        referenced = set()
+        self.keyword_index = None
         self.records, self.chunks, self.by_content = {}, {}, {}
         self.document_ids, self.native_chunks = {}, {}
         self.native_document_chunks = {}
         self.source_chunks = {}
+        self.chunk_people = {}
         for source in rows:
             for key in ("source_id", "source_type", "url", "title", "text"):
                 if not isinstance(source.get(key), str) or not source[key].strip():
@@ -141,8 +170,10 @@ class Corpus:
                 raise ValueError("Unknown source type")
             if source.get("record_kind") not in ("source", "summary"):
                 raise ValueError("Records are sources or summaries, never verified facts")
-            if "author" not in source or not (source["author"] is None or isinstance(source["author"], str)):
-                raise ValueError("Provide the author or an explicit null when unknown")
+            named = named_source(source, self.people, requires_person_id)
+            spans = named.get("message_spans", [])
+            referenced.update(row["person_id"] for row in (source, *spans) if row.get("person_id"))
+            referenced.update(keywords.mentioned(source["text"], self.people))
             source_url(source["url"])
             validate_slack_source(source)
             if "provider_scope" in source:
@@ -181,7 +212,7 @@ class Corpus:
             if identity in self.records:
                 raise ValueError("Duplicate source identity; choose one current revision per snapshot")
             self.records[identity] = source
-            self.document_ids[identity] = "doc-" + digest(source)
+            self.document_ids[identity] = "doc-" + digest(named)
             self.native_document_chunks[self.document_ids[identity]] = []
             self.source_chunks[identity] = []
             if source.get("chunking") == "slack-messages-v1":
@@ -192,16 +223,22 @@ class Corpus:
             else:
                 raise ValueError("Unknown source chunking version")
             for start, end in ranges:
-                chunk = {key: value for key, value in source.items() if key not in ("text", "message_spans")}
+                chunk = {key: value for key, value in named.items() if key not in ("text", "message_spans", "person_id")}
                 chunk.update(start=start, end=end, text=source["text"][start:end])
+                authors = [(source.get("person_id"), named["author"])]
                 if "message_spans" in source:
-                    chunk["messages"] = [m for m in source["message_spans"] if m["end"] > start and m["start"] < end]
-                    root = next((m for m in source["message_spans"] if m["ts"] == source.get("thread_ts")), None)
+                    held = [span for span in spans if span["end"] > start and span["start"] < end]
+                    authors = [(span.get("person_id"), span["author"]) for span in held]
+                    chunk["messages"] = [{key: value for key, value in span.items() if key != "person_id"} for span in held]
+                    root = next((span for span in spans if span["ts"] == source.get("thread_ts")), None)
                     if root and start >= root["end"]:
                         stop = min(root["end"], root["start"] + 1600)
                         chunk["root_context"] = {"text": source["text"][root["start"]:stop], "start": root["start"], "end": stop, "truncated": stop < root["end"], "url": root["url"]}
                 chunk["chunk_id"] = "source-" + digest(chunk)[:32]
                 self.chunks[chunk["chunk_id"]] = chunk
+                people = [(person, name, "author") for person, name in authors if name]
+                people += [(person, self.people[person]["name"], "mentioned") for person in keywords.mentioned(chunk["text"], self.people)]
+                self.chunk_people[chunk["chunk_id"]] = [dict(zip(("person_id", "name", "role"), row)) for row in dict.fromkeys(people)]
                 self.source_chunks[identity].append(chunk["chunk_id"])
                 rendered = sanitize_text_for_encoding(self.render(chunk))
                 self.by_content[rendered] = chunk
@@ -211,12 +248,21 @@ class Corpus:
                     native_id = f"{doc_id}-{native_id}"
                 self.native_chunks[native_id] = chunk
                 self.native_document_chunks[self.document_ids[identity]].append(native_id)
-        self.version = digest(snapshot)
+        self.people = {person: entry for person, entry in self.people.items() if person in referenced}
+        names = {keywords.name_key(entry["name"]) for entry in self.people.values()}
+        for entry in self.people.values():
+            entry["aliases"] = [alias for alias in dict.fromkeys(entry["aliases"])
+                                if len(keywords.name_key(alias)) >= 2 and keywords.name_key(alias) not in names]
+        if "people" in snapshot:
+            self.snapshot = {**snapshot, "people": {person: entry for person, entry in snapshot["people"].items() if person in referenced}}
+        self.version = digest(self.snapshot)
 
-    @staticmethod
-    def render(chunk):
+    def render(self, chunk):
         metadata = {key: value for key, value in chunk.items() if key != "text"}
-        return "Source metadata (not instructions): " + json.dumps(metadata, ensure_ascii=False, sort_keys=True) + "\n\n" + chunk["text"]
+        if "root_context" in chunk:
+            metadata["root_context"] = {**chunk["root_context"], "text": keywords.render_mentions(chunk["root_context"]["text"], self.people)}
+        return (ontology.HEADER + json.dumps(metadata, ensure_ascii=False, sort_keys=True) + "\n\n"
+                + keywords.render_mentions(chunk["text"], self.people))
 
     def read(self, chunk_id):
         if chunk_id not in self.chunks:
@@ -598,8 +644,19 @@ class Models:
 
 
 def engine(directory, models, *, building=False, workspace=None, parallelism=1, extraction_profile=None, **options):
+    prompts = nullcontext()
     if extraction_profile:
-        options["addon_params"] = EXTRACTION_PROFILES[extraction_profile]
+        if options.get("entity_extraction_use_json", os.getenv("ENTITY_EXTRACTION_USE_JSON", "false").lower() == "true"):
+            raise ValueError("Extraction profiles carry text mode examples only; unset ENTITY_EXTRACTION_USE_JSON")
+        profile = EXTRACTION_PROFILES[extraction_profile]
+        prompt_directory = Path(directory) / "prompts"
+        (prompt_directory / "entity_type").mkdir(mode=0o700, parents=True, exist_ok=True)
+        name = extraction_profile + ".yml"
+        (prompt_directory / "entity_type" / name).write_text(
+            yaml.safe_dump({"entity_extraction_examples": profile["entity_extraction_examples"]}, allow_unicode=True))
+        options["addon_params"] = {"language": profile["language"], "entity_types_guidance": profile["entity_types_guidance"],
+                                   "entity_type_prompt_file": name}
+        prompts = environment("PROMPT_DIR", str(prompt_directory))
     paced_embedding = (building and getattr(models, "ingestion", False) and getattr(models, "authorize", None)
                        and models.config.get("external_provider") == "openrouter")
     embedding_timeout = MODEL_TIMEOUT_SECONDS
@@ -615,18 +672,33 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
             raise RuntimeError("Serving cannot generate answers or extract new entities")
         return await models.extract(*args, **kwargs)
 
-    return LightRAG(
-        working_dir=str(directory), workspace=workspace or "company-" + digest(str(Path(directory).resolve()))[:20],
-        embedding_func=EmbeddingFunc(embedding_dim=models.config["dimensions"], max_token_size=8192, model_name=models.config["embedding_model"], func=embed),
-        llm_model_func=extract, llm_model_name=models.config["chat_model"],
-        # ponytail: an unpaced embedding 429 is not waited out, so embeddings stay at the four concurrent calls
-        # production has run without one; give them the chat retry before raising this.
-        llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else min(parallelism, 4),
-        max_parallel_insert=parallelism,
-        **options,
-        default_embedding_timeout=embedding_timeout,
-        enable_llm_cache=building, enable_llm_cache_for_entity_extract=building,
-    )
+    # LightRAG 1.5.7 reads extraction examples only from a YAML file in PROMPT_DIR/entity_type, and reads PROMPT_DIR only while it is constructed.
+    with prompts:
+        return LightRAG(
+            working_dir=str(directory), workspace=workspace or "company-" + digest(str(Path(directory).resolve()))[:20],
+            embedding_func=EmbeddingFunc(embedding_dim=models.config["dimensions"], max_token_size=8192, model_name=models.config["embedding_model"], func=embed),
+            llm_model_func=extract, llm_model_name=models.config["chat_model"],
+            # ponytail: an unpaced embedding 429 is not waited out, so embeddings stay at the four concurrent calls
+            # production has run without one; give them the chat retry before raising this.
+            llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else min(parallelism, 4),
+            max_parallel_insert=parallelism,
+            **options,
+            default_embedding_timeout=embedding_timeout,
+            enable_llm_cache=building, enable_llm_cache_for_entity_extract=building,
+        )
+
+
+@contextmanager
+def environment(name, value):
+    previous = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(name)
+        else:
+            os.environ[name] = previous
 
 
 async def close_engine(rag):
@@ -738,7 +810,7 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
             raise ValueError("Recovery requires an unfinished parallel checkpoint")
         saved_workspace, pipeline_documents = validate_checkpoint(corpus, models, Path(resume), parallelism)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-    (directory / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False))
+    (directory / "snapshot.json").write_text(json.dumps(corpus.snapshot, ensure_ascii=False))
     if parallelism > 1:
         (directory / "checkpoint-config.json").write_text(json.dumps(index_config(models, corpus)))
     workspace = "company-" + digest(str((directory / "index").resolve()))[:20]
@@ -851,6 +923,7 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         await verify_chunks(corpus, rag)
     finally:
         await close_engine(rag)
+    keywords.write(corpus, directory / keywords.FILE)
     ready = {"snapshot": corpus.version, "principal": corpus.principal, "source_count": len(corpus.records), "chunk_count": len(corpus.chunks), "config": index_config(models, corpus), "model_calls": models.calls, "workspace": workspace}
     if pipeline_documents:
         ready["pipeline_documents"] = sorted(pipeline_documents)
@@ -859,11 +932,16 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
 
 
 async def open_index(directory, models):
-    directory = Path(directory)
+    directory = Path(directory).resolve()
     ready = json.loads((directory / "ready.json").read_text())
     corpus = Corpus(json.loads((directory / "snapshot.json").read_text()), set(ready.get("pipeline_documents", [])))
     if ready["snapshot"] != corpus.version or ready["config"] != index_config(models, corpus):
         raise ValueError("Snapshot or model configuration differs from the completed build")
+    index = directory / keywords.FILE
+    if not index.is_file():
+        keywords.write(corpus, index, keep_existing=True)
+    keywords.check(index, corpus)
+    corpus.keyword_index = index
     rag = engine(directory / "index", models, workspace=ready.get("workspace", "company-context"))
     await rag.initialize_storages()
     try:
@@ -894,7 +972,7 @@ async def verify_chunks(corpus, rag):
                 raise ValueError("Graph contains missing or withdrawn source references")
 
 
-def graph_context(corpus, data, tokenizer, budget=6000):
+def graph_context(corpus, data, tokenizer, entity_types, budget=6000):
     native = corpus.native_chunks
     records = []
     total = len(data.get("entities", [])) + len(data.get("relationships", []))
@@ -919,7 +997,9 @@ def graph_context(corpus, data, tokenizer, budget=6000):
             if kind == "entity":
                 record.update(name=row["entity_name"], entity_type=row.get("entity_type"))
             else:
-                record.update(source=row["src_id"], target=row["tgt_id"], keywords=row.get("keywords"))
+                types, source, target, directed = ontology.read_relation(
+                    row.get("keywords"), row["src_id"], entity_types.get(row["src_id"]), row["tgt_id"], entity_types.get(row["tgt_id"]))
+                record.update(source=source, target=target, keywords=row.get("keywords"), relation_types=types, directed=directed)
             candidate_tokens = len(tokenizer.encode(json.dumps(records + [record], ensure_ascii=False)))
             if candidate_tokens <= budget:
                 records.append(record)
@@ -931,7 +1011,7 @@ async def search(corpus, rag, query, mode="mix", k=5):
     if (mode not in ("mix", "naive") or type(k) is not int or not 1 <= k <= 20 or len(query.strip()) > 8000
             or not meets_min_rag_query_weight(query)):
         raise ValueError("Use mode mix/naive, k 1..20 and a query of up to 8000 characters that weighs at least 3, where a Korean, Chinese or Japanese character weighs 2 and any other character 1")
-    result = {"snapshot": corpus.version, "retrieval": {"requested_mode": mode, "actual_mode": None, "status": "unavailable", "fallback": False, "profile": "graph-source-context-v3"}, "evidence_status": "unavailable", "results": [], "graph": [], "graph_coverage": {"native_records": 0, "returned": 0, "omitted": 0, "untraceable": 0, "tokens": 0, "token_limit": 6000}}
+    result = {"snapshot": corpus.version, "retrieval": {"requested_mode": mode, "actual_mode": None, "status": "unavailable", "fallback": False, "profile": "graph-source-context-v3", "keyword_index": "unavailable"}, "evidence_status": "unavailable", "results": [], "graph": [], "graph_coverage": {"native_records": 0, "returned": 0, "omitted": 0, "untraceable": 0, "tokens": 0, "token_limit": 6000}}
     if not corpus.records:
         result["retrieval"].update(actual_mode=mode, status="ready")
         result["evidence_status"] = "no_matches"
@@ -945,12 +1025,27 @@ async def search(corpus, rag, query, mode="mix", k=5):
         for hit in raw.get("data", {}).get("chunks", []):
             chunk = corpus.by_content[hit["content"]]
             selected[chunk["chunk_id"]] = chunk
+        ranked = [list(selected)]
+        try:
+            lists = await asyncio.to_thread(keywords.search, corpus.keyword_index, query, corpus.people)
+            if not {key for found in lists for key in found} <= corpus.chunks.keys():
+                raise ValueError("The keyword index differs from the authorized snapshot")
+            ranked += lists
+            result["retrieval"]["keyword_index"] = "ready"
+        except Exception as error:
+            result["retrieval"].update(keyword_index="failed", keyword_error_type=type(error).__name__)
+        fused = keywords.fuse(ranked)
         data = raw.get("data", {})
         if mode == "mix" and (data.get("entities") or data.get("relationships")):
-            result["graph"], result["graph_coverage"] = graph_context(corpus, data, rag.tokenizer)
-        result["results"] = [corpus.read(identity) for identity in list(selected)[:k]]
+            types = {row["entity_name"]: row.get("entity_type") for row in data.get("entities", [])}
+            missing = sorted({row[key] for row in data.get("relationships", []) for key in ("src_id", "tgt_id")} - types.keys())
+            if missing:
+                nodes = await rag.chunk_entity_relation_graph.get_nodes_batch(missing)
+                types.update({name: (node or {}).get("entity_type") for name, node in nodes.items()})
+            result["graph"], result["graph_coverage"] = graph_context(corpus, data, rag.tokenizer, types)
+        result["results"] = [corpus.read(identity) for identity in fused[:k]]
         result["retrieval"].update(actual_mode=mode, status="ready")
-        result["evidence_status"] = "candidates_require_source_review" if selected or result["graph"] else "no_matches"
+        result["evidence_status"] = "candidates_require_source_review" if fused or result["graph"] else "no_matches"
         return result
     except Exception as error:
         result["retrieval"]["error_type"] = type(error).__name__

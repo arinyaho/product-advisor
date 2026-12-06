@@ -1,12 +1,13 @@
 {
   "principal": "synthetic-reader",
+  "people": {"U0SYNTH01": {"name": "Example account owner", "aliases": ["account-owner"]}},
   "records": [
     {
       "source_id": "slack:synthetic-workspace:trial-review",
       "source_type": "slack",
       "url": "https://example.slack.com/archives/C001/p123",
       "title": "Synthetic pilot review",
-      "author": "Example account owner",
+      "person_id": "U0SYNTH01",
       "occurred_at": "2026-10-01T09:00:00+09:00",
       "updated_at": null,
       "collected_at": "2026-10-03T09:00:00+09:00",
