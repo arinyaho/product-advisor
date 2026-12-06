@@ -259,6 +259,8 @@ class Corpus:
 
     def render(self, chunk):
         metadata = {key: value for key, value in chunk.items() if key != "text"}
+        if "root_context" in chunk:
+            metadata["root_context"] = {**chunk["root_context"], "text": keywords.render_mentions(chunk["root_context"]["text"], self.people)}
         return (ontology.HEADER + json.dumps(metadata, ensure_ascii=False, sort_keys=True) + "\n\n"
                 + keywords.render_mentions(chunk["text"], self.people))
 

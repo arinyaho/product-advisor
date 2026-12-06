@@ -143,3 +143,15 @@ def test_a_business_build_sends_the_ontology_examples_and_the_authors_real_name(
     system, user = prompts[0]
     assert "유형:발주" in system and "한빛정보진흥원" in system and "<Input Text>" in system
     assert "박지은" in user and "U2" not in user and "jieun" not in user
+
+
+def test_a_thread_roots_mentions_render_in_the_metadata_a_later_chunk_carries():
+    row = record("thread-1", **spans(("U1", "<@U2> 확인 부탁해요 " + "가" * 3000), ("U1", "나" * 3000)))
+    del row["author"]
+    row.update(person_id=None, author=None, thread_ts="1.0")
+    value = business([row])
+    later = [chunk for chunk in value.chunks.values() if "root_context" in chunk]
+    assert later and "<@U2>" in later[0]["root_context"]["text"]
+    header = value.render(later[0]).split("\n\n", 1)[0]
+    assert "@박지은 확인" in header and "<@U2>" not in header
+    assert "<@U2>" in value.read(later[0]["chunk_id"])["root_context"]["text"]
