@@ -1,5 +1,3 @@
-"""A generation's SQLite FTS5 keyword index, its people table, and reciprocal rank fusion with the graph result."""
-
 from contextlib import closing
 from datetime import datetime
 import os
@@ -7,25 +5,33 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
+import unicodedata
 
 FILE = "keywords.sqlite"
 LIST_LIMIT = 50
 AND_MINIMUM = 20
 RRF_OFFSET = 60
-# ponytail: keyword lists read the first 32 distinct words of a query; raise it if long questions lose their key terms.
 MAX_WORDS = 32
-# bm25 weights for the text, title and people columns.
-WEIGHTS = "1.0, 3.0, 3.0"
+MAX_NAME_WORDS = 4
+BM25_TEXT_TITLE_PEOPLE = "1.0, 3.0, 3.0"
 PARTICLES = sorted(("은", "는", "이", "가", "을", "를", "의", "에", "에서", "에게", "께", "께서", "와", "과", "로", "으로", "도", "만",
                     "랑", "이랑", "한테", "부터", "까지", "보다", "처럼", "에서는", "에는", "으로는", "로는", "이나", "나", "이랑은"),
                    key=len, reverse=True)
 EDGE_PUNCTUATION = re.compile(r"^\W+|\W+$")
+NAME_SUFFIX = re.compile("(?:님|씨)?(?:" + "|".join(PARTICLES) + ")?")
+
+
+def nfc(text):
+    return unicodedata.normalize("NFC", text)
+
+
+def name_key(name):
+    return "".join(EDGE_PUNCTUATION.sub("", part) for part in nfc(name).casefold().split())
 
 
 def split(query):
-    """Return (word, stem) pairs: a word without edge punctuation, and the same word without one trailing Korean particle."""
     pairs = []
-    for raw in query.split():
+    for raw in nfc(query).split():
         word = EDGE_PUNCTUATION.sub("", raw)
         if not word or word in PARTICLES:
             continue
@@ -36,10 +42,6 @@ def split(query):
     return pairs[:MAX_WORDS]
 
 
-def words(query):
-    return [stem for _, stem in split(query)]
-
-
 def seconds(value):
     try:
         return datetime.fromisoformat(value).timestamp()
@@ -48,19 +50,17 @@ def seconds(value):
 
 
 def chunk_time(chunk):
-    """The newest message time of a Slack chunk, else the record's event, edit or collection time (validated by Corpus)."""
     times = [t for t in (seconds(m.get("occurred_at")) for m in chunk.get("messages", [])) if t is not None]
     return max(times) if times else seconds(chunk.get("occurred_at") or chunk.get("updated_at") or chunk["collected_at"])
 
 
 def write(corpus, path):
-    """Write the index next to a generation before it is marked ready; a partial file never takes the final name."""
     path = Path(path)
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".partial")
     os.close(descriptor)
     try:
         with closing(sqlite3.connect(temporary)) as db, db:
-            db.executescript(f"""
+            db.executescript("""
                 CREATE VIRTUAL TABLE chunks USING fts5(text, title, people, tokenize='unicode61', prefix='2 3');
                 CREATE TABLE chunk_meta(rowid INTEGER PRIMARY KEY, chunk_id TEXT NOT NULL UNIQUE, at REAL NOT NULL);
                 CREATE TABLE chunk_people(chunk_id TEXT NOT NULL, person_id TEXT, name TEXT NOT NULL,
@@ -73,9 +73,11 @@ def write(corpus, path):
                 for row in people:
                     entry = corpus.people.get(row["person_id"]) or {"name": row["name"], "aliases": []}
                     names += [name for name in (entry["name"], *entry["aliases"]) if name not in names]
-                db.execute("INSERT INTO chunks(rowid, text, title, people) VALUES (?, ?, ?, ?)", (rowid, chunk["text"], chunk["title"], " ".join(names)))
+                db.execute("INSERT INTO chunks(rowid, text, title, people) VALUES (?, ?, ?, ?)",
+                           (rowid, nfc(chunk["text"]), nfc(chunk["title"]), nfc(" ".join(names))))
                 db.execute("INSERT INTO chunk_meta VALUES (?, ?, ?)", (rowid, chunk_id, chunk_time(chunk)))
-                db.executemany("INSERT INTO chunk_people VALUES (?, ?, ?, ?)", [(chunk_id, row["person_id"], row["name"], row["role"]) for row in people])
+                db.executemany("INSERT INTO chunk_people VALUES (?, ?, ?, ?)",
+                               [(chunk_id, row["person_id"], row["name"], row["role"]) for row in people])
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
@@ -93,53 +95,71 @@ def check(path, corpus):
         raise ValueError("The keyword index differs from the authorized snapshot")
 
 
-def match(terms, operator):
-    return f" {operator} ".join('"' + term.replace('"', '""') + '"*' for term in terms)
+def phrase(text):
+    return '"' + text.replace('"', '""') + '"'
 
 
-def named_people(pairs, people):
-    """Return the person_ids whose name or alias equals a query word or run of words, with the matched positions and forms."""
-    found, used = [], {}
+def name_at(folded, start, names):
+    best = None
+    for count in range(1, min(MAX_NAME_WORDS, len(folded) - start) + 1):
+        run, before = "".join(folded[start:start + count]), len("".join(folded[start:start + count - 1]))
+        end = next((end for end in range(len(run), before, -1) if run[:end] in names and NAME_SUFFIX.fullmatch(run[end:])), None)
+        if end and (best is None or end > best[0]):
+            best = (end, count, names[run[:end]])
+    return best
+
+
+def terms(pairs, people):
+    names = {}
     for person, entry in people.items():
         for name in (entry["name"], *entry["aliases"]):
-            tokens = name.casefold().split()
-            start = next((start for start in range(len(pairs) - len(tokens) + 1)
-                          if all(token in (word.casefold(), stem.casefold()) for token, (word, stem) in zip(tokens, pairs[start:]))), None)
-            if start is not None:
-                found.append(person)
-                used.update((start + offset, word) for offset, word in enumerate(name.split()))
-                break
-    return found, used
+            names.setdefault(name_key(name), []).append((person, nfc(name)))
+    folded = [word.casefold() for word, _ in pairs]
+    persons, groups, rest, start = [], [], [], 0
+    while start < len(pairs):
+        if match := name_at(folded, start, names):
+            _, count, found = match
+            persons += [person for person, _ in found if person not in persons]
+            groups.append("(" + " OR ".join(dict.fromkeys(phrase(name) + "*" for _, name in found)) + ")")
+            start += count
+            continue
+        word, stem = pairs[start]
+        group = "(" + phrase(word) + "*" + (" OR " + phrase(stem) if stem != word else "") + ")"
+        groups.append(group)
+        rest.append(group)
+        start += 1
+    return persons, groups, rest
 
 
 def search(path, query, people):
-    """Return the keyword ranked lists for a query: chunks holding its words, then a named person's chunks."""
     pairs = split(query)
     if not pairs:
         return []
-    persons, used = named_people(pairs, people)
-    # A matched name is searched as written, so 박지은 does not lose its last syllable as a particle.
-    terms = [used.get(position, stem) for position, (_, stem) in enumerate(pairs)]
-    remaining = [stem for position, (_, stem) in enumerate(pairs) if position not in used]
-    ranked = f"SELECT m.chunk_id FROM chunks JOIN chunk_meta m ON m.rowid = chunks.rowid WHERE chunks MATCH ? ORDER BY bm25(chunks, {WEIGHTS}) LIMIT {LIST_LIMIT}"
+    persons, groups, rest = terms(pairs, people)
+    ranked = ("SELECT m.chunk_id FROM chunks JOIN chunk_meta m ON m.rowid = chunks.rowid WHERE chunks MATCH ? {} "
+              f"ORDER BY bm25(chunks, {BM25_TEXT_TITLE_PEOPLE}), m.rowid LIMIT {LIST_LIMIT}")
     with connect(path) as db:
-        found = [row[0] for row in db.execute(ranked, (match(terms, "AND"),))]
-        if len(found) < AND_MINIMUM and len(terms) > 1:
-            found += [key for (key,) in db.execute(ranked, (match(terms, "OR"),)) if key not in found]
-        lists = [found[:LIST_LIMIT]]
+        found = [key for (key,) in db.execute(ranked.format(""), (" AND ".join(groups),))]
+        if len(found) < AND_MINIMUM and len(groups) > 1:
+            found += [key for (key,) in db.execute(ranked.format(""), ("{text title} : (" + " OR ".join(groups) + ")",))
+                      if key not in found]
+        lists = [found]
         if persons:
             marks = ",".join("?" * len(persons))
-            scored = f"LEFT JOIN (SELECT rowid, bm25(chunks, {WEIGHTS}) AS score FROM chunks WHERE chunks MATCH ?) s ON s.rowid = m.rowid" if remaining else ""
-            order = "s.score IS NULL, s.score, m.at DESC" if remaining else "m.at DESC"
-            lists.append([row[0] for row in db.execute(
-                f"SELECT m.chunk_id FROM chunk_meta m {scored} WHERE m.chunk_id IN (SELECT chunk_id FROM chunk_people WHERE person_id IN ({marks})) "
-                f"ORDER BY {order}, m.rowid LIMIT {LIST_LIMIT}",
-                ([match(remaining, "OR")] if remaining else []) + persons)])
+            theirs = (f"SELECT m.rowid FROM chunk_people p JOIN chunk_meta m ON m.chunk_id = p.chunk_id "
+                      f"WHERE p.person_id IN ({marks})")
+            if rest:
+                # The unary + keeps FTS5 from rerunning the match once per listed rowid.
+                rows = db.execute(ranked.format(f"AND +chunks.rowid IN ({theirs})"),
+                                  ["{text title} : (" + " OR ".join(rest) + ")", *persons])
+            else:
+                rows = db.execute(f"SELECT chunk_id FROM chunk_meta WHERE rowid IN ({theirs}) ORDER BY at DESC, rowid LIMIT {LIST_LIMIT}",
+                                  persons)
+            lists.append([key for (key,) in rows])
     return lists
 
 
 def fuse(lists):
-    """Reciprocal rank fusion with offset 60 over lists cut at 50; the first list's order settles ties."""
     scores = {}
     for ranked in lists:
         for rank, key in enumerate(ranked[:LIST_LIMIT], 1):

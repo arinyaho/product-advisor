@@ -2,6 +2,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import sqlite3
 import threading
+import unicodedata
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -16,8 +17,8 @@ from company_context.test_people import business, document, slack
 
 
 def test_query_words_lose_one_trailing_korean_particle():
-    assert keywords.words("김민수가 제안서를, 회의 ‘SecuVault’에서는 과제의 CKKS?") == ["김민수", "제안서", "회의", "SecuVault", "과제", "CKKS"]
-    assert keywords.words("?? -- 의") == []
+    assert [stem for _, stem in keywords.split("김민수가 제안서를, 회의 ‘SecuVault’에서는 과제의 CKKS?")] == ["김민수", "제안서", "회의", "SecuVault", "과제", "CKKS"]
+    assert keywords.split("?? -- 의") == []
 
 
 def test_reciprocal_rank_fusion_cuts_each_list_and_keeps_graph_order_among_ties():
@@ -52,10 +53,68 @@ def test_keyword_lists_take_prefixes_fall_back_to_any_word_and_list_a_named_pers
     chunk = {c["source_id"]: key for key, c in value.chunks.items()}
     lists = keywords.search(path, "스마트시티의 제안서는", value.people)
     assert lists == [[chunk["drive:a"], chunk["drive:c"]]]
-    lists = keywords.search(path, "minsu가 쓴 문서", value.people)
+    lists = keywords.search(path, "minsu", value.people)
     assert lists[-1] == [chunk["drive:b"], chunk["drive:a"]]
     lists = keywords.search(path, "김민수 제안서", value.people)
-    assert lists == [[chunk["drive:a"], chunk["drive:b"]], [chunk["drive:a"], chunk["drive:b"]]]
+    assert lists == [[chunk["drive:a"]], [chunk["drive:a"]]]
+
+
+def named(number, person, text, **changes):
+    return document(source_id=f"drive:{number}", url=f"https://drive.google.com/file/d/{number}/view", text=text, person_id=person, **changes)
+
+
+def source_ids(value, keys):
+    return [value.chunks[key]["source_id"] for key in keys]
+
+
+def test_a_name_with_a_topic_lists_only_that_persons_chunks_on_the_topic(tmp_path):
+    records = [named(f"lunch{n}", "U1", f"점심 메뉴 {n}", occurred_at=f"2026-02-{n + 1:02d}T00:00:00+00:00") for n in range(20)]
+    records += [named("budget", "U1", "예산 초안"), *(named(f"plan{n}", "U2", f"2027 예산 계획 {n}") for n in range(5))]
+    value = business(records)
+    path = written(tmp_path, value)
+    for query in ("김민수 예산", "김민수님의 예산"):
+        words, person = (source_ids(value, keys) for keys in keywords.search(path, query, value.people))
+        assert person == ["drive:budget"]
+        assert words[0] == "drive:budget" and not any(source.startswith("drive:lunch") for source in words)
+    graph = [key for key, c in value.chunks.items() if c["source_id"].startswith("drive:plan")]
+    fused = source_ids(value, keywords.fuse([graph, *keywords.search(path, "김민수 예산", value.people)]))
+    assert fused[0] == "drive:budget" and not any(source.startswith("drive:lunch") for source in fused)
+
+
+def test_directory_names_match_with_honorifics_particles_and_spacing_but_not_as_a_prefix(tmp_path):
+    people = {"U1": {"name": "김 민수", "aliases": ["민수"]}, "U3": {"name": "이가", "aliases": []},
+              "U4": {"name": "이가은", "aliases": []}, "U5": {"name": "Minsu Kim (Lab)", "aliases": []}}
+    value = business([named(person.lower(), person, "일정 공유") for person in people], people)
+    path = written(tmp_path, value)
+
+    def person(query):
+        lists = keywords.search(path, query, value.people)
+        return source_ids(value, lists[1]) if len(lists) > 1 else []
+
+    for query in ("김민수님이 말한 일정", "민수씨", "민수씨가", "김 민수의 일정", "김민수가"):
+        assert person(query) == ["drive:u1"], query
+    assert person("이가은") == person("이가은이") == ["drive:u4"]
+    assert person("이가가") == ["drive:u3"]
+    assert person("Minsu Kim (Lab)") == ["drive:u5"]
+    assert person("김민수진") == person("이가은님은요") == []
+
+
+def test_a_word_outside_the_directory_keeps_its_prefix_and_adds_its_stem_only_as_a_whole_word(tmp_path):
+    value = business([named("a", "U1", "박지은 보고서"), named("b", "U1", "박지훈 보고서"), named("c", "U1", "박지 보고서")], {"U1": {"name": "김민수", "aliases": []}})
+    path = written(tmp_path, value)
+    assert sorted(source_ids(value, keywords.search(path, "박지은", value.people)[0])) == ["drive:a", "drive:c"]
+    assert source_ids(value, keywords.search(path, "박지은이", value.people)[0]) == ["drive:a"]
+
+
+def test_queries_titles_and_names_match_in_either_unicode_form(tmp_path):
+    nfd = lambda text: unicodedata.normalize("NFD", text)
+    value = business([named("a", "U2", "내용 없음", title=nfd("스마트시티 제안서.docx"))], {"U2": {"name": nfd("박지은"), "aliases": []}})
+    path = written(tmp_path, value)
+    for query in ("스마트시티 제안서", nfd("스마트시티 제안서")):
+        assert source_ids(value, keywords.search(path, query, value.people)[0]) == ["drive:a"]
+    for query in ("박지은 문서", nfd("박지은 문서")):
+        assert source_ids(value, keywords.search(path, query, value.people)[1]) == []
+        assert source_ids(value, keywords.search(path, query.split()[0], value.people)[1]) == ["drive:a"]
 
 
 def graph_rag(value, chunks):
