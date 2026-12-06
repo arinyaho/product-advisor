@@ -8,10 +8,9 @@ import httpx
 import pytest
 
 from lightrag.utils import sanitize_text_for_encoding
-from lightrag.utils_pipeline import make_custom_chunk_id
 
 from company_context.compare_context import evidence, generate, pack
-from company_context.context import Models, digest
+from company_context.context import Models
 from company_context.test_context import corpus
 
 
@@ -19,7 +18,7 @@ def test_graph_provenance_resolves_to_original_chunk_and_keeps_unknown_reference
     value = corpus()
     chunk = next(iter(value.chunks.values()))
     text = sanitize_text_for_encoding(value.render(chunk))
-    native_id = make_custom_chunk_id("doc-" + digest(value.records[chunk["source_id"]]), text)
+    native_id = next(key for key, row in value.native_chunks.items() if row is chunk)
     chunks, graph = evidence(value, {
         "chunks": [{"content": text}, {"content": text}],
         "entities": [{"entity_name": "Example", "source_id": native_id}],

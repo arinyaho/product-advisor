@@ -5,15 +5,13 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from lightrag.utils import sanitize_text_for_encoding
-from lightrag.utils_pipeline import make_custom_chunk_id
 
-from company_context.context import digest, search
+from company_context.context import search
 from company_context.test_context import corpus, record
 
 
 def native_id(value, chunk):
-    return make_custom_chunk_id("doc-" + digest(value.records[chunk["source_id"]]), sanitize_text_for_encoding(value.render(chunk)))
+    return next(key for key, row in value.native_chunks.items() if row is chunk)
 
 
 def test_graph_connects_original_sources_outside_top_chunks_without_declaring_override():

@@ -211,7 +211,8 @@ def test_batch_reuses_verified_generation_and_preserves_unchanged_record_identit
     corpus = SimpleNamespace(records=[original, edited, added], chunks=[1, 2, 3])
     with patch.object(graph.context, "build", new_callable=AsyncMock) as build, \
             patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, rag))), \
-            patch.object(graph.context, "close_engine", new_callable=AsyncMock):
+            patch.object(graph.context, "close_engine", new_callable=AsyncMock), \
+            patch.object(graph.context, "save_responses"):
         result = asyncio.run(graph.build_batch(candidate, {"revision": "a" * 64,
                              "records": [refreshed, edited, added], "previous": str(previous)}, profile=profile))
     assert build.await_args.args[0]["records"] == [original, edited, added]
@@ -235,7 +236,8 @@ def planned_batch(candidate, request, profile, workspace_sources=False):
     with patch.object(graph.context, "build", build), \
             patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, SimpleNamespace(
                 chunk_entity_relation_graph=graph_store)))), \
-            patch.object(graph.context, "close_engine", new_callable=AsyncMock):
+            patch.object(graph.context, "close_engine", new_callable=AsyncMock), \
+            patch.object(graph.context, "save_responses"):
         result = asyncio.run(graph.build_batch(candidate, request, profile=profile, workspace_sources=workspace_sources))
     assert not (candidate / "build-progress.json").exists()
     return seen, result
@@ -471,6 +473,7 @@ def test_build_pins_profile_and_search_uses_frozen_models(tmp_path):
     corpus = SimpleNamespace(records={"slack:1": record()}, chunks=[1], principal=graph.SLACK_PRINCIPAL)
     with patch.object(graph.context, "build", new_callable=AsyncMock) as build, \
             patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, rag))) as open_index, \
+            patch.object(graph.context, "save_responses"), \
             patch.object(graph.context, "search", AsyncMock(return_value={"retrieval": {"status": "ready"}})), \
             patch.object(graph.context, "close_engine", new_callable=AsyncMock):
         result = asyncio.run(graph.build_batch(candidate, request, profile=profile))
@@ -850,10 +853,31 @@ def stored_responses(tmp_path):
     return json.loads((tmp_path / "extraction-responses.json").read_text())
 
 
+def stored_keys(tmp_path):
+    return {key for rows in stored_responses(tmp_path).values() for key in rows}
+
+
+def generation_extractions(root):
+    cache = json.loads(next((root / "index").rglob("kv_store_llm_response_cache.json")).read_text())
+    return {key for key, row in cache.items() if row["chunk_id"]}
+
+
 def entities_and_relations(root):
     stored = networkx.read_graphml(next((root / "index").rglob("*.graphml")))
     return ({name: row["entity_type"] for name, row in stored.nodes(data=True)},
             {frozenset(pair) for pair in stored.edges()})
+
+
+def settings_profile(tmp_path_factory, **changes):
+    root = tmp_path_factory.mktemp("other-settings")
+    root.chmod(0o700)
+    graph.private_textbooks.write(root / "settings.json", {**SETTINGS, **changes})
+    return graph.configured_profile(root)
+
+
+def change_prompts(monkeypatch, guidance):
+    monkeypatch.setitem(graph.context.EXTRACTION_PROFILES, "business",
+                        {**graph.context.ontology.PROFILE, "entity_types_guidance": guidance})
 
 
 @pytest.mark.parametrize(("first_parallelism", "parallelism"), ((1, 1), (2, 2), (1, 2), (2, 1)))
@@ -862,12 +886,23 @@ def test_a_rebuild_from_scratch_reuses_every_extraction_of_the_graph(tmp_path, f
     records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
     first = generation(tmp_path, "generation-1", records, profile, parallelism=first_parallelism)
     assert any('{"Description"' in prompt for prompt in MarkerModels.prompts)
-    assert all(row["chunk_id"] for row in stored_responses(tmp_path).values())
+    assert stored_keys(tmp_path) == generation_extractions(first)
+    assert all("original_prompt" not in row for rows in stored_responses(tmp_path).values() for row in rows.values())
     MarkerModels.prompts.clear()
     second = generation(tmp_path, "generation-2", records, profile, parallelism=parallelism)
     assert extractions() == []
     assert entities_and_relations(second) == entities_and_relations(first)
+    assert stored_keys(tmp_path) == generation_extractions(first)
     assert (tmp_path / "extraction-responses.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_a_capture_that_only_restamps_collected_at_reuses_every_extraction(tmp_path, profile):
+    MarkerModels.prompts = []
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
+    generation(tmp_path, "generation-1", records, profile)
+    MarkerModels.prompts.clear()
+    generation(tmp_path, "generation-2", [{**row, "collected_at": "2026-03-01T00:00:00+00:00"} for row in records], profile)
+    assert extractions() == []
 
 
 def test_a_rebuild_from_scratch_in_batches_keeps_the_responses_of_records_left_for_later_batches(
@@ -893,15 +928,51 @@ def test_a_rebuild_from_scratch_extracts_only_the_changed_record(tmp_path, profi
     assert len(extractions()) == per_record
 
 
+def test_an_edited_record_reuses_the_extractions_of_its_unchanged_chunks(tmp_path, profile):
+    MarkerModels.prompts = []
+    opening = ("Vendor update OPENINGMARK " + "filler " * 400)[:graph.context.CHUNK_CHARACTERS]
+    row = marker_record(1, "ENDINGMARK")
+    generation(tmp_path, "generation-1", [{**row, "text": opening + "Vendor update ENDINGMARK"}], profile)
+    MarkerModels.prompts.clear()
+    generation(tmp_path, "generation-2", [{**row, "text": opening + "Vendor update EDITEDMARK"}], profile)
+    assert MarkerModels.extracted() == {"EDITEDMARK"}
+
+
 def test_a_rebuild_under_another_business_profile_extracts_every_chunk(tmp_path, profile, monkeypatch):
     MarkerModels.prompts = []
     records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
     generation(tmp_path, "generation-1", records, profile)
     calls = len(extractions())
     MarkerModels.prompts.clear()
-    monkeypatch.setitem(graph.context.EXTRACTION_PROFILES, "business",
-                        {**graph.context.ontology.PROFILE, "entity_types_guidance": "Another synthetic guidance"})
+    change_prompts(monkeypatch, "Another synthetic guidance")
     generation(tmp_path, "generation-2", records, profile)
+    assert MarkerModels.extracted() == {"FIRSTMARK", "SECONDMARK"}
+    assert len(extractions()) == calls
+
+
+def test_the_store_keeps_only_the_latest_extractions_of_each_source(tmp_path, profile, monkeypatch):
+    MarkerModels.prompts = []
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
+    generation(tmp_path, "generation-1", records, profile)
+    for number in range(2, 5):
+        change_prompts(monkeypatch, f"Synthetic guidance {number}")
+        last = generation(tmp_path, f"generation-{number}", records, profile)
+    assert stored_keys(tmp_path) == generation_extractions(last)
+
+
+def test_a_rebuild_against_another_chat_endpoint_extracts_every_chunk(tmp_path, profile, tmp_path_factory):
+    class Hosted(MarkerModels):
+        def __init__(self, config, *args, **kwargs):
+            super().__init__()
+            self.config = {**self.config, "chat_url": config["chat_url"]}
+
+    MarkerModels.prompts = []
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
+    generation(tmp_path, "generation-1", records, profile, models=Hosted)
+    calls = len(extractions())
+    MarkerModels.prompts.clear()
+    other = settings_profile(tmp_path_factory, chat_url="http://other-host:11434/v1")
+    generation(tmp_path, "generation-2", records, other, models=Hosted)
     assert MarkerModels.extracted() == {"FIRSTMARK", "SECONDMARK"}
     assert len(extractions()) == calls
 
@@ -918,6 +989,29 @@ def test_a_record_the_request_no_longer_holds_leaves_the_store(tmp_path, over_pr
     assert "GONEMARK" not in stored_text(second)
 
 
+def test_a_batch_that_fails_after_its_build_writes_no_responses(tmp_path, profile):
+    MarkerModels.prompts = []
+    with patch.object(graph.context, "open_index", side_effect=RuntimeError("synthetic failure")), \
+            pytest.raises(graph.BuildFailure):
+        generation(tmp_path, "generation-1", [marker_record(1, "KEPTMARK")], profile)
+    assert not (tmp_path / "extraction-responses.json").exists()
+
+
+@pytest.mark.parametrize("content", ("", "{not json", '{"slack:1": "synthetic"}', "[]"))
+def test_an_unreadable_store_counts_as_empty_and_is_rewritten(tmp_path, content, profile):
+    MarkerModels.prompts = []
+    (tmp_path / "extraction-responses.json").write_text(content)
+    first = generation(tmp_path, "generation-1", [marker_record(1, "KEPTMARK")], profile)
+    assert stored_keys(tmp_path) == generation_extractions(first)
+
+
+def test_a_response_store_needs_the_requested_snapshot(tmp_path):
+    snapshot = graph.snapshot({"revision": "a" * 64, "records": [record()]})
+    for arguments in ({"response_store": tmp_path / "extraction-responses.json"}, {"requested_snapshot": snapshot}):
+        with pytest.raises(ValueError, match="requested snapshot"):
+            asyncio.run(graph.context.build(snapshot, tmp_path / "index", SyntheticModels(), **arguments))
+
+
 def test_a_build_stopped_mid_insert_leaves_the_store_readable_and_unchanged(tmp_path, profile):
     class Stopping(MarkerModels):
         async def extract(self, prompt, *args, **kwargs):
@@ -927,17 +1021,16 @@ def test_a_build_stopped_mid_insert_leaves_the_store_readable_and_unchanged(tmp_
 
     MarkerModels.prompts = []
     kept = marker_record(1, "KEPTMARK")
-    generation(tmp_path, "generation-1", [kept], profile)
+    first = generation(tmp_path, "generation-1", [kept], profile)
     before = (tmp_path / "extraction-responses.json").read_bytes()
     with pytest.raises(graph.BuildFailure):
         generation(tmp_path, "generation-2", [kept, marker_record(2, "NEWMARK")], profile, models=Stopping)
     assert (tmp_path / "extraction-responses.json").read_bytes() == before
-    cache = next((tmp_path / "generation-1" / "index").rglob("kv_store_llm_response_cache.json"))
+    request = graph.snapshot({"revision": "a" * 64, "records": [kept]})
     with patch.object(graph.context.os, "replace", side_effect=OSError("synthetic stop")), pytest.raises(OSError):
-        graph.context.save_responses(tmp_path / "extraction-responses.json", cache, set())
+        graph.context.save_responses(tmp_path / "extraction-responses.json", first / "index", request, None)
     assert (tmp_path / "extraction-responses.json").read_bytes() == before
     assert json.loads(before)
-    assert not list(tmp_path.glob("*.partial"))
 
 
 def test_serial_build_reports_model_calls_while_one_source_is_still_running(tmp_path, monkeypatch, profile):

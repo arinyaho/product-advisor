@@ -29,8 +29,7 @@ MAX_CHAT_RATE_LIMIT_WAIT = 30
 COOLDOWN_RELEASE_SPREAD = 5
 BATCH_SIZE = 100
 EXTRACTION_PROFILE = "business"
-# The graph's extraction responses, kept beside its generations so a rebuild from scratch reuses them.
-RESPONSES = "extraction-responses.json"
+RESPONSE_STORE = "extraction-responses.json"
 
 
 class FailureDiagnostics:
@@ -423,7 +422,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         if plan is not None:
             source, previous = plan(models)
         await context.build(source, index, models, previous=previous, parallelism=parallelism,
-                            responses=root.parent / RESPONSES, request=request)
+                            response_store=root.parent / RESPONSE_STORE, requested_snapshot=request)
         corpus, rag = await context.open_index(index, ConfiguredModels(config))
         try:
             nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
@@ -441,6 +440,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
             json.dump(counts, stream)
         temporary.replace(root / "ready.json")
         published = True
+        context.save_responses(root.parent / RESPONSE_STORE, index, request, previous)
         return counts
     except ModelSettingsFailure:
         raise
