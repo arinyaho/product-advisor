@@ -24,6 +24,8 @@ from lightrag.utils import EmbeddingFunc, TruncatedResponse, sanitize_text_for_e
 from lightrag.utils_pipeline import make_custom_chunk_id
 import numpy as np
 
+from company_context import ontology
+
 
 ENGINE_VERSION = "1.5.7"
 MODEL_TIMEOUT_SECONDS = 180
@@ -100,19 +102,7 @@ def validate_slack_source(source):
         raise ValueError("Slack private channels require the reader's confirmed membership")
 
 
-EXTRACTION_PROFILES = {"business": {"language": "Korean", "entity_types_guidance": """Classify each entity using one of the following types. If no type fits, use `Other`.
-
-- Project: A business engagement of the company, such as an R&D program, a commercial deal or a contracted task (사업, 과제, 과업)
-- Organization: Customers, partners, government agencies, institutions and teams, including the company's own departments
-- Person: Named individuals, with their role or affiliation when the text states it
-- Requirement: Something a customer, contract, program or regulation requires (요구사항, 규격, 조건)
-- Deliverable: Something the company has to produce or submit for a project (산출물, 보고서, 납품물)
-- Product: Products, solutions and services, the company's own or a third party's
-- Technology: Technical methods, algorithms and standards
-- Event: Meetings, reviews, contract signings, deadlines and other dated occurrences
-- Document: Named documents such as proposals, contracts, specifications and minutes
-
-Write each type name exactly as listed, in English."""}}
+EXTRACTION_PROFILES = {"business": ontology.PROFILE}
 
 
 class Corpus:
@@ -598,8 +588,16 @@ class Models:
 
 
 def engine(directory, models, *, building=False, workspace=None, parallelism=1, extraction_profile=None, **options):
+    prompts = None
     if extraction_profile:
-        options["addon_params"] = EXTRACTION_PROFILES[extraction_profile]
+        profile = EXTRACTION_PROFILES[extraction_profile]
+        # LightRAG 1.5.7 takes extraction examples only from a YAML file named inside PROMPT_DIR/entity_type.
+        prompts = Path(directory) / "prompts"
+        (prompts / "entity_type").mkdir(mode=0o700, parents=True, exist_ok=True)
+        name = extraction_profile + ".yml"
+        (prompts / "entity_type" / name).write_text(json.dumps({"entity_extraction_examples": profile["entity_extraction_examples"]}))
+        options["addon_params"] = {"language": profile["language"], "entity_types_guidance": profile["entity_types_guidance"],
+                                   "entity_type_prompt_file": name}
     paced_embedding = (building and getattr(models, "ingestion", False) and getattr(models, "authorize", None)
                        and models.config.get("external_provider") == "openrouter")
     embedding_timeout = MODEL_TIMEOUT_SECONDS
@@ -615,18 +613,36 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
             raise RuntimeError("Serving cannot generate answers or extract new entities")
         return await models.extract(*args, **kwargs)
 
-    return LightRAG(
-        working_dir=str(directory), workspace=workspace or "company-" + digest(str(Path(directory).resolve()))[:20],
-        embedding_func=EmbeddingFunc(embedding_dim=models.config["dimensions"], max_token_size=8192, model_name=models.config["embedding_model"], func=embed),
-        llm_model_func=extract, llm_model_name=models.config["chat_model"],
-        # ponytail: an unpaced embedding 429 is not waited out, so embeddings stay at the four concurrent calls
-        # production has run without one; give them the chat retry before raising this.
-        llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else min(parallelism, 4),
-        max_parallel_insert=parallelism,
-        **options,
-        default_embedding_timeout=embedding_timeout,
-        enable_llm_cache=building, enable_llm_cache_for_entity_extract=building,
-    )
+    with prompt_directory(prompts):
+        return LightRAG(
+            working_dir=str(directory), workspace=workspace or "company-" + digest(str(Path(directory).resolve()))[:20],
+            embedding_func=EmbeddingFunc(embedding_dim=models.config["dimensions"], max_token_size=8192, model_name=models.config["embedding_model"], func=embed),
+            llm_model_func=extract, llm_model_name=models.config["chat_model"],
+            # ponytail: an unpaced embedding 429 is not waited out, so embeddings stay at the four concurrent calls
+            # production has run without one; give them the chat retry before raising this.
+            llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else min(parallelism, 4),
+            max_parallel_insert=parallelism,
+            **options,
+            default_embedding_timeout=embedding_timeout,
+            enable_llm_cache=building, enable_llm_cache_for_entity_extract=building,
+        )
+
+
+@contextmanager
+def prompt_directory(path):
+    """LightRAG reads PROMPT_DIR only while it is constructed, so set it for that synchronous call alone."""
+    if path is None:
+        yield
+        return
+    previous = os.environ.get("PROMPT_DIR")
+    os.environ["PROMPT_DIR"] = str(path)
+    try:
+        yield
+    finally:
+        if previous is None:
+            del os.environ["PROMPT_DIR"]
+        else:
+            os.environ["PROMPT_DIR"] = previous
 
 
 async def close_engine(rag):

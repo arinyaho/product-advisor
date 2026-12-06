@@ -924,9 +924,9 @@ def test_bizmap_graphs_extract_in_korean_with_business_entity_types(monkeypatch,
     assert built["addon_params"]["language"] == "Korean"
     assert "Requirement" in built["addon_params"]["entity_types_guidance"]
     assert "addon_params" not in graph.context.engine(tmp_path, models, building=True, extraction_profile=other.extraction_profile)
-    assert graph.context.index_config(models, bizmap)["extraction_profile"] == built["addon_params"]
+    assert graph.context.index_config(models, bizmap)["extraction_profile"] == graph.context.ontology.PROFILE
     assert "extraction_profile" not in graph.context.index_config(models, other)
-    assert graph.context.index_config(models, extraction_profile="business")["extraction_profile"] == built["addon_params"]
+    assert graph.context.index_config(models, extraction_profile="business")["extraction_profile"] == graph.context.ontology.PROFILE
 
 
 def test_a_build_counts_the_cut_off_replies_it_used():
