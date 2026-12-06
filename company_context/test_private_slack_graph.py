@@ -169,14 +169,14 @@ def test_build_failure_reports_only_failure_category_and_last_progress(tmp_path,
     assert not (tmp_path / "index").exists()
 
 
-def published_generation(path, rows, profile, principal="private-slack-owner", config=None):
+def published_generation(path, rows, profile, principal="private-slack-owner", config=None, people=None):
     path.mkdir(mode=0o700)
     index = path / "index"
     index.mkdir(mode=0o700)
     workspace = index / "index" / "company-context"
     workspace.mkdir(mode=0o700, parents=True)
     (path / "ready.json").write_text(json.dumps({"profile_id": profile[0]}))
-    prior = {"principal": principal, "records": rows, "extraction_profile": graph.EXTRACTION_PROFILE}
+    prior = {"principal": principal, "records": rows, "extraction_profile": graph.EXTRACTION_PROFILE, **({"people": people} if people else {})}
     if config is None:
         config = graph.context.index_config(SimpleNamespace(config=profile[1]), graph.context.Corpus(prior))
     (index / "ready.json").write_text(json.dumps({"snapshot": graph.context.digest(prior), "config": config}))
@@ -253,6 +253,22 @@ def test_batch_builds_changed_records_before_newer_new_ones_and_withdraws_later_
     assert seen["previous"] == previous / "index"
     assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2"], ["slack:5"], 4)
     assert seen["progress"] == {"processed_count": 1, "batch_total": 2, "retained_count": 1, "total_count": 6}
+
+
+def test_a_changed_real_name_counts_toward_the_batch_and_is_not_retained(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    people = {"U1": {"name": "김민수", "aliases": []}, "U2": {"name": "박지은", "aliases": []}}
+    authored = {**message(1, "2026-01-03T00:00:00+00:00"), "person_id": "U1"}
+    mentioning = message(2, "2026-01-02T00:00:00+00:00", text="<@U1> 확인 부탁해요")
+    other = {**message(3, "2026-01-01T00:00:00+00:00"), "person_id": "U2"}
+    for row in (authored, other):
+        del row["author"]
+    previous = published_generation(tmp_path / "previous", [authored, mentioning, other], profile, people=people)
+    renamed = {**people, "U1": {"name": "김민수(퇴사)", "aliases": []}}
+    seen, result = planned_batch(tmp_path / "candidate", {
+        "revision": "a" * 64, "previous": str(previous), "people": renamed, "records": [authored, mentioning, other]}, profile)
+    assert seen["records"] == [other, authored]
+    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:3", "slack:1"], [], 1)
 
 
 def test_a_document_that_only_gains_its_modification_time_keeps_its_extraction(tmp_path, profile, monkeypatch):

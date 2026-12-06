@@ -1,11 +1,12 @@
-"""People come from the snapshot's directory: records name authors by person_id and chunks name them by real name."""
-
 import asyncio
 import json
+import sqlite3
+import unicodedata
 
 import pytest
 
-from company_context.context import Corpus, build
+from company_context import keywords
+from company_context.context import Corpus, build, digest
 from company_context.test_context import record
 from company_context.test_native import SyntheticModels
 
@@ -70,7 +71,43 @@ def test_headers_carry_only_the_real_name_and_aliases_stay_out_of_identity():
     assert all(c["author"] == "박지은" for c in value.chunks.values() if c["source_id"] == "drive:doc")
     real_name_changed = business([slack(), document()], {**PEOPLE, "U2": {"name": "박지은B", "aliases": []}})
     assert real_name_changed.document_ids["drive:doc"] != value.document_ids["drive:doc"]
-    assert real_name_changed.document_ids["meeting-1"] == value.document_ids["meeting-1"]
+    assert real_name_changed.document_ids["meeting-1"] != value.document_ids["meeting-1"]
+    unrelated = business([document()], {**PEOPLE, "U1": {"name": "김민수B", "aliases": []}})
+    assert unrelated.document_ids["drive:doc"] == business([document()]).document_ids["drive:doc"]
+
+
+def test_directory_mentions_render_as_real_names_for_the_models_and_keywords_while_reads_keep_the_original(tmp_path):
+    row = slack()
+    row["text"] = row["text"].replace("<@U9>", "<@U9> <@U1|kim>")
+    row["message_spans"][0]["end"] += len(" <@U1|kim>")
+    for span in row["message_spans"][1:]:
+        span["start"] += len(" <@U1|kim>")
+        span["end"] += len(" <@U1|kim>")
+    value = business([row])
+    chunk = next(iter(value.chunks.values()))
+    body = value.render(chunk).split("\n\n", 1)[1]
+    assert "@박지은 검토" in body and "<@U9> @김민수" in body and "<@U2>" not in body
+    assert "<@U2>" in chunk["text"] and value.read(chunk["chunk_id"])["text"] == chunk["text"]
+    keywords.write(value, tmp_path / "keywords.sqlite")
+    with sqlite3.connect(tmp_path / "keywords.sqlite") as db:
+        assert "@박지은" in db.execute("SELECT text FROM chunks").fetchone()[0]
+
+
+def test_only_referenced_directory_entries_are_kept_and_stored(tmp_path):
+    people = {**PEOPLE, "U3": {"name": "이서연", "aliases": []}}
+    value = business([slack()], people)
+    assert value.people.keys() == value.snapshot["people"].keys() == {"U1", "U2"}
+    assert value.version == digest(value.snapshot) == business([slack()]).version
+    asyncio.run(build(value.snapshot | {"people": people}, tmp_path / "generation", SyntheticModels()))
+    assert json.loads((tmp_path / "generation" / "snapshot.json").read_text())["people"].keys() == {"U1", "U2"}
+
+
+def test_directory_names_are_nfc_and_aliases_too_short_or_naming_another_person_are_dropped():
+    people = {"U1": {"name": unicodedata.normalize("NFD", "김민수"), "aliases": ["m", "박지은", "minsu", unicodedata.normalize("NFD", "민수")]},
+              "U2": {"name": "박지은", "aliases": []}}
+    value = business([document(person_id="U1"), document(source_id="drive:2", url="https://drive.google.com/file/d/2/view")], people)
+    assert value.people["U1"] == {"name": "김민수", "aliases": ["minsu", "민수"]}
+    assert next(iter(value.chunks.values()))["author"] == "김민수"
 
 
 def test_chunk_people_hold_span_authors_document_authors_and_slack_mentions():

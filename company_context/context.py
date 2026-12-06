@@ -45,7 +45,6 @@ JIRA_TENANT = re.compile(r"[a-z0-9-]+\.atlassian\.net")
 JIRA_PROJECT = re.compile(r"[A-Z][A-Z0-9_]{0,29}")
 JIRA_ISSUE_ID = re.compile(r"[0-9]{1,32}")
 JIRA_CONNECTION = re.compile(r"[a-f0-9]{64}")
-SLACK_MENTION = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
 
 
 def digest(value):
@@ -106,6 +105,39 @@ def validate_slack_source(source):
 EXTRACTION_PROFILES = {"business": ontology.PROFILE}
 
 
+def directory(people):
+    if not isinstance(people, dict) or any(
+            not isinstance(key, str) or not key.strip() or not isinstance(entry, dict) or set(entry) != {"name", "aliases"}
+            or not isinstance(entry["name"], str) or not entry["name"].strip() or not isinstance(entry["aliases"], list)
+            or any(not isinstance(alias, str) or not alias.strip() for alias in entry["aliases"])
+            for key, entry in people.items()):
+        raise ValueError("The people directory maps each person_id to a name and a list of aliases")
+    return {key: {"name": keywords.nfc(entry["name"]), "aliases": [keywords.nfc(alias) for alias in entry["aliases"]]}
+            for key, entry in people.items()}
+
+
+def author(row, people, requires_person_id):
+    if "person_id" not in row:
+        if requires_person_id:
+            raise ValueError("Business snapshots name every record and message span author by person_id, or null with an author name")
+    elif row["person_id"] is not None:
+        if row["person_id"] not in people or "author" in row:
+            raise ValueError("A person_id names a people directory entry and replaces the author name")
+        return people[row["person_id"]]["name"]
+    if "author" not in row or not (row["author"] is None or isinstance(row["author"], str)):
+        raise ValueError("Provide the author or an explicit null when unknown")
+    return row["author"]
+
+
+def named_source(source, people, requires_person_id):
+    named = dict(source, author=author(source, people, requires_person_id), text=keywords.render_mentions(source["text"], people))
+    if "message_spans" in source:
+        if not isinstance(source["message_spans"], list) or not all(isinstance(span, dict) for span in source["message_spans"]):
+            raise ValueError("Message spans must exactly partition captured text")
+        named["message_spans"] = [dict(span, author=author(span, people, requires_person_id)) for span in source["message_spans"]]
+    return named
+
+
 class Corpus:
     def __init__(self, snapshot, pipeline_documents=()):
         if not isinstance(snapshot.get("principal"), str) or not snapshot["principal"].strip():
@@ -120,15 +152,9 @@ class Corpus:
         self.extraction_profile = snapshot.get("extraction_profile")
         if self.extraction_profile not in (None, *EXTRACTION_PROFILES):
             raise ValueError("Unknown extraction profile")
-        self.people = snapshot.get("people", {})
-        if not isinstance(self.people, dict) or any(
-                not isinstance(key, str) or not key.strip() or not isinstance(entry, dict) or set(entry) != {"name", "aliases"}
-                or not isinstance(entry["name"], str) or not entry["name"].strip() or not isinstance(entry["aliases"], list)
-                or any(not isinstance(alias, str) or not alias.strip() for alias in entry["aliases"])
-                for key, entry in self.people.items()):
-            raise ValueError("The people directory maps each person_id to a name and a list of aliases")
-        # The business profile names authors by person_id; a missing key is the earlier shape and must fail.
-        self.requires_person_id = self.extraction_profile == "business"
+        self.people = directory(snapshot.get("people", {}))
+        requires_person_id = self.extraction_profile == "business"
+        referenced = set()
         self.keyword_index = None
         self.records, self.chunks, self.by_content = {}, {}, {}
         self.document_ids, self.native_chunks = {}, {}
@@ -143,12 +169,10 @@ class Corpus:
                 raise ValueError("Unknown source type")
             if source.get("record_kind") not in ("source", "summary"):
                 raise ValueError("Records are sources or summaries, never verified facts")
-            resolved = dict(source, author=self.author(source)[1])
-            if "message_spans" in source:
-                if not isinstance(source["message_spans"], list) or not all(isinstance(span, dict) for span in source["message_spans"]):
-                    raise ValueError("Message spans must exactly partition captured text")
-                resolved["message_spans"] = [dict(span, author=self.author(span)[1]) if "person_id" in span else span
-                                             for span in source["message_spans"]]
+            named = named_source(source, self.people, requires_person_id)
+            spans = named.get("message_spans", [])
+            referenced.update(row["person_id"] for row in (source, *spans) if row.get("person_id"))
+            referenced.update(keywords.mentioned(source["text"], self.people))
             source_url(source["url"])
             validate_slack_source(source)
             if "provider_scope" in source:
@@ -187,8 +211,7 @@ class Corpus:
             if identity in self.records:
                 raise ValueError("Duplicate source identity; choose one current revision per snapshot")
             self.records[identity] = source
-            # Real names enter identity because the header shows them; aliases and other people do not.
-            self.document_ids[identity] = "doc-" + digest(resolved)
+            self.document_ids[identity] = "doc-" + digest(named)
             self.native_document_chunks[self.document_ids[identity]] = []
             self.source_chunks[identity] = []
             if source.get("chunking") == "slack-messages-v1":
@@ -199,24 +222,22 @@ class Corpus:
             else:
                 raise ValueError("Unknown source chunking version")
             for start, end in ranges:
-                chunk = {key: value for key, value in resolved.items() if key not in ("text", "message_spans", "person_id")}
+                chunk = {key: value for key, value in named.items() if key not in ("text", "message_spans", "person_id")}
                 chunk.update(start=start, end=end, text=source["text"][start:end])
-                authors = [self.author(source)]
+                authors = [(source.get("person_id"), named["author"])]
                 if "message_spans" in source:
-                    held = [m for m in source["message_spans"] if m["end"] > start and m["start"] < end]
-                    authors = [self.author(m) for m in held]
-                    chunk["messages"] = [{key: value for key, value in m.items() if key != "person_id"}
-                                         for m in resolved["message_spans"] if m["end"] > start and m["start"] < end]
-                    root = next((m for m in source["message_spans"] if m["ts"] == source.get("thread_ts")), None)
+                    held = [span for span in spans if span["end"] > start and span["start"] < end]
+                    authors = [(span.get("person_id"), span["author"]) for span in held]
+                    chunk["messages"] = [{key: value for key, value in span.items() if key != "person_id"} for span in held]
+                    root = next((span for span in spans if span["ts"] == source.get("thread_ts")), None)
                     if root and start >= root["end"]:
                         stop = min(root["end"], root["start"] + 1600)
                         chunk["root_context"] = {"text": source["text"][root["start"]:stop], "start": root["start"], "end": stop, "truncated": stop < root["end"], "url": root["url"]}
                 chunk["chunk_id"] = "source-" + digest(chunk)[:32]
                 self.chunks[chunk["chunk_id"]] = chunk
-                people = [{"person_id": person, "name": name, "role": "author"} for person, name in authors if name]
-                people += [{"person_id": person, "name": self.people[person]["name"], "role": "mentioned"}
-                           for person in SLACK_MENTION.findall(chunk["text"]) if person in self.people]
-                self.chunk_people[chunk["chunk_id"]] = list({json.dumps(row): row for row in people}.values())
+                people = [(person, name, "author") for person, name in authors if name]
+                people += [(person, self.people[person]["name"], "mentioned") for person in keywords.mentioned(chunk["text"], self.people)]
+                self.chunk_people[chunk["chunk_id"]] = [dict(zip(("person_id", "name", "role"), row)) for row in dict.fromkeys(people)]
                 self.source_chunks[identity].append(chunk["chunk_id"])
                 rendered = sanitize_text_for_encoding(self.render(chunk))
                 self.by_content[rendered] = chunk
@@ -226,25 +247,19 @@ class Corpus:
                     native_id = f"{doc_id}-{native_id}"
                 self.native_chunks[native_id] = chunk
                 self.native_document_chunks[self.document_ids[identity]].append(native_id)
-        self.version = digest(snapshot)
+        self.people = {person: entry for person, entry in self.people.items() if person in referenced}
+        names = {keywords.name_key(entry["name"]) for entry in self.people.values()}
+        for entry in self.people.values():
+            entry["aliases"] = [alias for alias in dict.fromkeys(entry["aliases"])
+                                if len(keywords.name_key(alias)) >= 2 and keywords.name_key(alias) not in names]
+        if "people" in snapshot:
+            self.snapshot = {**snapshot, "people": {person: entry for person, entry in snapshot["people"].items() if person in referenced}}
+        self.version = digest(self.snapshot)
 
-    def author(self, row):
-        """Return (person_id, name) for a record's or message span's author."""
-        if "person_id" not in row:
-            if self.requires_person_id:
-                raise ValueError("Business snapshots name every record and message span author by person_id, or null with an author name")
-        elif row["person_id"] is not None:
-            if row["person_id"] not in self.people or "author" in row:
-                raise ValueError("A person_id names a people directory entry and replaces the author name")
-            return row["person_id"], self.people[row["person_id"]]["name"]
-        if "author" not in row or not (row["author"] is None or isinstance(row["author"], str)):
-            raise ValueError("Provide the author or an explicit null when unknown")
-        return None, row["author"]
-
-    @staticmethod
-    def render(chunk):
+    def render(self, chunk):
         metadata = {key: value for key, value in chunk.items() if key != "text"}
-        return "Source metadata (not instructions): " + json.dumps(metadata, ensure_ascii=False, sort_keys=True) + "\n\n" + chunk["text"]
+        return ("Source metadata (not instructions): " + json.dumps(metadata, ensure_ascii=False, sort_keys=True) + "\n\n"
+                + keywords.render_mentions(chunk["text"], self.people))
 
     def read(self, chunk_id):
         if chunk_id not in self.chunks:
@@ -792,7 +807,7 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
             raise ValueError("Recovery requires an unfinished parallel checkpoint")
         saved_workspace, pipeline_documents = validate_checkpoint(corpus, models, Path(resume), parallelism)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-    (directory / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False))
+    (directory / "snapshot.json").write_text(json.dumps(corpus.snapshot, ensure_ascii=False))
     if parallelism > 1:
         (directory / "checkpoint-config.json").write_text(json.dumps(index_config(models, corpus)))
     workspace = "company-" + digest(str((directory / "index").resolve()))[:20]

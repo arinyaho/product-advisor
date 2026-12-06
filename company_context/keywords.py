@@ -19,10 +19,19 @@ PARTICLES = sorted(("은", "는", "이", "가", "을", "를", "의", "에", "에
                    key=len, reverse=True)
 EDGE_PUNCTUATION = re.compile(r"^\W+|\W+$")
 NAME_SUFFIX = re.compile("(?:님|씨)?(?:" + "|".join(PARTICLES) + ")?")
+SLACK_MENTION = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
 
 
 def nfc(text):
     return unicodedata.normalize("NFC", text)
+
+
+def mentioned(text, people):
+    return [person for person in SLACK_MENTION.findall(text) if person in people]
+
+
+def render_mentions(text, people):
+    return SLACK_MENTION.sub(lambda mention: "@" + people[mention[1]]["name"] if mention[1] in people else mention[0], text)
 
 
 def name_key(name):
@@ -74,7 +83,7 @@ def write(corpus, path):
                     entry = corpus.people.get(row["person_id"]) or {"name": row["name"], "aliases": []}
                     names += [name for name in (entry["name"], *entry["aliases"]) if name not in names]
                 db.execute("INSERT INTO chunks(rowid, text, title, people) VALUES (?, ?, ?, ?)",
-                           (rowid, nfc(chunk["text"]), nfc(chunk["title"]), nfc(" ".join(names))))
+                           (rowid, nfc(render_mentions(chunk["text"], corpus.people)), nfc(chunk["title"]), nfc(" ".join(names))))
                 db.execute("INSERT INTO chunk_meta VALUES (?, ?, ?)", (rowid, chunk_id, chunk_time(chunk)))
                 db.executemany("INSERT INTO chunk_people VALUES (?, ?, ?, ?)",
                                [(chunk_id, row["person_id"], row["name"], row["role"]) for row in people])
