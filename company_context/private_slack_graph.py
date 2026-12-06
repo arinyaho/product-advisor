@@ -183,7 +183,6 @@ SEARCH_ROLES = ("embedding", "embedding_backup")
 
 
 def configured_profile(settings_root, used=private_textbooks.MODEL_ROLES):
-    """The profile ID and the model config with its keys; an OpenRouter role in used must have a key."""
     try:
         path = Path(settings_root)
         if not path.is_absolute():
@@ -225,7 +224,6 @@ def require_profile(request, profile):
 
 
 def frozen_model(root, ready, profile):
-    """The generation's model fields with the keys now in the settings, once the settings still describe the same models."""
     field = ready.get("profile_id")
     if field is None:
         raise ModelSettingsFailure()
