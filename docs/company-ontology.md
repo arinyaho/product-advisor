@@ -1,10 +1,10 @@
 # Company ontology and hybrid search
 
-TL;DR: The engine owns the ontology of the company graph: entity types, relation types and their extraction rules. The `business` extraction profile is generated from it. People come from a directory in the snapshot, not from the graph: a keyword index of each generation's chunks carries their names, a `chunk_people` table records who wrote or was mentioned in each chunk, and every graph search fuses the graph result with the keyword result by reciprocal rank fusion. Graphs built with the `business` profile ask for one rebuild after release.
+TL;DR: The engine owns the ontology of the company graph: entity types, relation types and their extraction rules, from which the `business` extraction profile is generated. People come from a directory in the snapshot: each generation's keyword index carries their names, a `chunk_people` table records who wrote or was mentioned in each chunk, and every graph search fuses the graph result with the keyword result by reciprocal rank fusion. A generation built with a different `business` profile refuses to open, so its searches fail until it is rebuilt.
 
 ## Ontology
 
-The ontology lives in `company_context/ontology.py` as data: each entity type and relation type with its definition and extraction rule. The `business` profile's entity type guidance and its Korean extraction examples are generated from it, and `index_config` digests both, so an edited ontology yields a new profile id.
+The ontology lives in `company_context/ontology.py` as data: each entity type and relation type with its definition and extraction rule. The `business` profile's entity type guidance and its Korean extraction examples are generated from it, and `index_config` digests both, so an edited ontology yields a new profile id. A test keeps the tables below equal to the code.
 
 | Entity type | Definition |
 |---|---|
@@ -36,26 +36,40 @@ The ontology lives in `company_context/ontology.py` as data: each entity type an
 
 The entity types settle borderline names in this order: a sold proper name is a Product, a named standard or algorithm is a Technology, a demanded capability phrase is a Requirement.
 
+The extraction examples have the shape of real chunks: a `Source metadata (not instructions)` line, then the text, with Slack messages as `[timestamp] body` lines. The guidance forbids extracting people or relationships from the metadata line, so a Person is extracted only where the text names the person, while a document the text names can still be a Document. The examples state every relation they extract. They are text mode only, so a build with the profile refuses `ENTITY_EXTRACTION_USE_JSON=true`.
+
 ## Relation types in the graph
 
-LightRAG 1.5.7 stores one undirected edge per entity pair and merges the keywords of every extraction of that pair into a sorted set, so neither keyword position nor edge direction survives. The generated prompt therefore asks for exactly one keyword token `유형:<name>`, or `유형:기타` when no relation fits. A reader finds the token by its prefix, takes the direction from the from → to types and the two entities' types, and discards a token whose types do not fit. No relation joins two entities of the same type except `사용` between products, which a reader shows undirected. Search results carry the relation type of each graph relation and do not rank by it.
+LightRAG 1.5.7 stores one undirected edge per entity pair and merges the keywords of every extraction of that pair, so neither keyword position nor edge direction survives. The prompt asks for one keyword `유형:<name>`, or `유형:기타` when no relation fits. A reader takes, in table order, every `유형:` token whose from → to types fit the two entities' types as `relation_types`; it accepts `,`, `，` and `、` between keywords and ignores quotes around a name. When every fitting type has the same direction, the relation is `directed` and its `source` and `target` follow it; `사용` between two products is undirected. `relation_types` is `["기타"]` when only that token is present, and empty when nothing fits.
 
-Entities are merged by name and their type is decided by majority, so the graph is a search and navigation aid. The 사업–요구사항–산출물–제품 map reads Bizmap's reviewed records, which carry quotes and review state; the graph only proposes candidates for review.
+Entities are merged by name and their type is decided by majority, so the graph is a search and navigation aid, not a record of facts.
 
 ## People
 
-The snapshot carries a people directory, `{"people": {person_id: {"name", "aliases"}}}`, where `person_id` is stable (the Slack user id), `name` is the real name and `aliases` holds the other names (display name). Records refer to people by `person_id`: a record's author, and for Slack each message span's author. The chunk header carries only the author's real name, so a real-name change re-extracts that person's records; aliases and other people's entries are excluded from document and chunk identity.
+The snapshot carries a people directory, `{"people": {person_id: {"name", "aliases"}}}`, where `person_id` is stable (the Slack user id), `name` is the real name and `aliases` holds the other names. A record names its author by `person_id`, and a Slack record names each message span's author the same way; an author outside the directory has `person_id` null and an `author` name. In a `business` snapshot a record or span without a `person_id` key, or with a `person_id` missing from the directory, is rejected.
 
-When a generation is published, the engine writes a `chunk_people(chunk_id, person_id, name, role)` table, where `role` is `author` or `mentioned` and `person_id` is empty for an author known only by name. A mention is a Slack `<@U…>` in the chunk text whose id is in the directory. A Slack chunk's authors are the authors of the spans it holds. A Drive or Notion document's author covers each of its chunks; Bizmap sends the document owner, or for a shared drive file the last modifier, and a Notion page's creator. A record or span gives either a directory `person_id` or, with `person_id` null, an `author` name; records without `person_id` are rejected.
+The engine keeps only the directory entries that a record, span or mention references, in the corpus and in the stored `snapshot.json`. Names and aliases are NFC-normalized, and an alias shorter than two characters or equal to a person's name is dropped.
 
-The graph holds no metadata people and no co-occurrence edges: a Person entity exists only where the text names the person, and `참여` and `담당` hold only what the text states. "Which projects this person talks about" is answered at read time from `chunk_people` and the entities' source chunks.
+A Slack mention, `<@U…>` or `<@U…|label>`, whose id is in the directory reaches embedding, extraction and the keyword index as `@<real name>`; source reads keep the captured text, and a mention of another id stays as written. The chunk metadata shows the author's real name, never the `person_id` or aliases. The real names of a record's authors and mentioned people are therefore part of its document and chunk identity, and a changed real name re-extracts the records that name that person; aliases and unreferenced entries change no identity.
+
+Each build writes a `chunk_people(chunk_id, person_id, name, role)` table, where `role` is `author` or `mentioned` and `person_id` is null for an author known only by name. A Slack chunk's authors are the authors of the spans it holds, and a document's author covers each of its chunks. Which projects a person talks about is answered at read time from `chunk_people` and the entities' source chunks.
 
 ## Hybrid search
 
-Each generation holds a SQLite FTS5 index of its chunks with three columns, `text`, `title` and `people` (the real names and aliases of the chunk's people), using `unicode61` with prefix lengths 2 and 3, written when the generation is published. A generation published before this release has no index and is searched graph-only, which `retrieval` reports.
+Each build writes `keywords.sqlite` beside the generation: an SQLite FTS5 index of the chunks with columns `text` (mentions rendered), `title` and `people` (the real names and aliases of the chunk's people), NFC-normalized and tokenized by `unicode61` with prefix indexes of lengths 2 and 3. Opening a generation without the file writes it from the stored snapshot, without model calls, through a temporary file that atomically takes the final name, so the serving process needs write access to the generation directory and fails the open without it. The open resolves a `current` link once and reads every file of that generation.
 
-A search strips a trailing Korean particle from each query word, then asks FTS for chunks holding every word as a prefix, ordered by `bm25` with column weights favoring `people` and `title`; when that returns fewer than 20 chunks it adds chunks holding any word. When a query word exactly matches a directory name or alias, that person's chunks form a third ranked list, ordered by `bm25` over the remaining words, or newest first when none remain. The graph result's chunk order and these lists are fused by reciprocal rank fusion with offset 60, each list cut at 50, keeping the graph order among ties. Chunks that only the keyword lists found are read from the corpus. Entities and relations come from the graph result unchanged. Both `mix` and `naive` searches are fused.
+| Step | Rule |
+|---|---|
+| Words | The query is NFC-normalized and split on whitespace into at most 32 distinct words without edge punctuation. |
+| Names | A run of up to four words names a directory person when, ignoring spacing and edge punctuation, it equals the person's name or alias followed by an optional 님 or 씨 and an optional particle (김민수님이, 민수씨). The longest name wins, so a directory 이가 does not take the query 이가은. |
+| Other words | A word is searched as a prefix as written, plus its stem without one trailing particle as a whole word: 박지은 searches `"박지은"* OR "박지"`, which does not match 박지훈. |
+| Word list | Chunks holding every word, ordered by `bm25` with weights 1, 3 and 3 for text, title and people; when fewer than 20 match, chunks whose text or title holds any word are added. |
+| Person list | With a named person, that person's chunks from `chunk_people`: those whose text or title holds one of the other words, ordered by `bm25`, or newest first by message time when no other word remains. |
+| Fusion | The graph result's chunk order and these lists are fused by reciprocal rank fusion with offset 60, each list cut at 50, keeping the graph order among ties, in both `mix` and `naive`. Chunks only the keyword lists found are read from the corpus; entities and relations come from the graph result unchanged. |
+| Failure | A keyword-side failure returns the graph result alone, with `retrieval.keyword_index` `failed` and `keyword_error_type`. |
+
+`unicode61` splits on spaces and punctuation, not inside Korean compounds, so a word matches only the start of a token: 제안서 finds 제안서를 but not 사업제안서. Words past the 32nd are not searched.
 
 ## Rebuild
 
-The ontology, its extraction examples and the people directory handling are part of the `business` profile's index configuration, so the first build after release rebuilds every graph built with that profile: the unified company graph, private Slack graphs and shared knowledge bases built from them. Textbooks and other graphs without a profile are unchanged.
+The ontology and its extraction examples are part of the `business` profile's index configuration. A generation built with a different `business` profile, which `private_slack_graph.py` sets for every graph it builds, fails to open with a configuration mismatch, so its searches are refused until it is rebuilt; Bizmap search over such graphs is unavailable from the deploy until each rebuild finishes. Textbooks and other graphs without a profile open unchanged and get their keyword index on first open.
