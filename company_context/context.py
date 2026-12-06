@@ -212,7 +212,8 @@ class Corpus:
             if identity in self.records:
                 raise ValueError("Duplicate source identity; choose one current revision per snapshot")
             self.records[identity] = source
-            self.document_ids[identity] = "doc-" + digest(named)
+            # Bizmap stamps collected_at at every capture; document and chunk identities and extraction prompts leave it out so a recapture reuses them.
+            self.document_ids[identity] = "doc-" + digest({key: value for key, value in named.items() if key != "collected_at"})
             self.native_document_chunks[self.document_ids[identity]] = []
             self.source_chunks[identity] = []
             if source.get("chunking") == "slack-messages-v1":
@@ -234,7 +235,7 @@ class Corpus:
                     if root and start >= root["end"]:
                         stop = min(root["end"], root["start"] + 1600)
                         chunk["root_context"] = {"text": source["text"][root["start"]:stop], "start": root["start"], "end": stop, "truncated": stop < root["end"], "url": root["url"]}
-                chunk["chunk_id"] = "source-" + digest(chunk)[:32]
+                chunk["chunk_id"] = "source-" + digest({key: value for key, value in chunk.items() if key != "collected_at"})[:32]
                 self.chunks[chunk["chunk_id"]] = chunk
                 people = [(person, name, "author") for person, name in authors if name]
                 people += [(person, self.people[person]["name"], "mentioned") for person in keywords.mentioned(chunk["text"], self.people)]
@@ -258,7 +259,7 @@ class Corpus:
         self.version = digest(self.snapshot)
 
     def render(self, chunk):
-        metadata = {key: value for key, value in chunk.items() if key != "text"}
+        metadata = {key: value for key, value in chunk.items() if key not in ("text", "collected_at")}
         if "root_context" in chunk:
             metadata["root_context"] = {**chunk["root_context"], "text": keywords.render_mentions(chunk["root_context"]["text"], self.people)}
         return (ontology.HEADER + json.dumps(metadata, ensure_ascii=False, sort_keys=True) + "\n\n"
@@ -643,6 +644,11 @@ class Models:
         return await self.request("embedding", "/embeddings", {"model": self.config["embedding_model"], "input": texts})
 
 
+def chat_identity(config):
+    """LightRAG keys a cached response by this name, so it covers the chat endpoint and options as well as the model."""
+    return config["chat_model"] + " " + digest({"chat_url": config.get("chat_url"), "options": extraction_options(config)})[:16]
+
+
 def engine(directory, models, *, building=False, workspace=None, parallelism=1, extraction_profile=None, **options):
     prompts = nullcontext()
     if extraction_profile:
@@ -677,7 +683,7 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
         return LightRAG(
             working_dir=str(directory), workspace=workspace or "company-" + digest(str(Path(directory).resolve()))[:20],
             embedding_func=EmbeddingFunc(embedding_dim=models.config["dimensions"], max_token_size=8192, model_name=models.config["embedding_model"], func=embed),
-            llm_model_func=extract, llm_model_name=models.config["chat_model"],
+            llm_model_func=extract, llm_model_name=chat_identity(models.config),
             # ponytail: an unpaced embedding 429 is not waited out, so embeddings stay at the four concurrent calls
             # production has run without one; give them the chat retry before raising this.
             llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else min(parallelism, 4),
@@ -719,7 +725,7 @@ def reusable(ready, prior, models, extraction_profile):
 
 
 def index_config(models, corpus=None, extraction_profile=None):
-    config = {"engine": ENGINE_VERSION, "prompts_sha256": digest({k: v for k, v in PROMPTS.items() if isinstance(v, (str, list))}), "chunk_characters": CHUNK_CHARACTERS, "models": {k: models.config[k] for k in ("chat_model", "embedding_model", "dimensions")}}
+    config = {"engine": ENGINE_VERSION, "prompts_sha256": digest({k: v for k, v in PROMPTS.items() if isinstance(v, (str, list))}), "chunk_characters": CHUNK_CHARACTERS, "chunk_rendering": 2, "models": {k: models.config[k] for k in ("chat_model", "embedding_model", "dimensions")}}
     extraction_profile = corpus.extraction_profile if corpus else extraction_profile
     if extraction_profile:
         config["extraction_profile"] = EXTRACTION_PROFILES[extraction_profile]
@@ -788,6 +794,53 @@ async def withdraw(rag, documents):
             raise ValueError("A withdrawn source could not be removed from the copied index")
 
 
+def read_store(store):
+    """Rows by source ID, then by LightRAG cache key; a store that cannot be read counts as empty."""
+    try:
+        rows = json.loads(store.read_text())
+    except (OSError, ValueError):
+        return {}
+    valid = isinstance(rows, dict) and all(
+        isinstance(source, dict) and all(isinstance(row, dict) and isinstance(row.get("return"), str) for row in source.values())
+        for source in rows.values())
+    return rows if valid else {}
+
+
+def seed_responses(store, cache, sources):
+    """Add the stored rows of `sources` that `cache` lacks, and return their keys."""
+    rows = json.loads(cache.read_text()) if cache.is_file() else {}
+    stored = read_store(store)
+    seeded = {key: row for source in sources for key, row in stored.get(source, {}).items() if key not in rows}
+    cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cache.write_text(json.dumps(rows | seeded, ensure_ascii=False))
+    return seeded.keys()
+
+
+def save_responses(store, directory, requested_snapshot, previous):
+    """Replace the rows of each source `directory` extracted, or kept without stored rows, with the responses its chunks used; keep other requested sources' rows."""
+    ready = json.loads((directory / "ready.json").read_text())
+    corpus = Corpus(json.loads((directory / "snapshot.json").read_text()), set(ready.get("pipeline_documents", [])))
+    kept = set(Corpus(json.loads((previous / "snapshot.json").read_text())).document_ids.values()) if previous else set()
+    workspace = directory / "index" / ready["workspace"]
+    cache = json.loads((workspace / "kv_store_llm_response_cache.json").read_text())
+    chunks = json.loads((workspace / "kv_store_text_chunks.json").read_text())
+    requested = {row["source_id"] for row in requested_snapshot["records"]}
+    with os.fdopen(os.open(store.with_name(store.name + ".lock"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rows = {source: row for source, row in read_store(store).items() if source in requested}
+        for source, document in corpus.document_ids.items():
+            if document not in kept or not rows.get(source):
+                rows[source] = {key: {field: value for field, value in cache[key].items() if field != "original_prompt"}
+                                for native in corpus.native_document_chunks[document]
+                                for key in chunks[native].get("llm_cache_list", []) if key in cache}
+        partial = store.with_name(store.name + ".partial")
+        with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
+            json.dump(rows, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(partial, store)
+
+
 async def reporting(work, report):
     """Await `work`, calling `report` every PROGRESS_SECONDS while it runs; cancel it if anything fails."""
     task = asyncio.create_task(work)
@@ -801,7 +854,10 @@ async def reporting(work, report):
             await asyncio.gather(task, return_exceptions=True)
 
 
-async def build(snapshot, directory, models, previous=None, *, parallelism=1, resume=None):
+async def build(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, response_store=None,
+                requested_snapshot=None):
+    if (response_store is None) != (requested_snapshot is None):
+        raise ValueError("A response store and the requested snapshot go together")
     corpus = Corpus(snapshot)
     directory = Path(directory)
     pipeline_documents = set()
@@ -814,6 +870,7 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
     if parallelism > 1:
         (directory / "checkpoint-config.json").write_text(json.dumps(index_config(models, corpus)))
     workspace = "company-" + digest(str((directory / "index").resolve()))[:20]
+    cache = directory / "index" / workspace / "kv_store_llm_response_cache.json"
     old = None
     if previous:
         previous = Path(previous)
@@ -830,7 +887,6 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
             if withdrawn:
                 retained = {key for document, keys in old.native_document_chunks.items()
                             if document not in withdrawn for key in keys}
-                cache = directory / "index" / workspace / "kv_store_llm_response_cache.json"
                 if cache.exists():
                     # Summaries name no chunk and can quote a withdrawn description; they are
                     # only a cache, so keep extraction results of retained chunks alone.
@@ -869,6 +925,9 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         options["chunking_func"] = chunking
     if pipeline_documents:
         corpus = Corpus(snapshot, pipeline_documents)
+    seeded = ()
+    if response_store:
+        seeded = seed_responses(response_store, cache, [row["source_id"] for row in requested_snapshot["records"]])
     rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism,
                  extraction_profile=corpus.extraction_profile, **options)
     await rag.initialize_storages()
@@ -923,6 +982,15 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         await verify_chunks(corpus, rag)
     finally:
         await close_engine(rag)
+    if seeded:
+        # A seeded row no chunk used may hold an edited record's earlier text. A used one names the chunk that first
+        # produced it, so it is pointed at a current chunk that used it, as withdrawal and LightRAG's rebuild look it up there.
+        text_chunks = cache.with_name("kv_store_text_chunks.json")
+        users = {key: chunk for chunk, row in (json.loads(text_chunks.read_text()) if text_chunks.is_file() else {}).items()
+                 for key in row.get("llm_cache_list", [])}
+        rows = json.loads(cache.read_text())
+        cache.write_text(json.dumps({key: {**row, "chunk_id": users[key]} if key in seeded else row
+                                     for key, row in rows.items() if key not in seeded or key in users}, ensure_ascii=False))
     keywords.write(corpus, directory / keywords.FILE)
     ready = {"snapshot": corpus.version, "principal": corpus.principal, "source_count": len(corpus.records), "chunk_count": len(corpus.chunks), "config": index_config(models, corpus), "model_calls": models.calls, "workspace": workspace}
     if pipeline_documents:
