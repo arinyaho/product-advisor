@@ -938,6 +938,25 @@ def test_an_edited_record_reuses_the_extractions_of_its_unchanged_chunks(tmp_pat
     assert MarkerModels.extracted() == {"EDITEDMARK"}
 
 
+def test_a_batch_after_an_edit_withdraws_a_record_that_shares_an_entity_with_a_reused_chunk(tmp_path, profile):
+    MarkerModels.prompts = []
+    opening = ("Vendor update OPENINGMARK " + "filler " * 400)[:graph.context.CHUNK_CHARACTERS]
+    row, other = marker_record(1, "ENDINGMARK"), marker_record(2, "OPENINGMARK")
+    first = generation(tmp_path, "generation-1", [{**row, "text": opening + "Vendor update ENDINGMARK"}, other], profile)
+    edited = {**row, "text": opening + "Vendor update EDITEDMARK"}
+    second = generation(tmp_path, "generation-2", [edited, other], profile, previous=first)
+    generation(tmp_path, "generation-3", [edited], profile, previous=second)
+
+
+@pytest.mark.parametrize(("first_parallelism", "parallelism"), [(1, 2), (2, 1)])
+def test_a_batch_after_a_rebuild_under_another_parallelism_withdraws_a_record(tmp_path, profile, first_parallelism, parallelism):
+    MarkerModels.prompts = []
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
+    generation(tmp_path, "generation-1", records, profile, parallelism=first_parallelism)
+    second = generation(tmp_path, "generation-2", records, profile, parallelism=parallelism)
+    generation(tmp_path, "generation-3", records[:1], profile, previous=second, parallelism=parallelism)
+
+
 def test_a_rebuild_under_another_business_profile_extracts_every_chunk(tmp_path, profile, monkeypatch):
     MarkerModels.prompts = []
     records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
@@ -989,6 +1008,15 @@ def test_a_record_the_request_no_longer_holds_leaves_the_store(tmp_path, over_pr
     assert "GONEMARK" not in stored_text(second)
 
 
+def test_a_batch_over_a_generation_restores_the_rows_of_records_it_kept(tmp_path, profile):
+    MarkerModels.prompts = []
+    kept = marker_record(1, "KEPTMARK")
+    first = generation(tmp_path, "generation-1", [kept], profile)
+    (tmp_path / "extraction-responses.json").unlink()
+    generation(tmp_path, "generation-2", [kept, marker_record(2, "NEWMARK")], profile, previous=first)
+    assert generation_extractions(first) <= stored_keys(tmp_path)
+
+
 def test_a_batch_that_fails_after_its_build_writes_no_responses(tmp_path, profile):
     MarkerModels.prompts = []
     with patch.object(graph.context, "open_index", side_effect=RuntimeError("synthetic failure")), \
@@ -997,9 +1025,10 @@ def test_a_batch_that_fails_after_its_build_writes_no_responses(tmp_path, profil
     assert not (tmp_path / "extraction-responses.json").exists()
 
 
-def test_a_published_generation_stays_built_when_its_responses_cannot_be_stored(tmp_path, profile, capsys):
+@pytest.mark.parametrize("failure", (OSError("synthetic disk full"), ValueError("synthetic disk full"), KeyError("synthetic disk full")))
+def test_a_published_generation_stays_built_when_its_responses_cannot_be_stored(tmp_path, profile, capsys, failure):
     MarkerModels.prompts = []
-    with patch.object(graph.context, "save_responses", side_effect=OSError("synthetic disk full")):
+    with patch.object(graph.context, "save_responses", side_effect=failure):
         first = generation(tmp_path, "generation-1", [marker_record(1, "KEPTMARK")], profile)
     assert generation_extractions(first)
     assert not (tmp_path / "extraction-responses.json").exists()

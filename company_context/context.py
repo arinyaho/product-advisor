@@ -817,7 +817,7 @@ def seed_responses(store, cache, sources):
 
 
 def save_responses(store, directory, requested_snapshot, previous):
-    """Replace the rows of each source `directory` extracted with the responses its chunks used; keep other requested sources' rows."""
+    """Replace the rows of each source `directory` extracted, or kept without stored rows, with the responses its chunks used; keep other requested sources' rows."""
     ready = json.loads((directory / "ready.json").read_text())
     corpus = Corpus(json.loads((directory / "snapshot.json").read_text()), set(ready.get("pipeline_documents", [])))
     kept = set(Corpus(json.loads((previous / "snapshot.json").read_text())).document_ids.values()) if previous else set()
@@ -829,7 +829,7 @@ def save_responses(store, directory, requested_snapshot, previous):
         fcntl.flock(lock, fcntl.LOCK_EX)
         rows = {source: row for source, row in read_store(store).items() if source in requested}
         for source, document in corpus.document_ids.items():
-            if document not in kept:
+            if document not in kept or not rows.get(source):
                 rows[source] = {key: {field: value for field, value in cache[key].items() if field != "original_prompt"}
                                 for native in corpus.native_document_chunks[document]
                                 for key in chunks[native].get("llm_cache_list", []) if key in cache}
@@ -983,12 +983,14 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
     finally:
         await close_engine(rag)
     if seeded:
-        # A seeded row no chunk used may hold an edited record's earlier text.
+        # A seeded row no chunk used may hold an edited record's earlier text. A used one names the chunk that first
+        # produced it, so it is pointed at a current chunk that used it, as withdrawal and LightRAG's rebuild look it up there.
         text_chunks = cache.with_name("kv_store_text_chunks.json")
-        used = {key for row in (json.loads(text_chunks.read_text()) if text_chunks.is_file() else {}).values()
-                for key in row.get("llm_cache_list", [])}
+        users = {key: chunk for chunk, row in (json.loads(text_chunks.read_text()) if text_chunks.is_file() else {}).items()
+                 for key in row.get("llm_cache_list", [])}
         rows = json.loads(cache.read_text())
-        cache.write_text(json.dumps({key: row for key, row in rows.items() if key not in seeded or key in used}, ensure_ascii=False))
+        cache.write_text(json.dumps({key: {**row, "chunk_id": users[key]} if key in seeded else row
+                                     for key, row in rows.items() if key not in seeded or key in users}, ensure_ascii=False))
     keywords.write(corpus, directory / keywords.FILE)
     ready = {"snapshot": corpus.version, "principal": corpus.principal, "source_count": len(corpus.records), "chunk_count": len(corpus.chunks), "config": index_config(models, corpus), "model_calls": models.calls, "workspace": workspace}
     if pipeline_documents:
