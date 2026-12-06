@@ -10,6 +10,7 @@ FILE = "keywords.sqlite"
 LIST_LIMIT = 50
 AND_MINIMUM = 20
 RRF_OFFSET = 60
+# ponytail: keyword lists read the first 32 distinct words of a query; raise it if long questions lose their key terms.
 MAX_WORDS = 32
 # bm25 weights for the text, title and people columns.
 WEIGHTS = "1.0, 3.0, 3.0"
@@ -37,10 +38,17 @@ def words(query):
     return [stem for _, stem in split(query)]
 
 
+def seconds(value):
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
 def chunk_time(chunk):
-    times = [m["occurred_at"] for m in chunk.get("messages", []) if m.get("occurred_at")] or [
-        chunk.get("occurred_at") or chunk.get("updated_at") or chunk["collected_at"]]
-    return max(datetime.fromisoformat(value).timestamp() for value in times)
+    """The newest message time of a Slack chunk, else the record's event, edit or collection time (validated by Corpus)."""
+    times = [t for t in (seconds(m.get("occurred_at")) for m in chunk.get("messages", [])) if t is not None]
+    return max(times) if times else seconds(chunk.get("occurred_at") or chunk.get("updated_at") or chunk["collected_at"])
 
 
 def write(corpus, path):

@@ -113,3 +113,10 @@ def test_built_generations_carry_a_checked_index(tmp_path):
             raise AssertionError("A generation built with a keyword index must keep it")
     asyncio.run(run())
 
+
+
+def test_newest_first_uses_message_times_and_tolerates_unvalidated_span_times():
+    assert keywords.chunk_time({"messages": [{"occurred_at": "2026-01-02T00:00:00+00:00"}, {"occurred_at": "garbled"}],
+                                "occurred_at": None, "collected_at": "2026-01-01T00:00:00+00:00"}) == 1767312000.0
+    assert keywords.chunk_time({"messages": [{"occurred_at": None}], "occurred_at": None, "updated_at": None,
+                                "collected_at": "2026-01-01T00:00:00+00:00"}) == 1767225600.0
