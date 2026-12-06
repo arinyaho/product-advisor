@@ -910,7 +910,7 @@ async def verify_chunks(corpus, rag):
                 raise ValueError("Graph contains missing or withdrawn source references")
 
 
-def graph_context(corpus, data, tokenizer, budget=6000):
+def graph_context(corpus, data, tokenizer, entity_types=None, budget=6000):
     native = corpus.native_chunks
     records = []
     total = len(data.get("entities", [])) + len(data.get("relationships", []))
@@ -935,7 +935,10 @@ def graph_context(corpus, data, tokenizer, budget=6000):
             if kind == "entity":
                 record.update(name=row["entity_name"], entity_type=row.get("entity_type"))
             else:
-                record.update(source=row["src_id"], target=row["tgt_id"], keywords=row.get("keywords"))
+                relation, source, target, directed = ontology.read_relation(
+                    row.get("keywords"), row["src_id"], (entity_types or {}).get(row["src_id"]),
+                    row["tgt_id"], (entity_types or {}).get(row["tgt_id"]))
+                record.update(source=source, target=target, keywords=row.get("keywords"), relation_type=relation, directed=directed)
             candidate_tokens = len(tokenizer.encode(json.dumps(records + [record], ensure_ascii=False)))
             if candidate_tokens <= budget:
                 records.append(record)
@@ -963,7 +966,12 @@ async def search(corpus, rag, query, mode="mix", k=5):
             selected[chunk["chunk_id"]] = chunk
         data = raw.get("data", {})
         if mode == "mix" and (data.get("entities") or data.get("relationships")):
-            result["graph"], result["graph_coverage"] = graph_context(corpus, data, rag.tokenizer)
+            types = {row["entity_name"]: row.get("entity_type") for row in data.get("entities", [])}
+            missing = sorted({row[key] for row in data.get("relationships", []) for key in ("src_id", "tgt_id")} - types.keys())
+            if missing:
+                nodes = await rag.chunk_entity_relation_graph.get_nodes_batch(missing)
+                types.update({name: (node or {}).get("entity_type") for name, node in nodes.items()})
+            result["graph"], result["graph_coverage"] = graph_context(corpus, data, rag.tokenizer, types)
         result["results"] = [corpus.read(identity) for identity in list(selected)[:k]]
         result["retrieval"].update(actual_mode=mode, status="ready")
         result["evidence_status"] = "candidates_require_source_review" if selected or result["graph"] else "no_matches"

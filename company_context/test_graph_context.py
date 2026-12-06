@@ -24,11 +24,12 @@ def test_graph_connects_original_sources_outside_top_chunks_without_declaring_ov
         "entities": [{"entity_name": "North", "entity_type": "organization", "description": "North discussed a pilot and was later placed on hold.", "source_id": native_id(value, first) + "<SEP>" + native_id(value, second)}],
         "relationships": [{"src_id": "North", "tgt_id": "Pilot", "description": "The proposal is not payment.", "source_id": native_id(value, first)}],
     }}
-    rag = SimpleNamespace(aquery_data=AsyncMock(return_value=raw), tokenizer=SimpleNamespace(encode=list))
+    store = SimpleNamespace(get_nodes_batch=AsyncMock(return_value={"Pilot": {"entity_type": "event"}}))
+    rag = SimpleNamespace(aquery_data=AsyncMock(return_value=raw), tokenizer=SimpleNamespace(encode=list), chunk_entity_relation_graph=store)
     result = asyncio.run(search(value, rag, "Which opportunity changed?", k=1))
     assert result["results"] == [value.read(first["chunk_id"])]
     entity, relation = result["graph"]
-    assert entity["name"] == "North" and relation["target"] == "Pilot"
+    assert entity["name"] == "North" and relation["target"] == "Pilot" and relation["relation_type"] is None
     assert {r["source_id"] for r in entity["sources"]} == {"meeting-1", "meeting-2"}
     ref = next(r for r in entity["sources"] if r["source_id"] == "meeting-2")
     assert ref["record_kind"] == "summary" and ref["derived_from"] == ["https://example.com/meeting"]
@@ -62,3 +63,26 @@ def test_graph_unknown_provenance_is_explicit_and_naive_does_not_return_graph():
     raw["metadata"]["query_mode"] = "naive"
     result = asyncio.run(search(value, rag, "Pilot context", mode="naive"))
     assert result["graph"] == []
+
+
+def test_graph_relations_carry_their_ontology_type_and_direction_without_reordering():
+    value = corpus();chunk = next(iter(value.chunks.values()))
+    source = native_id(value, chunk)
+    raw = {"metadata": {"query_mode": "mix"}, "data": {
+        "chunks": [{"content": value.render(chunk)}],
+        "entities": [{"entity_name": "김민수", "entity_type": "person", "description": "PM", "source_id": source}],
+        "relationships": [
+            {"src_id": "의료 과제", "tgt_id": "김민수", "keywords": "PM,유형:담당", "description": "김민수가 PM이다.", "source_id": source},
+            {"src_id": "가온", "tgt_id": "의료 과제", "keywords": "유형:담당", "description": "Mistyped.", "source_id": source},
+            {"src_id": "A", "tgt_id": "B", "keywords": "유형:사용", "description": "Products.", "source_id": source},
+        ],
+    }}
+    nodes = {"의료 과제": {"entity_type": "project"}, "가온": {"entity_type": "organization"}, "A": {"entity_type": "product"}, "B": {"entity_type": "product"}}
+    store = SimpleNamespace(get_nodes_batch=AsyncMock(side_effect=lambda names: {name: nodes.get(name) for name in names}))
+    rag = SimpleNamespace(aquery_data=AsyncMock(return_value=raw), tokenizer=SimpleNamespace(encode=list), chunk_entity_relation_graph=store)
+    result = asyncio.run(search(value, rag, "의료 과제 담당자", k=1))
+    relations = [row for row in result["graph"] if row["kind"] == "relationship"]
+    assert [(r["relation_type"], r["source"], r["target"], r["directed"]) for r in relations] == [
+        ("담당", "김민수", "의료 과제", True), (None, "가온", "의료 과제", False), ("사용", "A", "B", False)]
+    assert [r["description"] for r in relations] == ["김민수가 PM이다.", "Mistyped.", "Products."]
+    assert "김민수" not in store.get_nodes_batch.await_args.args[0]
