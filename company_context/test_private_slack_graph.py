@@ -150,8 +150,8 @@ def test_a_generation_built_under_another_business_profile_refuses_search_as_a_s
     fields = graph.approved_model_fields(SETTINGS)
     with monkeypatch.context() as earlier:
         earlier.setitem(graph.context.EXTRACTION_PROFILES, "business", {"language": "Korean", "entity_types_guidance": "earlier"})
-        graph.private_textbooks.write(root / "ready.json", {"profile_id": graph.profile_id(fields, "r1")})
-    graph.private_textbooks.write(root / "model-config.json", {**fields, "settings_revision": "r1"})
+        graph.private_textbooks.write(root / "ready.json", {"profile_id": graph.profile_id(fields)})
+    graph.private_textbooks.write(root / "model-config.json", fields)
     with pytest.raises(graph.ModelSettingsFailure) as refused:
         asyncio.run(graph.search(root, {"query": "Synthetic decision"}))
     assert refused.value.code == "graph_model_settings_invalid"
@@ -459,6 +459,42 @@ def test_profile_changes_with_the_engine_index_configuration(tmp_path, monkeypat
     assert graph.configured_profile(root)[0] != before[0]
 
 
+def test_profile_ignores_the_settings_file_identity_and_the_keys(tmp_path):
+    root = tmp_path / "settings"
+    root.mkdir(mode=0o700)
+    settings = {**SETTINGS, "chat_key": "synthetic-chat"}
+    graph.private_textbooks.write(root / "settings.json", settings)
+    before = graph.configured_profile(root)
+    graph.private_textbooks.write(root / "settings.json", settings)
+    assert graph.configured_profile(root)[0] == before[0]
+    graph.private_textbooks.write(root / "settings.json", {**settings, "chat_key": "rotated", "embedding_key": "added"})
+    assert graph.configured_profile(root)[0] == before[0]
+    for change in ({"chat_model": "another"}, {"embedding_model": "another"}, {"dimensions": 512},
+                   {"chat_url": "http://other:11434/v1"}):
+        graph.private_textbooks.write(root / "settings.json", {**settings, **change})
+        assert graph.configured_profile(root)[0] != before[0], change
+
+
+def test_resaved_settings_keep_a_built_generation_searchable(tmp_path):
+    root, generation = tmp_path / "settings", tmp_path / "generation"
+    root.mkdir(mode=0o700)
+    generation.mkdir(mode=0o700)
+    settings = {**SETTINGS, "chat_key": "synthetic-chat"}
+    graph.private_textbooks.write(root / "settings.json", settings)
+    profile = graph.configured_profile(root)
+    fields = graph.approved_model_fields(settings)
+    graph.private_textbooks.write(generation / "ready.json", {"profile_id": profile[0]})
+    graph.private_textbooks.write(generation / "model-config.json", fields)
+    request = {"revision": "a" * 64, "records": [record()], "profile_id": profile[0]}
+    for saved in (settings, {**settings, "chat_key": "rotated"}):
+        graph.private_textbooks.write(root / "settings.json", saved)
+        graph.require_profile(request, graph.configured_profile(root))
+        assert graph.frozen_model(generation, {"profile_id": profile[0]})["chat_model"] == "chat"
+    graph.private_textbooks.write(root / "settings.json", {**settings, "chat_model": "another"})
+    with pytest.raises(graph.ModelSettingsFailure, match="graph_model_profile_changed"):
+        graph.require_profile(request, graph.configured_profile(root))
+
+
 def test_build_pins_profile_and_search_uses_frozen_models(tmp_path):
     settings_root, candidate = tmp_path / "settings", tmp_path / "candidate"
     settings_root.mkdir(mode=0o700)
@@ -479,7 +515,7 @@ def test_build_pins_profile_and_search_uses_frozen_models(tmp_path):
         result = asyncio.run(graph.build_batch(candidate, request, profile=profile))
         assert isinstance(build.await_args.args[2], graph.ConfiguredModels)
         assert result["profile_id"] == profile[0]
-        graph.private_textbooks.write(settings_file, {**settings, "embedding_key": "rotated-credential"})
+        graph.private_textbooks.write(settings_file, {**settings, "chat_model": "another-chat"})
         changed = graph.configured_profile(settings_root)
         assert changed[0] != profile[0]
         with pytest.raises(graph.ModelSettingsFailure, match="graph_model_profile_changed"):
@@ -498,14 +534,14 @@ def test_frozen_search_profile_retains_embedding_backup_without_retaining_chat_k
     openrouter, local = graph.private_textbooks.OPENROUTER, LOCAL
     config = {**graph.private_textbooks.OPENROUTER_DEFAULT, "dimensions": 2, "embedding_backup_url": local}
     fields = graph.approved_model_fields(config)
-    profile = graph.profile_id(fields, "test")
+    profile = graph.profile_id(fields)
     credentials = tmp_path / "model-credentials"
     credentials.mkdir(mode=0o700)
     key = credentials / "embedding.key"
     key.write_text("synthetic-provider-key")
     key.chmod(0o600)
     graph.private_textbooks.write(tmp_path / "model-config.json", {
-        **config, "embedding_key_file": str(key), "settings_revision": "test",
+        **config, "embedding_key_file": str(key),
     })
     frozen = graph.frozen_model(tmp_path, {"profile_id": profile})
     assert "chat_key_file" not in frozen

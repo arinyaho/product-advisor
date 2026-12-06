@@ -161,10 +161,10 @@ def approved_model_fields(values):
         raise ModelSettingsFailure() from None
 
 
-def profile_id(fields, revision):
+def profile_id(fields):
     """Identify the models and the engine's index configuration; an engine that indexes differently needs new generations."""
     index = context.index_config(SimpleNamespace(config=fields), extraction_profile=EXTRACTION_PROFILE)
-    return context.digest({"models": fields, "settings_revision": revision, "index": index})
+    return context.digest({"models": fields, "index": index})
 
 
 def configured_profile(settings_root):
@@ -177,12 +177,11 @@ def configured_profile(settings_root):
         try:
             descriptor = os.open(settings_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
-            revision, settings = "defaults", private_textbooks.defaults()
+            settings = private_textbooks.defaults()
         else:
             with os.fdopen(descriptor) as stream:
                 info = os.fstat(stream.fileno())
                 check_private(info, stat.S_ISREG)
-                revision = f"{info.st_ino}:{info.st_mtime_ns}"
                 settings = json.load(stream)
         fields = approved_model_fields(settings)
         keys = {}
@@ -197,7 +196,7 @@ def configured_profile(settings_root):
                     raise ModelSettingsFailure()
                 if key:
                     keys[role + "_key"] = key
-        return profile_id(fields, revision), {**fields, **keys}, revision
+        return profile_id(fields), {**fields, **keys}
     except ModelSettingsFailure:
         raise
     except (AttributeError, OSError, TypeError, ValueError):
@@ -218,7 +217,7 @@ def frozen_model(root, ready):
         private_path(path, stat.S_ISREG)
         config = json.loads(path.read_text())
         fields = approved_model_fields(config)
-        if profile_id(fields, config["settings_revision"]) != field:
+        if profile_id(fields) != field:
             raise ModelSettingsFailure()
         for role in private_textbooks.MODEL_ROLES:
             key = role + "_key_file"
@@ -435,7 +434,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
             await context.close_engine(rag)
         if key_file := config.pop("chat_key_file", None):
             Path(key_file).unlink()
-        private_textbooks.write(config_file, {**config, "settings_revision": profile[2]})
+        private_textbooks.write(config_file, config)
         with temporary.open("x", encoding="utf-8") as stream:
             json.dump(counts, stream)
         temporary.replace(root / "ready.json")
