@@ -1,10 +1,12 @@
 """A generation's SQLite FTS5 keyword index, its people table, and reciprocal rank fusion with the graph result."""
 
+from contextlib import closing
 from datetime import datetime
 import os
 from pathlib import Path
 import re
 import sqlite3
+import tempfile
 
 FILE = "keywords.sqlite"
 LIST_LIMIT = 50
@@ -54,31 +56,33 @@ def chunk_time(chunk):
 def write(corpus, path):
     """Write the index next to a generation before it is marked ready; a partial file never takes the final name."""
     path = Path(path)
-    temporary = path.with_name(path.name + ".partial")
-    temporary.unlink(missing_ok=True)
-    with sqlite3.connect(temporary) as db:
-        db.executescript(f"""
-            CREATE VIRTUAL TABLE chunks USING fts5(text, title, people, tokenize='unicode61', prefix='2 3');
-            CREATE TABLE chunk_meta(rowid INTEGER PRIMARY KEY, chunk_id TEXT NOT NULL UNIQUE, at REAL NOT NULL);
-            CREATE TABLE chunk_people(chunk_id TEXT NOT NULL, person_id TEXT, name TEXT NOT NULL,
-                                      role TEXT NOT NULL CHECK (role IN ('author', 'mentioned')));
-            CREATE INDEX chunk_people_person ON chunk_people(person_id);
-        """)
-        for rowid, (chunk_id, chunk) in enumerate(corpus.chunks.items(), 1):
-            people = corpus.chunk_people[chunk_id]
-            names = []
-            for row in people:
-                entry = corpus.people.get(row["person_id"]) or {"name": row["name"], "aliases": []}
-                names += [name for name in (entry["name"], *entry["aliases"]) if name not in names]
-            db.execute("INSERT INTO chunks(rowid, text, title, people) VALUES (?, ?, ?, ?)", (rowid, chunk["text"], chunk["title"], " ".join(names)))
-            db.execute("INSERT INTO chunk_meta VALUES (?, ?, ?)", (rowid, chunk_id, chunk_time(chunk)))
-            db.executemany("INSERT INTO chunk_people VALUES (?, ?, ?, ?)", [(chunk_id, row["person_id"], row["name"], row["role"]) for row in people])
-    os.chmod(temporary, 0o600)
-    temporary.replace(path)
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".partial")
+    os.close(descriptor)
+    try:
+        with closing(sqlite3.connect(temporary)) as db, db:
+            db.executescript(f"""
+                CREATE VIRTUAL TABLE chunks USING fts5(text, title, people, tokenize='unicode61', prefix='2 3');
+                CREATE TABLE chunk_meta(rowid INTEGER PRIMARY KEY, chunk_id TEXT NOT NULL UNIQUE, at REAL NOT NULL);
+                CREATE TABLE chunk_people(chunk_id TEXT NOT NULL, person_id TEXT, name TEXT NOT NULL,
+                                          role TEXT NOT NULL CHECK (role IN ('author', 'mentioned')));
+                CREATE INDEX chunk_people_person ON chunk_people(person_id);
+            """)
+            for rowid, (chunk_id, chunk) in enumerate(corpus.chunks.items(), 1):
+                people = corpus.chunk_people[chunk_id]
+                names = []
+                for row in people:
+                    entry = corpus.people.get(row["person_id"]) or {"name": row["name"], "aliases": []}
+                    names += [name for name in (entry["name"], *entry["aliases"]) if name not in names]
+                db.execute("INSERT INTO chunks(rowid, text, title, people) VALUES (?, ?, ?, ?)", (rowid, chunk["text"], chunk["title"], " ".join(names)))
+                db.execute("INSERT INTO chunk_meta VALUES (?, ?, ?)", (rowid, chunk_id, chunk_time(chunk)))
+                db.executemany("INSERT INTO chunk_people VALUES (?, ?, ?, ?)", [(chunk_id, row["person_id"], row["name"], row["role"]) for row in people])
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def connect(path):
-    return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+    return closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True))
 
 
 def check(path, corpus):

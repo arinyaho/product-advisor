@@ -1,12 +1,15 @@
-"""Each generation's keyword index and its fusion with the graph result."""
-
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import sqlite3
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from company_context import keywords
 from company_context.context import build, close_engine, open_index, search
+from company_context.sync import publish
 from company_context.test_context import corpus, record
 from company_context.test_native import SyntheticModels
 from company_context.test_people import business, document, slack
@@ -73,12 +76,79 @@ def test_search_fuses_graph_and_keyword_chunks_in_mix_and_naive(tmp_path):
         assert result["results"][2] == value.read(chunk["keyword-only"])
 
 
-def test_a_generation_without_the_index_searches_graph_only_and_says_so():
+def test_a_keyword_failure_degrades_to_the_graph_result_and_says_so(tmp_path):
     value = corpus([record("graph-only", text="Pilot"), record("other", text="Budget")])
     rag = graph_rag(value, [next(iter(value.chunks))])
-    result = asyncio.run(search(value, rag, "Budget", "mix", 5))
-    assert result["retrieval"]["keyword_index"] == "absent"
-    assert [r["source_id"] for r in result["results"]] == ["graph-only"]
+    stale = corpus([record("elsewhere", text="Budget")])
+    keywords.write(stale, tmp_path / "stale.sqlite")
+    for index in (tmp_path / "absent.sqlite", tmp_path / "stale.sqlite"):
+        value.keyword_index = index
+        result = asyncio.run(search(value, rag, "Budget", "mix", 5))
+        assert result["retrieval"]["status"] == "ready"
+        assert result["retrieval"]["keyword_index"] == "failed" and result["retrieval"]["keyword_error_type"]
+        assert [r["source_id"] for r in result["results"]] == ["graph-only"]
+
+
+def test_keyword_search_runs_off_the_event_loop(tmp_path, monkeypatch):
+    value = corpus([record("graph-only", text="Pilot")])
+    value.keyword_index = written(tmp_path, value)
+    threads = []
+    monkeypatch.setattr(keywords, "search", lambda *args: threads.append(threading.current_thread()) or [])
+    asyncio.run(search(value, graph_rag(value, list(value.chunks)), "Pilot", "naive", 5))
+    assert threads and threads[0] is not threading.main_thread()
+
+
+def test_concurrent_writers_leave_one_complete_index(tmp_path):
+    value = business([slack(), document()])
+    path = tmp_path / "keywords.sqlite"
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda _: keywords.write(value, path), range(16)))
+    keywords.check(path, value)
+    assert [entry.name for entry in tmp_path.iterdir()] == ["keywords.sqlite"]
+
+
+def test_opening_a_generation_without_the_index_writes_it_from_the_stored_corpus(tmp_path):
+    async def run():
+        models = SyntheticModels()
+        directory = tmp_path / "generation"
+        await build(business([slack(), document()]).snapshot, directory, models)
+        (directory / "keywords.sqlite").unlink()
+        calls = models.calls
+        reopened, rag = await open_index(directory, models)
+        try:
+            assert (directory / "keywords.sqlite").is_file() and models.calls == calls
+            result = await search(reopened, rag, "박지은 검토", "naive", 5)
+            assert result["retrieval"]["keyword_index"] == "ready"
+        finally:
+            await close_engine(rag)
+        (directory / "keywords.sqlite").unlink()
+        directory.chmod(0o500)
+        try:
+            with pytest.raises(PermissionError):
+                await open_index(directory, models)
+        finally:
+            directory.chmod(0o700)
+    asyncio.run(run())
+
+
+def test_a_served_generation_keeps_reading_its_own_files_after_current_moves(tmp_path):
+    def budget(number, text):
+        return document(source_id=f"drive:d{number}", url=f"https://drive.google.com/file/d/d{number}/view", text=text)
+
+    async def run():
+        models = SyntheticModels()
+        await build(business([budget(1, "예산 검토 회의")]).snapshot, tmp_path / "A", models)
+        await build(business([budget(1, "예산 검토 회의"), budget(2, "예산 증액 요청")]).snapshot, tmp_path / "B", models)
+        publish(tmp_path / "A", tmp_path / "current")
+        served, rag = await open_index(tmp_path / "current", models)
+        try:
+            publish(tmp_path / "B", tmp_path / "current")
+            result = await search(served, rag, "예산 증액", "naive", 5)
+            assert result["retrieval"]["status"] == "ready" and result["retrieval"]["keyword_index"] == "ready"
+            assert [r["source_id"] for r in result["results"]] == ["drive:d1"]
+        finally:
+            await close_engine(rag)
+    asyncio.run(run())
 
 
 def test_built_generations_carry_a_checked_index(tmp_path):
@@ -86,11 +156,10 @@ def test_built_generations_carry_a_checked_index(tmp_path):
         models = SyntheticModels()
         value = business([slack(), document()])
         directory = tmp_path / "generation"
-        ready = await build(value.snapshot, directory, models)
-        assert ready["keyword_index"] == "keywords.sqlite"
+        await build(value.snapshot, directory, models)
         reopened, rag = await open_index(directory, models)
         try:
-            assert reopened.keyword_index == directory / "keywords.sqlite"
+            assert reopened.keyword_index == directory.resolve() / "keywords.sqlite"
             result = await search(reopened, rag, "박지은 검토", "naive", 5)
             assert result["retrieval"]["keyword_index"] == "ready"
             assert result["results"][0]["source_id"] == "meeting-1"
@@ -98,21 +167,9 @@ def test_built_generations_carry_a_checked_index(tmp_path):
             await close_engine(rag)
         with sqlite3.connect(directory / "keywords.sqlite") as db:
             db.execute("DELETE FROM chunk_meta WHERE rowid = 1")
-        try:
+        with pytest.raises(ValueError, match="keyword"):
             await open_index(directory, models)
-        except ValueError as error:
-            assert "keyword" in str(error)
-        else:
-            raise AssertionError("A keyword index that differs from the snapshot must not open")
-        (directory / "keywords.sqlite").unlink()
-        try:
-            await open_index(directory, models)
-        except ValueError as error:
-            assert "keyword" in str(error)
-        else:
-            raise AssertionError("A generation built with a keyword index must keep it")
     asyncio.run(run())
-
 
 
 def test_newest_first_uses_message_times_and_tolerates_unvalidated_span_times():
