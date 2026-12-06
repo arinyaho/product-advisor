@@ -4,6 +4,7 @@ import asyncio
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import fcntl
+import glob
 import hashlib
 import itertools
 import json
@@ -12,6 +13,7 @@ import re
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -788,6 +790,38 @@ async def withdraw(rag, documents):
             raise ValueError("A withdrawn source could not be removed from the copied index")
 
 
+def response_chunks(corpus):
+    """Every identity a chunk of `corpus` takes in a serial or a parallel build, which names it after its document."""
+    return {key for document, keys in corpus.native_document_chunks.items() for native in keys
+            for key in (native, f"{document}-{native}")}
+
+
+def seed_responses(store, cache, chunks):
+    """Add the store's extraction responses for `chunks` to a workspace's LightRAG response cache."""
+    rows = {key: row for key, row in json.loads(store.read_text()).items() if row.get("chunk_id") in chunks}
+    if cache.is_file():
+        rows |= json.loads(cache.read_text())
+    cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cache.write_text(json.dumps(rows, ensure_ascii=False))
+
+
+def save_responses(store, cache, chunks):
+    """Merge a finished generation's response cache into the store, keeping only extraction responses of `chunks`."""
+    with open(store.with_name(store.name + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for orphan in store.parent.glob(glob.escape(store.name) + ".*.partial"):
+            orphan.unlink()
+        rows = json.loads(store.read_text()) if store.is_file() else {}
+        rows.update(json.loads(cache.read_text()) if cache.is_file() else {})
+        descriptor, temporary = tempfile.mkstemp(dir=store.parent, prefix=store.name + ".", suffix=".partial")
+        try:
+            with os.fdopen(descriptor, "w") as stream:
+                json.dump({key: row for key, row in rows.items() if row.get("chunk_id") in chunks}, stream, ensure_ascii=False)
+            os.replace(temporary, store)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+
 async def reporting(work, report):
     """Await `work`, calling `report` every PROGRESS_SECONDS while it runs; cancel it if anything fails."""
     task = asyncio.create_task(work)
@@ -801,8 +835,10 @@ async def reporting(work, report):
             await asyncio.gather(task, return_exceptions=True)
 
 
-async def build(snapshot, directory, models, previous=None, *, parallelism=1, resume=None):
+async def build(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, responses=None, request=None):
+    """Build a generation; `responses` names the graph's response store, which keeps the responses of `request`'s records (the snapshot's by default)."""
     corpus = Corpus(snapshot)
+    chunks = response_chunks(corpus)
     directory = Path(directory)
     pipeline_documents = set()
     if resume:
@@ -814,6 +850,7 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
     if parallelism > 1:
         (directory / "checkpoint-config.json").write_text(json.dumps(index_config(models, corpus)))
     workspace = "company-" + digest(str((directory / "index").resolve()))[:20]
+    cache = directory / "index" / workspace / "kv_store_llm_response_cache.json"
     old = None
     if previous:
         previous = Path(previous)
@@ -830,7 +867,6 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
             if withdrawn:
                 retained = {key for document, keys in old.native_document_chunks.items()
                             if document not in withdrawn for key in keys}
-                cache = directory / "index" / workspace / "kv_store_llm_response_cache.json"
                 if cache.exists():
                     # Summaries name no chunk and can quote a withdrawn description; they are
                     # only a cache, so keep extraction results of retained chunks alone.
@@ -869,6 +905,8 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         options["chunking_func"] = chunking
     if pipeline_documents:
         corpus = Corpus(snapshot, pipeline_documents)
+    if responses and responses.is_file():
+        seed_responses(responses, cache, chunks)
     rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism,
                  extraction_profile=corpus.extraction_profile, **options)
     await rag.initialize_storages()
@@ -924,6 +962,8 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
     finally:
         await close_engine(rag)
     keywords.write(corpus, directory / keywords.FILE)
+    if responses:
+        save_responses(responses, cache, response_chunks(Corpus(request)) if request else chunks)
     ready = {"snapshot": corpus.version, "principal": corpus.principal, "source_count": len(corpus.records), "chunk_count": len(corpus.chunks), "config": index_config(models, corpus), "model_calls": models.calls, "workspace": workspace}
     if pipeline_documents:
         ready["pipeline_documents"] = sorted(pipeline_documents)
