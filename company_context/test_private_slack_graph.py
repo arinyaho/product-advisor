@@ -1183,6 +1183,22 @@ def test_blank_openrouter_key_is_rejected_by_the_profile(tmp_path):
         graph.configured_profile(root)
 
 
+def test_a_search_runs_while_the_openrouter_chat_key_it_never_sends_is_blank(tmp_path):
+    settings_root, generation = tmp_path / "settings", tmp_path / "generation"
+    settings_root.mkdir(mode=0o700)
+    generation.mkdir(mode=0o700)
+    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "embedding_key": "k"}
+    graph.private_textbooks.write(settings_root / "settings.json", settings)
+    arguments = SimpleNamespace(root=str(generation), model_settings_root=str(settings_root), command="search",
+                                parallelism=1, workspace_sources=False)
+    with patch.object(graph, "search", AsyncMock(return_value={"graph": [], "results": []})) as search, \
+            patch.object(graph.sys, "stdin", StringIO('{"query": "Synthetic question"}')):
+        assert graph.main(arguments) == {"graph": [], "results": []}
+    profile_id, config = search.await_args.kwargs["profile"]
+    assert profile_id == graph.profile_id(graph.approved_model_fields(settings))
+    assert config["embedding_key"] == "k" and "chat_key" not in config
+
+
 @pytest.mark.parametrize("finishes, calls_made", [(["length", "stop"], 2), (["length", "length"], 2)])
 def test_a_graph_build_asks_once_more_after_five_seconds_when_an_extraction_is_cut_off(finishes, calls_made):
     models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)

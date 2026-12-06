@@ -178,7 +178,12 @@ def profile_id(fields):
     return context.digest({"models": fields, "index": index})
 
 
-def configured_profile(settings_root):
+# A search embeds the query and never calls the chat model.
+SEARCH_ROLES = ("embedding", "embedding_backup")
+
+
+def configured_profile(settings_root, used=private_textbooks.MODEL_ROLES):
+    """The profile ID and the model config with its keys; an OpenRouter role in used must have a key."""
     try:
         path = Path(settings_root)
         if not path.is_absolute():
@@ -200,7 +205,7 @@ def configured_profile(settings_root):
             key = settings.get(role + "_key")
             if isinstance(key, str):
                 key = key.strip()
-            if context.is_openrouter(fields[role + "_url"]) and not key:
+            if role in used and context.is_openrouter(fields[role + "_url"]) and not key:
                 raise ModelSettingsFailure()
             if key is not None:
                 if not isinstance(key, str) or len(key) > 8192:
@@ -526,7 +531,7 @@ def main(args=None):
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
     if args.command == "search":
-        return asyncio.run(search(root, request, profile=configured_profile(args.model_settings_root),
+        return asyncio.run(search(root, request, profile=configured_profile(args.model_settings_root, SEARCH_ROLES),
                                   workspace_sources=args.workspace_sources))
     operation = build if args.command == "build" else build_batch
     profile = (configured_profile(args.model_settings_root)
