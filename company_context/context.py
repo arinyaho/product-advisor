@@ -939,7 +939,7 @@ async def open_index(directory, models):
         raise ValueError("Snapshot or model configuration differs from the completed build")
     index = directory / keywords.FILE
     if not index.is_file():
-        keywords.write(corpus, index)
+        keywords.write(corpus, index, keep_existing=True)
     keywords.check(index, corpus)
     corpus.keyword_index = index
     rag = engine(directory / "index", models, workspace=ready.get("workspace", "company-context"))

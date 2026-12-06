@@ -56,7 +56,7 @@ Each build writes a `chunk_people(chunk_id, person_id, name, role)` table, where
 
 ## Hybrid search
 
-Each build writes `keywords.sqlite` beside the generation: an SQLite FTS5 index of the chunks with columns `text` (mentions rendered), `title` and `people` (the real names and aliases of the chunk's people), NFC-normalized and tokenized by `unicode61` with prefix indexes of lengths 2 and 3. Opening a generation without the file writes it from the stored snapshot, without model calls, through a temporary file that atomically takes the final name, so the serving process needs write access to the generation directory and fails the open without it. The open resolves a `current` link once and reads every file of that generation.
+Each build writes `keywords.sqlite` beside the generation: an SQLite FTS5 index of the chunks with columns `text` (mentions rendered), `title` and `people` (the real names and aliases of the chunk's people), NFC-normalized and tokenized by `unicode61` with prefix indexes of lengths 2 and 3. Opening a generation without the file writes it from the stored snapshot, without model calls, through a temporary file that atomically takes the final name, under a lock that first removes the temporary files of killed writers, so the serving process needs write access to the generation directory and fails the open without it. The open resolves a `current` link once and reads every file of that generation.
 
 | Step | Rule |
 |---|---|

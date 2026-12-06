@@ -165,7 +165,16 @@ def test_concurrent_writers_leave_one_complete_index(tmp_path):
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(lambda _: keywords.write(value, path), range(16)))
     keywords.check(path, value)
-    assert [entry.name for entry in tmp_path.iterdir()] == ["keywords.sqlite"]
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["keywords.sqlite", "keywords.sqlite.lock"]
+
+
+def test_a_write_removes_what_killed_writers_left_behind(tmp_path):
+    value = business([slack(), document()])
+    path = tmp_path / "keywords.sqlite"
+    for orphan in ("keywords.sqlite.k1.partial", "keywords.sqlite.k1.partial-journal", "keywords.sqlite.k2.partial"):
+        (tmp_path / orphan).write_bytes(b"")
+    keywords.write(value, path)
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["keywords.sqlite", "keywords.sqlite.lock"]
 
 
 def test_opening_a_generation_without_the_index_writes_it_from_the_stored_corpus(tmp_path):

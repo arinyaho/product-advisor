@@ -1,5 +1,7 @@
 from contextlib import closing
 from datetime import datetime
+import fcntl
+import glob
 import os
 from pathlib import Path
 import re
@@ -63,8 +65,17 @@ def chunk_time(chunk):
     return max(times) if times else seconds(chunk.get("occurred_at") or chunk.get("updated_at") or chunk["collected_at"])
 
 
-def write(corpus, path):
+def write(corpus, path, *, keep_existing=False):
     path = Path(path)
+    with open(path.with_name(path.name + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for orphan in path.parent.glob(glob.escape(path.name) + ".*.partial*"):
+            orphan.unlink()
+        if not (keep_existing and path.is_file()):
+            write_unlocked(corpus, path)
+
+
+def write_unlocked(corpus, path):
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".partial")
     os.close(descriptor)
     try:
