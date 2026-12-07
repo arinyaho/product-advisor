@@ -144,7 +144,7 @@ def test_search_rejects_a_generation_without_a_profile(tmp_path):
         asyncio.run(graph.search(tmp_path, {"query": "Synthetic decision"}))
 
 
-def test_a_generation_built_under_another_business_profile_refuses_search_as_a_settings_change(tmp_path, monkeypatch):
+def test_a_generation_built_under_another_business_profile_refuses_search_as_an_invalid_generation(tmp_path, monkeypatch):
     root = tmp_path / "generation"
     root.mkdir(mode=0o700)
     fields = graph.approved_model_fields(SETTINGS)
@@ -154,7 +154,29 @@ def test_a_generation_built_under_another_business_profile_refuses_search_as_a_s
     graph.private_textbooks.write(root / "model-config.json", fields)
     with pytest.raises(graph.ModelSettingsFailure) as refused:
         asyncio.run(graph.search(root, {"query": "Synthetic decision"}))
-    assert refused.value.code == "graph_model_settings_invalid"
+    assert refused.value.code == "graph_generation_model_invalid"
+
+
+def test_a_generation_without_a_profile_id_or_readable_model_config_is_invalid_not_a_settings_failure(tmp_path, profile):
+    root = tmp_path / "generation"
+    root.mkdir(mode=0o700)
+    with pytest.raises(graph.ModelSettingsFailure) as refused:
+        graph.frozen_model(root, {}, profile)
+    assert refused.value.code == "graph_generation_model_invalid"
+    with pytest.raises(graph.ModelSettingsFailure) as refused:
+        graph.frozen_model(root, {"profile_id": profile[0]}, profile)
+    assert refused.value.code == "graph_generation_model_invalid"
+
+
+def test_a_previous_generation_without_a_profile_id_is_invalid_for_build_batch(tmp_path, profile):
+    previous = tmp_path / "previous"
+    (previous / "index").mkdir(parents=True, mode=0o700)
+    graph.private_textbooks.write(previous / "ready.json", {})
+    request = {"revision": "a" * 64, "records": [record()], "previous": str(previous)}
+    with patch.object(graph, "previous_index", return_value=(previous / "index", {})):
+        with pytest.raises(graph.ModelSettingsFailure) as refused:
+            asyncio.run(graph.build_batch(tmp_path / "next", request, profile=profile))
+    assert refused.value.code == "graph_generation_model_invalid"
 
 
 def test_failed_build_leaves_no_ready_candidate(tmp_path, profile):
@@ -1181,6 +1203,17 @@ def test_blank_openrouter_key_is_rejected_by_the_profile(tmp_path):
     graph.private_textbooks.write(root / "settings.json", settings)
     with pytest.raises(graph.ModelSettingsFailure):
         graph.configured_profile(root)
+
+
+def test_the_profile_command_names_the_profile_while_an_openrouter_key_is_blank(tmp_path):
+    settings_root, generation = tmp_path / "settings", tmp_path / "generation"
+    settings_root.mkdir(mode=0o700)
+    generation.mkdir(mode=0o700)
+    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "embedding_key": "k"}
+    graph.private_textbooks.write(settings_root / "settings.json", settings)
+    arguments = SimpleNamespace(root=str(generation), model_settings_root=str(settings_root), command="profile",
+                                parallelism=1, workspace_sources=False)
+    assert graph.main(arguments) == {"profile_id": graph.profile_id(graph.approved_model_fields(settings))}
 
 
 def test_a_search_runs_while_the_openrouter_chat_key_it_never_sends_is_blank(tmp_path):
