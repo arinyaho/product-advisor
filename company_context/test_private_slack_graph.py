@@ -105,7 +105,7 @@ def test_output_sources_come_only_from_snapshot():
     corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [record()]}))
     result = {"graph": [{"kind": "entity", "name": "Example", "description": "Derived", "sources": [
         {"url": record()["url"], "title": "untrusted"}, {"url": "https://evil.example", "title": "evil"}]}],
-        "results": [{"url": record()["url"], "title": "untrusted", "text": "Original"}]}
+        "results": [{"url": record()["url"], "title": "untrusted", "text": "Original", "matched": []}]}
     safe = graph.safe_results(result, corpus)
     assert safe["graph"][0]["sources"] == [{"url": record()["url"], "title": "Synthetic"}]
     assert safe["results"][0]["title"] == "Synthetic"
@@ -125,7 +125,7 @@ def test_workspace_search_outputs_only_snapshot_canonical_document_links():
     corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [row]}, workspace_sources=True))
     results = {"graph": [{"kind": "entity", "description": "Synthetic claim", "sources": [
         {"url": row["url"]}, {"url": extra}]}],
-        "results": [{"url": row["url"], "text": "Grounded text"}, {"url": extra, "text": "Other text"}]}
+        "results": [{"url": row["url"], "text": "Grounded text", "matched": []}, {"url": extra, "text": "Other text", "matched": []}]}
     filtered = graph.safe_results(results, corpus, workspace_sources=True)
     assert filtered["graph"][0]["sources"] == [{"url": row["url"], "title": row["title"]}]
     assert [r["url"] for r in filtered["results"]] == [row["url"]]
@@ -1362,3 +1362,10 @@ def test_an_index_extracted_under_another_profile_is_not_reused():
     for invalid in ([], {}):
         with pytest.raises(ValueError):
             graph.context.Corpus({**prior, "extraction_profile": invalid})
+
+
+def test_search_results_keep_how_each_matched():
+    corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [record()]}))
+    matched = [{"retrieval": "native", "rank": 2}, {"retrieval": "keyword_text", "rank": 1}]
+    result = {"graph": [], "results": [{"url": record()["url"], "text": "Original", "matched": matched}]}
+    assert graph.safe_results(result, corpus)["results"][0]["matched"] == matched

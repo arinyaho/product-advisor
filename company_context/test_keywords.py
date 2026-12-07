@@ -134,7 +134,29 @@ def test_search_fuses_graph_and_keyword_chunks_in_mix_and_naive(tmp_path):
         result = asyncio.run(search(value, rag, "Budget", mode, 5))
         assert result["retrieval"]["keyword_index"] == "ready"
         assert [r["source_id"] for r in result["results"]] == ["both", "graph-only", "keyword-only"]
-        assert result["results"][2] == value.read(chunk["keyword-only"])
+        assert {k: v for k, v in result["results"][2].items() if k != "matched"} == value.read(chunk["keyword-only"])
+
+
+def test_each_result_says_which_retrievals_found_it_and_its_rank_in_each(tmp_path):
+    records = [record("graph-only", text="Pilot evaluation notes"), record("both", text="Budget owner approved"), record("keyword-only", text="Budget spreadsheet")]
+    value = corpus(records)
+    value.keyword_index = written(tmp_path, value)
+    chunk = {c["source_id"]: key for key, c in value.chunks.items()}
+    rag = graph_rag(value, [chunk["graph-only"], chunk["both"]])
+    result = asyncio.run(search(value, rag, "Budget", "mix", 5))
+    text = keywords.search(value.keyword_index, "Budget", value.people)[0]
+    matched = {r["source_id"]: r["matched"] for r in result["results"]}
+    assert matched["graph-only"] == [{"retrieval": "native", "rank": 1}]
+    assert matched["both"] == [{"retrieval": "native", "rank": 2}, {"retrieval": "keyword_text", "rank": text.index(chunk["both"]) + 1}]
+    assert matched["keyword-only"] == [{"retrieval": "keyword_text", "rank": text.index(chunk["keyword-only"]) + 1}]
+
+
+def test_a_directory_person_list_is_reported_as_keyword_people(tmp_path):
+    value = business([named("a", "U1", "예산 보고"), named("b", "U2", "예산 일정")], {"U1": {"name": "김민수", "aliases": []}, "U2": {"name": "박지은", "aliases": []}})
+    value.keyword_index = written(tmp_path, value)
+    result = asyncio.run(search(value, graph_rag(value, []), "김민수 예산", "naive", 5))
+    names = {r["source_id"]: [m["retrieval"] for m in r["matched"]] for r in result["results"]}
+    assert names["drive:a"] == ["keyword_text", "keyword_people"]
 
 
 def test_a_keyword_failure_degrades_to_the_graph_result_and_says_so(tmp_path):

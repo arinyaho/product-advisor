@@ -1094,11 +1094,13 @@ async def search(corpus, rag, query, mode="mix", k=5):
             chunk = corpus.by_content[hit["content"]]
             selected[chunk["chunk_id"]] = chunk
         ranked = [list(selected)]
+        names = ["native"]
         try:
             lists = await asyncio.to_thread(keywords.search, corpus.keyword_index, query, corpus.people)
             if not {key for found in lists for key in found} <= corpus.chunks.keys():
                 raise ValueError("The keyword index differs from the authorized snapshot")
             ranked += lists
+            names += ["keyword_text", "keyword_people"][:len(lists)]
             result["retrieval"]["keyword_index"] = "ready"
         except Exception as error:
             result["retrieval"].update(keyword_index="failed", keyword_error_type=type(error).__name__)
@@ -1111,7 +1113,14 @@ async def search(corpus, rag, query, mode="mix", k=5):
                 nodes = await rag.chunk_entity_relation_graph.get_nodes_batch(missing)
                 types.update({name: (node or {}).get("entity_type") for name, node in nodes.items()})
             result["graph"], result["graph_coverage"] = graph_context(corpus, data, rag.tokenizer, types)
-        result["results"] = [corpus.read(identity) for identity in fused[:k]]
+        reached = {}
+        for rank, row in enumerate(result["graph"], 1):
+            for source in row["sources"]:
+                reached.setdefault(source["read_source"]["chunk_id"], rank)
+        result["results"] = [{**corpus.read(identity), "matched": [{"retrieval": name, "rank": found.index(identity) + 1}
+                                                                     for name, found in zip(names, ranked) if identity in found[:keywords.LIST_LIMIT]]
+                              + ([{"retrieval": "graph", "rank": reached[identity]}] if identity in reached else [])}
+                             for identity in fused[:k]]
         result["retrieval"].update(actual_mode=mode, status="ready")
         result["evidence_status"] = "candidates_require_source_review" if fused or result["graph"] else "no_matches"
         return result

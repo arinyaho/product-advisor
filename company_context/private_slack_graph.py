@@ -479,7 +479,7 @@ def safe_results(result, corpus, *, workspace_sources=False):
             item.update({"from": str(row.get("source", ""))[:500], "to": str(row.get("target", ""))[:500],
                          "relation_types": row["relation_types"], "directed": row["directed"]})
         graph.append(item)
-    results = [{"url": row["url"], "title": allowed[row["url"]], "text": row["text"][:4000]}
+    results = [{"url": row["url"], "title": allowed[row["url"]], "text": row["text"][:4000], "matched": row["matched"]}
                for row in result.get("results", [])[:10] if row.get("url") in allowed and isinstance(row.get("text"), str)]
     return {"graph": graph, "results": results}
 
