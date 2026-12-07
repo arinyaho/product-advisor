@@ -22,8 +22,6 @@ KEPT_SOURCE_IDS = 5
 
 
 class TwoTopicModels(SyntheticModels):
-    """Pilot chunks give the pilot entities and relation; Zebracorp chunks give their own."""
-
     async def extract(self, prompt, system_prompt=None, **kwargs):
         # The gleaning call carries the chunk in its history.
         if "Zebracorp contract" not in prompt + json.dumps(kwargs.get("history_messages", [])):
@@ -57,7 +55,6 @@ def run_with(index, work):
 
 
 async def hidden_pilot_source(opened, rag):
-    """A pilot source that every pilot graph record cites but none shows."""
     node = await rag.chunk_entity_relation_graph.get_node("Pilot")
     edge = await rag.chunk_entity_relation_graph.get_edge("Example Organization", "Pilot")
     shown = set(node["source_id"].split("<SEP>")) | set(edge["source_id"].split("<SEP>"))
@@ -82,7 +79,6 @@ def test_a_search_leaves_out_an_excluded_source_and_every_graph_record_citing_it
 
 
 def test_graph_candidates_refill_past_excluded_records_as_if_they_did_not_exist(index, monkeypatch):
-    # One candidate slot (40 in production) for entities and one for relationships, both taken by Zebracorp records citing zebra-0.
     native = context.native_param
     monkeypatch.setattr(context, "native_param", lambda *args, **limits: replace(native(*args, **limits), top_k=1))
 
@@ -99,7 +95,6 @@ def test_a_relationship_endpoint_citing_an_excluded_source_lends_it_no_type():
     raw = {"metadata": {"query_mode": "mix"}, "data": {"chunks": [], "entities": [], "relationships": [
         {"src_id": "의료 과제", "tgt_id": "김민수", "keywords": "유형:담당", "description": "김민수가 PM이다.", "source_id": shown}]}}
     nodes = {"의료 과제": {"entity_type": "project", "source_id": shown}, "김민수": {"entity_type": "person", "source_id": shown}}
-    # The project's type came from both sources, though its graph node lists only the first.
     tracked = {"의료 과제": {"chunk_ids": [shown, hidden]}, "김민수": {"chunk_ids": [shown]}}
     rag = SimpleNamespace(aquery_data=AsyncMock(return_value=raw), tokenizer=SimpleNamespace(encode=list),
                           chunk_entity_relation_graph=SimpleNamespace(get_nodes_batch=AsyncMock(side_effect=lambda names: {name: nodes[name] for name in names})),

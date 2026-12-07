@@ -1207,7 +1207,7 @@ def native_param(mode, query, **limits):
 
 
 # LightRAG 1.5.7 has no query filter, so these wrap its two retrieval steps: an excluded source's chunks, and every graph record
-# citing one, leave before its budgets rank and cut the rest. EXCLUDED holds the excluded LightRAG chunk IDs and the engine.
+# citing one, leave before its budgets rank and cut the rest.
 EXCLUDED = ContextVar("excluded", default=None)
 LIGHTRAG_VECTOR_CONTEXT, LIGHTRAG_GRAPH_SEARCH = operate._get_vector_context, operate._perform_kg_search
 GRAPH_SEARCH_SIGNATURE = inspect.signature(LIGHTRAG_GRAPH_SEARCH)
@@ -1245,8 +1245,6 @@ def relation_key(row):
 
 
 class UncitedStore:
-    """A vector store for one query whose `top_k` best records are those citing none of the chunks, as if the others did not exist."""
-
     def __init__(self, store, chunks, tracking, key):
         self.store, self.chunks, self.tracking, self.key = store, chunks, tracking, key
 
@@ -1264,7 +1262,7 @@ class UncitedStore:
 
 
 async def uncited(chunks, tracking, rows, key):
-    """The records citing none of the chunks; a record keeps at most 200 sources, LightRAG's tracking store holds them all."""
+    """LightRAG keeps at most 200 sources on a graph record but all of them in its tracking store, so both are read."""
     tracked = await tracking.get_by_ids([key(row) for row in rows])
     return [row for row, sources in zip(rows, tracked)
             if chunks.isdisjoint(row.get("source_id", "").split("<SEP>")) and chunks.isdisjoint((sources or {}).get("chunk_ids", []))]
@@ -1274,7 +1272,6 @@ operate._get_vector_context, operate._perform_kg_search = vector_context, graph_
 
 
 def excluded_chunks(corpus, exclude):
-    """The chunk IDs and the LightRAG chunk IDs of the excluded sources; a source the snapshot does not hold is ignored."""
     sources = [source for source in dict.fromkeys(exclude) if source in corpus.records]
     return ({key for source in sources for key in corpus.source_chunks[source]},
             {key for source in sources for key in corpus.native_document_chunks[corpus.document_ids[source]]})
