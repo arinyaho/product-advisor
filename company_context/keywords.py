@@ -2,6 +2,7 @@ from contextlib import closing
 from datetime import datetime
 import fcntl
 import glob
+import json
 import os
 from pathlib import Path
 import re
@@ -151,17 +152,19 @@ def terms(pairs, people):
     return persons, groups, rest
 
 
-def search(path, query, people):
+def search(path, query, people, excluded=()):
     pairs = split(query)
     if not pairs:
         return []
     persons, groups, rest = terms(pairs, people)
-    ranked = ("SELECT m.chunk_id FROM chunks JOIN chunk_meta m ON m.rowid = chunks.rowid WHERE chunks MATCH ? {} "
+    # Excluded chunks leave before the limit, so a list still holds LIST_LIMIT others.
+    skip, skipped = (" AND chunk_id NOT IN (SELECT value FROM json_each(?))", [json.dumps(sorted(excluded))]) if excluded else ("", [])
+    ranked = ("SELECT m.chunk_id FROM chunks JOIN chunk_meta m ON m.rowid = chunks.rowid WHERE chunks MATCH ?" + skip + " {} "
               f"ORDER BY bm25(chunks, {BM25_TEXT_TITLE_PEOPLE}), m.rowid LIMIT {LIST_LIMIT}")
     with connect(path) as db:
-        found = [key for (key,) in db.execute(ranked.format(""), (" AND ".join(groups),))]
+        found = [key for (key,) in db.execute(ranked.format(""), (" AND ".join(groups), *skipped))]
         if len(found) < AND_MINIMUM and len(groups) > 1:
-            found += [key for (key,) in db.execute(ranked.format(""), ("{text title} : (" + " OR ".join(groups) + ")",))
+            found += [key for (key,) in db.execute(ranked.format(""), ("{text title} : (" + " OR ".join(groups) + ")", *skipped))
                       if key not in found]
         lists = [found]
         if persons:
@@ -171,10 +174,10 @@ def search(path, query, people):
             if rest:
                 # The unary + keeps FTS5 from rerunning the match once per listed rowid.
                 rows = db.execute(ranked.format(f"AND +chunks.rowid IN ({theirs})"),
-                                  ["{text title} : (" + " OR ".join(rest) + ")", *persons])
+                                  ["{text title} : (" + " OR ".join(rest) + ")", *skipped, *persons])
             else:
-                rows = db.execute(f"SELECT chunk_id FROM chunk_meta WHERE rowid IN ({theirs}) ORDER BY at DESC, rowid LIMIT {LIST_LIMIT}",
-                                  persons)
+                rows = db.execute(f"SELECT chunk_id FROM chunk_meta WHERE rowid IN ({theirs}){skip} ORDER BY at DESC, rowid LIMIT {LIST_LIMIT}",
+                                  [*persons, *skipped])
             lists.append([key for (key,) in rows])
     return lists
 
