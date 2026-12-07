@@ -649,7 +649,7 @@ async def search(root, request):
             "retrieval": result["retrieval"] | {"index_version": version},
             "results": [
                 {key: row[key] for key in ("text", "section", "source_id", "chunk_id")}
-                | {"book_id": (book_id := row["source_id"].split(":")[0]), "title": titles.get(book_id, row["title"]),
+                | {"book_id": (book_id := row["source_id"].split(":")[0]), "title": titles[book_id],
                    "location": {"pdf_page": row["pdf_page"]}}
                 for row in result["results"]
             ],

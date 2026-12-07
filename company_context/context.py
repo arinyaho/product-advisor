@@ -1082,11 +1082,19 @@ class InvalidQuery(ValueError):
     pass
 
 
-async def search(corpus, rag, query, mode="mix", k=5):
+def check_search(query, mode, k):
     if mode not in ("mix", "naive") or type(k) is not int or not 1 <= k <= 20:
         raise ValueError(SEARCH_RULE)
-    if len(query.strip()) > 8000 or not meets_min_rag_query_weight(query):
-        raise InvalidQuery(SEARCH_RULE)
+    try:
+        if not isinstance(query, str) or len(query.strip()) > 8000 or not meets_min_rag_query_weight(query):
+            raise InvalidQuery(SEARCH_RULE)
+        query.encode("utf-8")
+    except UnicodeEncodeError:
+        raise InvalidQuery(SEARCH_RULE) from None
+
+
+async def search(corpus, rag, query, mode="mix", k=5):
+    check_search(query, mode, k)
     result = {"snapshot": corpus.version, "retrieval": {"requested_mode": mode, "actual_mode": None, "status": "unavailable", "fallback": False, "profile": "graph-source-context-v3", "keyword_index": "unavailable"}, "evidence_status": "unavailable", "results": [], "graph": [], "graph_coverage": {"native_records": 0, "returned": 0, "omitted": 0, "untraceable": 0, "tokens": 0, "token_limit": 6000}}
     if not corpus.records:
         result["retrieval"].update(actual_mode=mode, status="ready")

@@ -649,7 +649,7 @@ runpy.run_module('company_context.private_textbooks', run_name='__main__')
     return subprocess.run([sys.executable, '-c', script, '--root', str(root), 'search'], input=json.dumps(request), text=True, capture_output=True)
 
 
-@pytest.mark.parametrize('request_body', [{'query': 'x' * 8001}, {'query': 'ab'}, {'query': ''}])
+@pytest.mark.parametrize('request_body', [{'query': 'x' * 8001}, {'query': 'ab'}, {'query': ''}, {'query': 5}, {'query': None}, {'query': ['abc']}, {'query': 'abc\ud800'}, {'query': ' ' * 8000 + 'ab'}])
 def test_search_refuses_a_query_the_engine_rejects_as_invalid_query(tmp_path, request_body):
     version = 'a' * 32
     private.write(tmp_path / 'active.json', {'version': version})
@@ -658,6 +658,14 @@ def test_search_refuses_a_query_the_engine_rejects_as_invalid_query(tmp_path, re
     result = search_cli(tmp_path, request_body)
     assert json.loads(result.stdout) == {'error': 'invalid_query'}
     assert search_cli(tmp_path, {'query': 'valid query', 'mode': 'bogus'}).stdout.strip() == '{"error": "not_ready"}'
+
+
+def test_search_counts_length_and_weight_after_trimming(tmp_path):
+    version = 'a' * 32
+    private.write(tmp_path / 'active.json', {'version': version})
+    (tmp_path / 'generations' / version).mkdir(parents=True)
+    private.write(tmp_path / 'generations' / version / 'config.json', {'chat_url': LOCAL, 'embedding_url': LOCAL})
+    assert 'error' not in json.loads(search_cli(tmp_path, {'query': ' ' * 9000 + 'abc'}).stdout)
 
 
 def test_search_results_carry_the_current_catalog_title_and_book_id(tmp_path, monkeypatch):
