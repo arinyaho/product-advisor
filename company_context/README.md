@@ -194,7 +194,7 @@ The administrator may connect any OpenAI-compatible model base URL (`http` or `h
 
 Settings take `chat_url`, `chat_model`, `embedding_url`, `embedding_model`, and `dimensions`. Optional `chat_key` and `embedding_key` are write-only. Omit a key to retain it or pass an empty string to remove it from the draft settings. Upload takes `filename` and base64 `content`. If `title` is omitted, the engine uses the PDF document title or EPUB package title, then falls back to the filename without its extension.
 
-Search takes `query`, with optional `mode` and `k`. Each result carries `book_id` and the book's current catalog title, so an `edit-book` retitle shows without a rebuild. A refused search answers `invalid_query`. The query must be a UTF-8-encodable string; after trimming outer whitespace it may hold at most 8000 characters and must weigh at least 3, where a Korean, Chinese or Japanese character weighs 2 and any other character 1. `mode` must be `mix` or `naive`, and `k` an integer from 1 to 20.
+Search takes `query`, with optional `mode` and `k`. Each result carries `book_id` and the book's current catalog title, so an `edit-book` retitle shows without a rebuild. A query, `mode` or `k` the engine refuses answers `invalid_query`. The query must be a UTF-8-encodable string; after trimming outer whitespace it may hold at most 8000 characters and must weigh at least 3, where a Korean, Chinese or Japanese character weighs 2 and any other character 1. `mode` must be `mix` or `naive`, and `k` an integer from 1 to 20.
 
 The private root stores credentials and source files. The owner-facing service is responsible for authentication.
 
