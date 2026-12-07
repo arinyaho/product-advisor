@@ -642,14 +642,16 @@ async def search(root, request):
     config = read(generation / 'config.json', {})
     for field in ('chat_url', 'embedding_url'):
         allowed(config[field])
+    titles = {book['id']: book['title'] for book in read(root / 'books.json', [])}
     corpus, rag = await context.open_index(generation / 'index', TextbookModels(config))
     try:
         result = await context.search(corpus, rag, request.get('query', ''), request.get('mode', 'mix'), request.get('k', 5))
         return {
             "retrieval": result["retrieval"] | {"index_version": version},
             "results": [
-                {key: row[key] for key in ("text", "title", "section", "source_id", "chunk_id")}
-                | {"location": {"pdf_page": row["pdf_page"]}}
+                {key: row[key] for key in ("text", "section", "source_id", "chunk_id")}
+                | {"book_id": (book_id := row["source_id"].split(":")[0]), "title": titles[book_id],
+                   "location": {"pdf_page": row["pdf_page"]}}
                 for row in result["results"]
             ],
         }
@@ -840,7 +842,7 @@ if __name__ == '__main__':
             else:
                 code = "connection_failed"
         elif command in ('build', 'search') and isinstance(error, ValueError):
-            code = 'not_ready'
+            code = 'invalid_query' if isinstance(error, context.InvalidQuery) else 'not_ready'
         elif command == 'build':
             code = 'model_or_index_failed'
         else:
