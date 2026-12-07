@@ -810,15 +810,23 @@ def test_a_textbook_refuses_search_after_its_embedding_settings_change(tmp_path,
 
 
 def test_search_ignores_a_key_copy_an_older_generation_holds(tmp_path, monkeypatch):
-    with embedding_server({None}) as (url, sent):
-        settings = {'chat_url': url, 'embedding_url': url, **TEXTBOOK_SETTINGS}
+    # A generation built before the no-key rule wrote each key to a file beside its index and named the path in config.json.
+    with embedding_server({'Bearer current-embed'}) as (url, sent):
+        settings = {'chat_url': url, 'embedding_url': url, 'embedding_backup_url': url.replace('/v1', '/v2'),
+                    **TEXTBOOK_SETTINGS, 'embedding_key': 'current-embed', 'embedding_backup_key': 'current-backup'}
         build_textbook(tmp_path, monkeypatch, settings)
-        config = tmp_path / 'generations' / json.loads((tmp_path / 'active.json').read_text())['version'] / 'config.json'
-        private.write(config, {**json.loads(config.read_text()), 'embedding_key': 'revoked-copy'})
+        generation = tmp_path / 'generations' / json.loads((tmp_path / 'active.json').read_text())['version']
+        files = {}
+        for kind in ('embedding', 'embedding_backup'):
+            revoked = generation / (kind + '.key')
+            revoked.write_text('revoked-copy')
+            files[kind + '_key_file'] = str(revoked)
+        config = generation / 'config.json'
+        private.write(config, {**json.loads(config.read_text()), **files})
         sent.clear()
         found = json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout)
         assert found['retrieval']['status'] == 'ready' and found['results']
-        assert set(sent) == {None}
+        assert set(sent) == {'Bearer current-embed'}
 
 
 @pytest.mark.parametrize('change', [{'chat_model': 'other-chat'}, {'chat_url': 'other'}])

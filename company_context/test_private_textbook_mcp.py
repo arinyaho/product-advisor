@@ -124,7 +124,8 @@ def test_search_tool_reports_why_the_worker_refused(tmp_path, monkeypatch):
     with TestClient(server.create_app(tmp_path, token)) as client:
         refused = result(rpc(client, 'tools/call', {'name': 'search_book', 'arguments': {'query': 'pricing'}}))['result']
         assert refused['isError']
-        assert 'rebuild' in refused['content'][0]['text'].lower()
+        reason = refused['content'][0]['text'].lower()
+        assert 'embedding settings' in reason and 'key' in reason and 'rebuild' in reason
 
 
 @pytest.mark.parametrize('cancel_during_startup', [False, True])

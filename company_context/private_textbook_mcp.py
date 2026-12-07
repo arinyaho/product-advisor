@@ -19,7 +19,7 @@ from company_context.mcp_http import authenticated_http_app
 
 SEARCH_TIMEOUT = 110
 # The worker prints an error code from a fixed vocabulary, so the client can be told why without any private detail reaching it.
-WORKER_REFUSALS = {'not_ready': 'The private textbook index does not fit the current model settings. Rebuild the textbooks, or restore the embedding settings they were built with.'}
+WORKER_REFUSALS = {'not_ready': 'The private textbook search could not run because the embedding settings no longer match the index or a key it needs is missing, so check the model settings and rebuild the textbooks if the embedding model changed.'}
 
 
 def token_from_file(path):
