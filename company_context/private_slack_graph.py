@@ -225,21 +225,21 @@ def require_profile(request, profile):
 
 def frozen_model(root, ready, profile):
     field = ready.get("profile_id")
+    invalid = "graph_generation_model_invalid"
     if field is None:
-        raise ModelSettingsFailure()
+        raise ModelSettingsFailure(invalid)
     try:
         path = root / "model-config.json"
         private_path(path, stat.S_ISREG)
         fields = approved_model_fields(json.loads(path.read_text()))
-        if profile_id(fields) != field:
-            raise ModelSettingsFailure()
-        if profile is None or profile[0] != field:
-            raise ModelSettingsFailure("graph_model_profile_changed")
-        return runtime_config(profile[1])
-    except ModelSettingsFailure:
-        raise
+        stored = profile_id(fields)
     except (AttributeError, KeyError, OSError, TypeError, ValueError):
-        raise ModelSettingsFailure() from None
+        raise ModelSettingsFailure(invalid) from None
+    if stored != field:
+        raise ModelSettingsFailure(invalid)
+    if profile is None or profile[0] != field:
+        raise ModelSettingsFailure("graph_model_profile_changed")
+    return runtime_config(profile[1])
 
 
 def runtime_config(config):
@@ -384,6 +384,8 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
     if "previous" in request:
         previous, prior = previous_index(root, request["previous"], source["principal"])
         previous_profile = json.loads((previous.parent / "ready.json").read_text()).get("profile_id")
+        if previous_profile is None:
+            raise ModelSettingsFailure("graph_generation_model_invalid")
         if previous_profile != (profile[0] if profile else None):
             raise ModelSettingsFailure("graph_model_profile_changed")
     plan = {}
@@ -523,8 +525,7 @@ def main(args=None):
     if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
         raise ValueError("Root must be private")
     if args.command == "profile":
-        profile = configured_profile(args.model_settings_root)
-        return {"profile_id": profile[0]}
+        return {"profile_id": configured_profile(args.model_settings_root, ())[0]}
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
