@@ -485,9 +485,11 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
                 config_file.unlink(missing_ok=True)
 
 
-def safe_results(result, corpus, *, workspace_sources=False):
+def numbered_results(result, corpus, *, workspace_sources=False):
+    """The reply's `graph` and `results`, and the number each shown result's chunk has in `results`."""
     allowed = {row["url"]: row["title"] for row in corpus.records.values()
                if source_is_approved(row, workspace_sources)}
+    shown = [row for row in result.get("results", []) if row.get("url") in allowed and isinstance(row.get("text"), str)]
     graph, cited = [], {}
     for row in result.get("graph", [])[:20]:
         refs = [ref for ref in row.get("sources", []) if ref.get("url") in allowed][:10]
@@ -507,43 +509,54 @@ def safe_results(result, corpus, *, workspace_sources=False):
     results = [{"url": row["url"], "title": allowed[row["url"]], "text": row["text"][:4000],
                 "matched": [match for match in row["matched"] if match["retrieval"] != "graph"]
                 + ([{"retrieval": "graph", "rank": cited[row["chunk_id"]]}] if row.get("chunk_id") in cited else [])}
-               for row in result.get("results", [])[:10] if row.get("url") in allowed and isinstance(row.get("text"), str)]
-    return {"graph": graph, "results": results}
+               for row in shown]
+    return {"graph": graph, "results": results}, {row["chunk_id"]: number for number, row in enumerate(shown, 1) if "chunk_id" in row}
+
+
+def safe_results(result, corpus, *, workspace_sources=False):
+    return numbered_results(result, corpus, workspace_sources=workspace_sources)[0]
 
 
 @asynccontextmanager
-async def opened(root, request, *, profile, workspace_sources):
+async def opened(root, request, *, profile, k):
+    query = request.get("query")
+    context.check_search(query, "mix", k)
     ready_path = root / "ready.json"
     if not ready_path.is_file():
         raise ValueError("Candidate not ready")
-    query = request.get("query")
-    if not isinstance(query, str):
-        raise ValueError("Invalid query")
-    config = frozen_model(root, json.loads(ready_path.read_text()), profile)
-    models = ConfiguredModels(config)
+    models = ConfiguredModels(frozen_model(root, json.loads(ready_path.read_text()), profile))
     corpus, rag = await context.open_index(root / "index", models)
     try:
-        principal = WORKSPACE_PRINCIPAL if workspace_sources else SLACK_PRINCIPAL
-        if corpus.principal != principal:
-            raise ValueError("Graph index source scope differs")
-        result = await context.search(corpus, rag, query, "mix", 10)
-        if result["retrieval"]["status"] != "ready":
-            raise RuntimeError("Retrieval failed")
-        yield models, query, safe_results(result, corpus, workspace_sources=workspace_sources)
+        yield models, query, corpus, rag
     finally:
         await context.close_engine(rag)
 
 
+def check_principal(corpus, workspace_sources):
+    if corpus.principal != (WORKSPACE_PRINCIPAL if workspace_sources else SLACK_PRINCIPAL):
+        raise ValueError("Graph index source scope differs")
+
+
 async def search(root, request, *, profile=None, workspace_sources=False):
-    async with opened(root, request, profile=profile, workspace_sources=workspace_sources) as (_, _, found):
-        return found
+    k = request.get("k", 10)
+    async with opened(root, request, profile=profile, k=k) as (_, query, corpus, rag):
+        check_principal(corpus, workspace_sources)
+        result = await context.search(corpus, rag, query, "mix", k)
+        if result["retrieval"]["status"] != "ready":
+            raise RuntimeError("Retrieval failed")
+        return safe_results(result, corpus, workspace_sources=workspace_sources)
 
 
 async def answer(root, request, *, profile=None, workspace_sources=False):
     if profile is None or not profile[1]["answer_model"]:
         raise ModelSettingsFailure("answer_model_unset")
-    async with opened(root, request, profile=profile, workspace_sources=workspace_sources) as (models, question, found):
-        return {**await context.write_answer(models, question, found["results"]), **found}
+    async with opened(root, request, profile=profile, k=1) as (models, question, corpus, rag):
+        check_principal(corpus, workspace_sources)
+        packed = await context.pack_context(corpus, rag, question)
+        if packed["retrieval"]["status"] != "ready":
+            raise RuntimeError("Retrieval failed")
+        found, number_by_chunk_id = numbered_results(packed, corpus, workspace_sources=workspace_sources)
+        return {**await context.write_answer(models, question, packed["context"], number_by_chunk_id), **found}
 
 
 def parse_args():
@@ -592,6 +605,9 @@ if __name__ == "__main__":
         sys.exit(1)
     except ModelSettingsFailure as failure:
         print(json.dumps({"error": failure.code}))
+        sys.exit(1)
+    except context.InvalidQuery:
+        print(json.dumps({"error": "invalid_query"}))
         sys.exit(1)
     except Exception:
         print(json.dumps({"error": "slack_graph_failed"}))
