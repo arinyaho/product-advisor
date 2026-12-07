@@ -2,9 +2,12 @@
 
 import asyncio
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import replace
 from datetime import datetime
 import fcntl
 import hashlib
+import inspect
 import itertools
 import json
 import os
@@ -17,12 +20,12 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
-from lightrag import LightRAG, QueryParam
+from lightrag import LightRAG, QueryParam, operate
 from lightrag.constants import DEFAULT_MAX_ENTITY_TOKENS, DEFAULT_MAX_RELATION_TOKENS, DEFAULT_MAX_TOTAL_TOKENS
 from lightrag.kg.shared_storage import commit_manual_retry_request, get_namespace_data, get_namespace_lock, get_pipeline_ingress
 from lightrag.prompt import PROMPTS
 from lightrag.query_validation import meets_min_rag_query_weight
-from lightrag.utils import EmbeddingFunc, TruncatedResponse, sanitize_text_for_encoding
+from lightrag.utils import EmbeddingFunc, TruncatedResponse, make_relation_chunk_key, sanitize_text_for_encoding
 from lightrag.utils_pipeline import make_custom_chunk_id
 import numpy as np
 import yaml
@@ -1176,14 +1179,18 @@ def empty_result(corpus, mode):
     return {"snapshot": corpus.version, "retrieval": {"requested_mode": mode, "actual_mode": None, "status": "unavailable", "fallback": False, "profile": "graph-source-context-v3", "keyword_index": "unavailable"}, "evidence_status": "unavailable", "results": [], "graph": [], "graph_coverage": {"native_records": 0, "returned": 0, "omitted": 0, "untraceable": 0, "tokens": 0, "token_limit": 6000}}
 
 
-async def graph_rows(corpus, rag, mode, data):
+async def graph_rows(corpus, rag, mode, data, excluded=frozenset()):
     if mode != "mix" or not (data.get("entities") or data.get("relationships")):
         return [], empty_result(corpus, mode)["graph_coverage"]
     types = {row["entity_name"]: row.get("entity_type") for row in data.get("entities", [])}
     missing = sorted({row[key] for row in data.get("relationships", []) for key in ("src_id", "tgt_id")} - types.keys())
     if missing:
         nodes = await rag.chunk_entity_relation_graph.get_nodes_batch(missing)
-        types.update({name: (node or {}).get("entity_type") for name, node in nodes.items()})
+        rows = [{**(node or {}), "entity_name": name} for name, node in nodes.items()]
+        if excluded:
+            # An endpoint citing an excluded source may owe its type to that source, so the relationship reads it as untyped.
+            rows = await uncited(excluded, rag.entity_chunks, rows, entity_key)
+        types.update({row["entity_name"]: row.get("entity_type") for row in rows})
     return graph_context(corpus, data, rag.tokenizer, types)
 
 
@@ -1199,6 +1206,86 @@ def native_param(mode, query, **limits):
     return QueryParam(mode=mode, top_k=40, chunk_top_k=CHUNK_TOP_K, ll_keywords=[query] if mode == "mix" else [], hl_keywords=[query] if mode == "mix" else [], enable_rerank=False, **limits)
 
 
+# LightRAG 1.5.7 has no query filter, so these wrap its two retrieval steps: an excluded source's chunks, and every graph record
+# citing one, leave before its budgets rank and cut the rest.
+EXCLUDED = ContextVar("excluded", default=None)
+LIGHTRAG_VECTOR_CONTEXT, LIGHTRAG_GRAPH_SEARCH = operate._get_vector_context, operate._perform_kg_search
+GRAPH_SEARCH_SIGNATURE = inspect.signature(LIGHTRAG_GRAPH_SEARCH)
+
+
+async def vector_context(query, chunks_vdb, query_param, query_embedding=None):
+    if not (excluded := EXCLUDED.get()):
+        return await LIGHTRAG_VECTOR_CONTEXT(query, chunks_vdb, query_param, query_embedding)
+    chunks, _ = excluded
+    limit = query_param.chunk_top_k or query_param.top_k
+    found = await LIGHTRAG_VECTOR_CONTEXT(query, chunks_vdb, replace(query_param, chunk_top_k=limit + len(chunks)), query_embedding)
+    return [row for row in found if row["chunk_id"] not in chunks][:limit]
+
+
+async def graph_search(*args, **kwargs):
+    if not (excluded := EXCLUDED.get()):
+        return await LIGHTRAG_GRAPH_SEARCH(*args, **kwargs)
+    chunks, rag = excluded
+    # The seed candidates come from the two vector stores; neighbor records reached through the graph are filtered afterwards.
+    call = GRAPH_SEARCH_SIGNATURE.bind(*args, **kwargs)
+    call.arguments["entities_vdb"] = UncitedStore(call.arguments["entities_vdb"], chunks, rag.entity_chunks, entity_key)
+    call.arguments["relationships_vdb"] = UncitedStore(call.arguments["relationships_vdb"], chunks, rag.relation_chunks, relation_key)
+    found = await LIGHTRAG_GRAPH_SEARCH(*call.args, **call.kwargs)
+    found["final_entities"] = await uncited(chunks, rag.entity_chunks, found["final_entities"], entity_key)
+    found["final_relations"] = await uncited(chunks, rag.relation_chunks, found["final_relations"], relation_key)
+    return found
+
+
+def entity_key(row):
+    return row["entity_name"]
+
+
+def relation_key(row):
+    return make_relation_chunk_key(*(row.get("src_tgt") or (row["src_id"], row["tgt_id"])))
+
+
+class UncitedStore:
+    def __init__(self, store, chunks, tracking, key):
+        self.store, self.chunks, self.tracking, self.key = store, chunks, tracking, key
+
+    def __getattr__(self, name):
+        return getattr(self.store, name)
+
+    async def query(self, query, top_k, query_embedding=None):
+        fetch = top_k
+        while True:
+            found = await self.store.query(query, top_k=fetch, query_embedding=query_embedding)
+            kept = await uncited(self.chunks, self.tracking, found, self.key)
+            if len(kept) >= top_k or len(found) < fetch:
+                return kept[:top_k]
+            fetch *= 2
+
+
+async def uncited(chunks, tracking, rows, key):
+    """LightRAG keeps at most 200 sources on a graph record but all of them in its tracking store, so both are read."""
+    tracked = await tracking.get_by_ids([key(row) for row in rows])
+    return [row for row, sources in zip(rows, tracked)
+            if chunks.isdisjoint(row.get("source_id", "").split("<SEP>")) and chunks.isdisjoint((sources or {}).get("chunk_ids", []))]
+
+
+operate._get_vector_context, operate._perform_kg_search = vector_context, graph_search
+
+
+def excluded_chunks(corpus, exclude):
+    sources = [source for source in dict.fromkeys(exclude) if source in corpus.records]
+    return ({key for source in sources for key in corpus.source_chunks[source]},
+            {key for source in sources for key in corpus.native_document_chunks[corpus.document_ids[source]]})
+
+
+@contextmanager
+def excluding(native, rag):
+    token = EXCLUDED.set((native, rag) if native else None)
+    try:
+        yield
+    finally:
+        EXCLUDED.reset(token)
+
+
 def native_chunks(corpus, raw, mode):
     actual = raw.get("metadata", {}).get("query_mode") or raw.get("metadata", {}).get("mode")
     if actual != mode:
@@ -1210,19 +1297,21 @@ def native_chunks(corpus, raw, mode):
     return list(selected)
 
 
-async def search(corpus, rag, query, mode="mix", k=5):
+async def search(corpus, rag, query, mode="mix", k=5, exclude=()):
     check_search(query, mode, k)
     result = empty_result(corpus, mode)
     if not corpus.records:
         result["retrieval"].update(actual_mode=mode, status="ready")
         result["evidence_status"] = "no_matches"
         return result
+    excluded, native = excluded_chunks(corpus, exclude)
     try:
-        raw = await rag.aquery_data(query, param=native_param(mode, query, max_total_tokens=SEARCH_TOTAL_TOKENS))
+        with excluding(native, rag):
+            raw = await rag.aquery_data(query, param=native_param(mode, query, max_total_tokens=SEARCH_TOTAL_TOKENS))
         ranked = [native_chunks(corpus, raw, mode)]
         names = [mode]
         try:
-            lists = await asyncio.to_thread(keywords.search, corpus.keyword_index, query, corpus.people)
+            lists = await asyncio.to_thread(keywords.search, corpus.keyword_index, query, corpus.people, excluded)
             if not {key for found in lists for key in found} <= corpus.chunks.keys():
                 raise ValueError("The keyword index differs from the authorized snapshot")
             ranked += lists
@@ -1231,7 +1320,7 @@ async def search(corpus, rag, query, mode="mix", k=5):
         except Exception as error:
             result["retrieval"].update(keyword_index="failed", keyword_error_type=type(error).__name__)
         fused = keywords.fuse(ranked)
-        result["graph"], result["graph_coverage"] = await graph_rows(corpus, rag, mode, raw.get("data", {}))
+        result["graph"], result["graph_coverage"] = await graph_rows(corpus, rag, mode, raw.get("data", {}), native)
         reached = reached_ranks(result["graph"])
         result["results"] = [{**corpus.read(identity), "matched": [{"retrieval": name, "rank": found.index(identity) + 1}
                                                                      for name, found in zip(names, ranked) if identity in found[:keywords.LIST_LIMIT]]
@@ -1245,23 +1334,25 @@ async def search(corpus, rag, query, mode="mix", k=5):
         return result
 
 
-async def pack_context(corpus, rag, query):
+async def pack_context(corpus, rag, query, exclude=()):
     result = empty_result(corpus, "mix")
     result["context"] = ""
     if not corpus.records:
         result["retrieval"].update(actual_mode="mix", status="ready")
         result["evidence_status"] = "no_matches"
         return result
+    native = excluded_chunks(corpus, exclude)[1]
     try:
-        raw = await rag.aquery_llm(query, param=native_param("mix", query, only_need_context=True, max_entity_tokens=DEFAULT_MAX_ENTITY_TOKENS,
-                                                             max_relation_tokens=DEFAULT_MAX_RELATION_TOKENS, max_total_tokens=DEFAULT_MAX_TOTAL_TOKENS), system_prompt=ANSWER_PROMPT)
+        with excluding(native, rag):
+            raw = await rag.aquery_llm(query, param=native_param("mix", query, only_need_context=True, max_entity_tokens=DEFAULT_MAX_ENTITY_TOKENS,
+                                                                 max_relation_tokens=DEFAULT_MAX_RELATION_TOKENS, max_total_tokens=DEFAULT_MAX_TOTAL_TOKENS), system_prompt=ANSWER_PROMPT)
         data = raw.get("data", {})
         # LightRAG reports an empty context as a failure that still carries the empty data lists; a failed query carries none.
         empty = raw.get("metadata", {}).get("failure_reason") == "no_results" or ("chunks" in data and not any(data.values()))
         if raw.get("status") != "success" and not empty:
             raise RuntimeError("Native retrieval failed")
         held = native_chunks(corpus, raw, "mix") if data.get("chunks") else []
-        result["graph"], result["graph_coverage"] = await graph_rows(corpus, rag, "mix", data)
+        result["graph"], result["graph_coverage"] = await graph_rows(corpus, rag, "mix", data, native)
         reached = reached_ranks(result["graph"])
         result["results"] = [{**corpus.read(identity), "matched": [{"retrieval": "mix", "rank": rank}] + ([{"retrieval": "graph", "rank": reached[identity]}] if identity in reached else [])}
                              for rank, identity in enumerate(held, 1)]

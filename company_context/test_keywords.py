@@ -57,6 +57,9 @@ def test_keyword_lists_take_prefixes_fall_back_to_any_word_and_list_a_named_pers
     assert lists[-1] == [chunk["drive:b"], chunk["drive:a"]]
     lists = keywords.search(path, "김민수 제안서", value.people)
     assert lists == [[chunk["drive:a"]], [chunk["drive:a"]]]
+    assert keywords.search(path, "스마트시티의 제안서는", value.people, {chunk["drive:a"]}) == [[chunk["drive:c"]]]
+    assert keywords.search(path, "minsu", value.people, {chunk["drive:b"]})[-1] == [chunk["drive:a"]]
+    assert keywords.search(path, "김민수 제안서", value.people, {chunk["drive:a"]}) == [[], []]
 
 
 def named(number, person, text, **changes):
