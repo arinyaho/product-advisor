@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
+from itertools import zip_longest
 from types import SimpleNamespace
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ CHAT_RATE_LIMIT_RETRIES = 2
 MAX_CHAT_RATE_LIMIT_WAIT = 30
 COOLDOWN_RELEASE_SPREAD = 5
 BATCH_SIZE = 100
+BATCH_CHUNKS = 3000
 EXTRACTION_PROFILE = "business"
 RESPONSE_STORE = "extraction-responses.json"
 
@@ -363,6 +365,22 @@ def same_names(row, people, old_people):
         return False
 
 
+def interleave_sources_newest_first(rows):
+    queues = {}
+    for row in sorted(rows, key=recency, reverse=True):
+        queues.setdefault(row.get("source_type"), []).append(row)
+    return [row for turn in zip_longest(*queues.values()) for row in turn if row is not None]
+
+
+def batch_length(pending):
+    chunks = 0
+    for count, row in enumerate(pending[:BATCH_SIZE]):
+        chunks += len(list(context.chunk_ranges(row)))
+        if count > 0 and chunks > BATCH_CHUNKS:
+            return count
+    return min(len(pending), BATCH_SIZE)
+
+
 def plan_batch(records, old_records, people, old_people):
     unchanged, pending = [], []
     for row in records:
@@ -371,9 +389,10 @@ def plan_batch(records, old_records, people, old_people):
             unchanged.append(old)
         else:
             pending.append(row)
-    pending.sort(key=recency, reverse=True)
-    pending.sort(key=lambda row: row["source_id"] not in old_records)
-    batch, later = pending[:BATCH_SIZE], pending[BATCH_SIZE:]
+    pending = interleave_sources_newest_first([row for row in pending if row["source_id"] in old_records]) + interleave_sources_newest_first(
+        [row for row in pending if row["source_id"] not in old_records])
+    size = batch_length(pending)
+    batch, later = pending[:size], pending[size:]
     retained = [old_records[row["source_id"]] for row in later
                 if row["source_id"] in old_records and same_text_and_link(old_records[row["source_id"]], row)
                 and same_names(old_records[row["source_id"]], people, old_people)]

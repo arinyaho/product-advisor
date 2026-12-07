@@ -151,6 +151,15 @@ def named_source(source, people, requires_person_id):
     return named
 
 
+def chunk_ranges(source):
+    if source.get("chunking") == "slack-messages-v1":
+        from company_context import slack_snapshot
+        return slack_snapshot.chunk_ranges(source)
+    if source.get("chunking") is None:
+        return ((start, min(start + CHUNK_CHARACTERS, len(source["text"]))) for start in range(0, len(source["text"]), CHUNK_CHARACTERS))
+    raise ValueError("Unknown source chunking version")
+
+
 class Corpus:
     def __init__(self, snapshot, pipeline_documents=()):
         if not isinstance(snapshot.get("principal"), str) or not snapshot["principal"].strip():
@@ -228,14 +237,7 @@ class Corpus:
             self.document_ids[identity] = "doc-" + digest({key: value for key, value in named.items() if key != "collected_at"})
             self.native_document_chunks[self.document_ids[identity]] = []
             self.source_chunks[identity] = []
-            if source.get("chunking") == "slack-messages-v1":
-                from company_context.slack_snapshot import chunk_ranges
-                ranges = chunk_ranges(source)
-            elif source.get("chunking") is None:
-                ranges = ((start, min(start + CHUNK_CHARACTERS, len(source["text"]))) for start in range(0, len(source["text"]), CHUNK_CHARACTERS))
-            else:
-                raise ValueError("Unknown source chunking version")
-            for start, end in ranges:
+            for start, end in chunk_ranges(source):
                 chunk = {key: value for key, value in named.items() if key not in ("text", "message_spans", "person_id")}
                 chunk.update(start=start, end=end, text=source["text"][start:end])
                 authors = [(source.get("person_id"), named["author"])]
