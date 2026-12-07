@@ -41,7 +41,6 @@ def test_the_request_holds_the_instructions_apart_from_the_question_and_the_cont
     system, user = payload["messages"]
     assert system == {"role": "system", "content": context.ANSWER_PROMPT} and payload["max_tokens"] <= 2048
     assert user["role"] == "user" and user["content"] == "Question: Why is the pilot paused?\n\nContext:\n" + CONTEXT
-    assert "example.slack.com" not in str(payload["messages"])
     assert result == {"status": "answered", "answer": "North paused the pilot [1].", "citations": [1]}
 
 
@@ -61,7 +60,12 @@ def test_a_chunk_outside_the_context_and_every_other_bracket_fail_the_answer():
 
 def test_a_bracketed_list_of_chunks_cites_each_of_them():
     assert answer(f"Paused [{SECOND}, {FIRST}] and approved [ {SECOND} ,{SECOND}].")[0] == {
-        "status": "answered", "answer": "Paused [2, 1] and approved [2, 2].", "citations": [1, 2]}
+        "status": "answered", "answer": "Paused [2, 1] and approved [2].", "citations": [1, 2]}
+
+
+def test_a_chunk_id_outside_a_citation_group_fails_the_answer_even_when_the_context_held_it():
+    for reply in (f"Reviewed per {OTHER} and [{FIRST}].", f"Reviewed per {FIRST} and [{FIRST}].", f"[{FIRST}] {SECOND}", f"({FIRST}) [{SECOND}]"):
+        assert answer(reply)[0] == failed("invalid_citation"), reply
 
 
 def test_a_reply_that_is_not_text_is_a_model_error():

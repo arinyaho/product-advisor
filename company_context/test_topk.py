@@ -1,5 +1,3 @@
-"""Search returns up to 100 results and answer packs LightRAG's mix context within its token budgets, on a native index with synthetic replies."""
-
 import asyncio
 import json
 import re
@@ -69,6 +67,7 @@ async def sent_request(opened, rag):
     models = SimpleNamespace(config={"chat_model": "chat", "answer_model": "answerer"}, request=AsyncMock(return_value="NO_ANSWER"))
     await context.write_answer(models, "Pilot evaluation", packed["context"], {row["chunk_id"]: n for n, row in enumerate(packed["results"], 1)})
     (kind, endpoint, payload), = [call.args for call in models.request.await_args_list]
+    assert payload["messages"][1]["content"] == "Question: Pilot evaluation\n\nContext:\n" + packed["context"]
     return payload, packed
 
 
@@ -78,9 +77,9 @@ def section(rag, packed, key):
 
 
 def test_the_answer_context_holds_entities_relations_and_chunks_within_the_budgets_and_no_more(index, monkeypatch):
-    monkeypatch.setattr(context, "ANSWER_ENTITY_TOKENS", 60)
-    monkeypatch.setattr(context, "ANSWER_RELATION_TOKENS", 60)
-    monkeypatch.setattr(context, "ANSWER_TOTAL_TOKENS", 3000)
+    monkeypatch.setattr(context, "DEFAULT_MAX_ENTITY_TOKENS", 60)
+    monkeypatch.setattr(context, "DEFAULT_MAX_RELATION_TOKENS", 60)
+    monkeypatch.setattr(context, "DEFAULT_MAX_TOTAL_TOKENS", 3000)
 
     async def work(opened, rag):
         payload, packed = await sent_request(opened, rag)
@@ -91,8 +90,8 @@ def test_the_answer_context_holds_entities_relations_and_chunks_within_the_budge
 
 
 def test_budgets_too_small_for_one_entity_or_relation_leave_them_out(index, monkeypatch):
-    monkeypatch.setattr(context, "ANSWER_ENTITY_TOKENS", 5)
-    monkeypatch.setattr(context, "ANSWER_RELATION_TOKENS", 5)
+    monkeypatch.setattr(context, "DEFAULT_MAX_ENTITY_TOKENS", 5)
+    monkeypatch.setattr(context, "DEFAULT_MAX_RELATION_TOKENS", 5)
 
     async def work(opened, rag):
         packed = await context.pack_context(opened, rag, "Pilot evaluation")
@@ -105,9 +104,9 @@ def test_the_default_budgets_fill_the_context_with_more_chunks(index):
         payload, packed = await sent_request(opened, rag)
         return payload, packed, tokens(rag, packed["context"])
     payload, packed, used = run_with(index, work)
-    assert len(packed["results"]) > 20 and used <= context.ANSWER_TOTAL_TOKENS
+    assert len(packed["results"]) > 20 and used <= context.DEFAULT_MAX_TOTAL_TOKENS
     assert all(row["chunk_id"] in payload["messages"][1]["content"] for row in packed["results"])
-    assert (context.ANSWER_ENTITY_TOKENS, context.ANSWER_RELATION_TOKENS, context.ANSWER_TOTAL_TOKENS) == (6000, 8000, 30000)
+    assert (context.DEFAULT_MAX_ENTITY_TOKENS, context.DEFAULT_MAX_RELATION_TOKENS, context.DEFAULT_MAX_TOTAL_TOKENS) == (6000, 8000, 30000)
 
 
 def settings_root(path):
@@ -136,13 +135,38 @@ def test_the_graph_search_passes_its_k_and_shows_every_result_it_asked_for(tmp_p
     assert [call.args[3:] for call in search_mock.await_args_list] == [("mix", 60), ("mix", 10)]
 
 
-@pytest.mark.parametrize("command", ("search", "answer"))
 @pytest.mark.parametrize("k", (0, 101, "5", True))
-def test_the_graph_command_refuses_a_k_out_of_range_as_invalid_query(tmp_path, command, k):
+def test_the_graph_search_refuses_a_k_out_of_range_as_invalid_query(tmp_path, k):
+    assert graph_cli(tmp_path, "search", {"query": "valid query", "k": k}) == {"error": "invalid_query"}
+
+
+@pytest.mark.parametrize("command", ("search", "answer"))
+@pytest.mark.parametrize("query", ("a", None, 7, "x" * 9000))
+def test_the_graph_command_refuses_a_query_the_search_rule_refuses_as_invalid_query(tmp_path, command, query):
+    assert graph_cli(tmp_path, command, {"query": query}) == {"error": "invalid_query"}
+
+
+def graph_cli(tmp_path, command, request):
     settings_root(tmp_path / "settings")
     run = subprocess.run([sys.executable, "-B", graph.__file__, "--root", str(tmp_path / "generation"), "--model-settings-root", str(tmp_path / "settings"), command],
-                         input=json.dumps({"query": "valid query", "k": k}), capture_output=True, text=True)
-    assert json.loads(run.stdout) == {"error": "invalid_query"} and run.returncode == 1
+                         input=json.dumps(request), capture_output=True, text=True)
+    assert run.returncode == 1
+    return json.loads(run.stdout)
+
+
+def test_the_graph_answer_takes_no_k(tmp_path):
+    settings = settings_root(tmp_path / "settings")
+    profile = graph.configured_profile(tmp_path / "settings")
+    root = tmp_path / "generation"
+    root.mkdir(mode=0o700)
+    graph.private_textbooks.write(root / "ready.json", {"profile_id": profile[0]})
+    graph.private_textbooks.write(root / "model-config.json", graph.approved_model_fields(settings))
+    opened = SimpleNamespace(records={"slack:1": graph_record()}, chunks=[1], principal=graph.SLACK_PRINCIPAL)
+    empty = {"retrieval": {"status": "ready"}, "graph": [], "results": [], "context": ""}
+    with patch.object(graph.context, "open_index", AsyncMock(return_value=(opened, SimpleNamespace()))), \
+            patch.object(graph.context, "pack_context", AsyncMock(return_value=empty)), patch.object(graph.context, "close_engine", new_callable=AsyncMock):
+        reply = asyncio.run(graph.answer(root, {"query": "Pilot evaluation", "k": 101}, profile=profile))
+    assert reply["status"] == "insufficient"
 
 
 def test_the_answer_prompt_survives_str_format_unchanged():
@@ -153,7 +177,7 @@ def test_the_answer_prompt_survives_str_format_unchanged():
 
 def stub(reply):
     rag = SimpleNamespace(aquery_llm=AsyncMock(return_value=reply), tokenizer=None)
-    return SimpleNamespace(records={"slack:1": 1}, version="v", by_content={}, largest_chunk_bytes=0), rag
+    return SimpleNamespace(records={"slack:1": 1}, version="v", by_content={}), rag
 
 
 def test_an_empty_context_is_told_from_a_failed_query_by_its_shape():
@@ -194,3 +218,25 @@ def test_a_full_native_list_of_100_reaches_search_on_slack_chunks_of_real_size(t
     found, (raw,), sizes = run_with(directory, work)
     assert max(sizes) > 2800
     assert len(raw["data"]["chunks"]) == 100 and len(found["results"]) == 100
+
+
+@pytest.mark.parametrize("mode", ("mix", "naive"))
+def test_no_token_budget_shortens_the_native_list_of_escape_dense_chunks_or_for_a_long_query(tmp_path, mode):
+    rows = [record(f"dense-{n}", text=f"파일럿 {n} " + "\t\\" * 790) for n in range(110)]
+    directory = tmp_path / "snapshot"
+    asyncio.run(build(corpus(rows).snapshot, directory, SyntheticModels()))
+
+    async def work(opened, rag):
+        native = rag.aquery_data
+        listed = []
+
+        async def spy(*args, **kwargs):
+            listed.append(await native(*args, **kwargs))
+            return listed[-1]
+        rag.aquery_data = spy
+        await search(opened, rag, "파일럿", mode, 100)
+        await search(opened, rag, "파일럿 " + "\U00020000" * 3900, mode, 100)
+        return [len(raw["data"]["chunks"]) for raw in listed], max(tokens(rag, json.dumps({"reference_id": "", "content": rendered}, ensure_ascii=False)) for rendered in opened.by_content), max(len(rendered.encode()) for rendered in opened.by_content)
+    counts, most_tokens, most_bytes = run_with(directory, work)
+    assert most_tokens > most_bytes * 1.2
+    assert counts == [100, 100]

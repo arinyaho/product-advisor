@@ -702,3 +702,8 @@ def test_search_results_carry_the_current_catalog_title_and_book_id(tmp_path, mo
         assert {(row['title'], row['book_id']) for row in found['results']} == {('Renamed title', book_id)}
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('request_body', [{'k': 0}, {'k': 101}, {'mode': 'bogus'}, {'query': 'a'}])
+def test_search_checks_the_request_before_it_looks_for_an_active_index(tmp_path, request_body):
+    assert json.loads(search_cli(tmp_path, {'query': 'valid query', **request_body}).stdout) == {'error': 'invalid_query'}

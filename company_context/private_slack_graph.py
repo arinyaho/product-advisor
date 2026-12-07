@@ -485,14 +485,11 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
                 config_file.unlink(missing_ok=True)
 
 
-def shown_results(result, corpus, workspace_sources):
+def numbered_results(result, corpus, *, workspace_sources=False):
+    """The reply's `graph` and `results`, and the number each shown result's chunk has in `results`."""
     allowed = {row["url"]: row["title"] for row in corpus.records.values()
                if source_is_approved(row, workspace_sources)}
-    return allowed, [row for row in result.get("results", []) if row.get("url") in allowed and isinstance(row.get("text"), str)]
-
-
-def safe_results(result, corpus, *, workspace_sources=False):
-    allowed, shown = shown_results(result, corpus, workspace_sources)
+    shown = [row for row in result.get("results", []) if row.get("url") in allowed and isinstance(row.get("text"), str)]
     graph, cited = [], {}
     for row in result.get("graph", [])[:20]:
         refs = [ref for ref in row.get("sources", []) if ref.get("url") in allowed][:10]
@@ -513,17 +510,20 @@ def safe_results(result, corpus, *, workspace_sources=False):
                 "matched": [match for match in row["matched"] if match["retrieval"] != "graph"]
                 + ([{"retrieval": "graph", "rank": cited[row["chunk_id"]]}] if row.get("chunk_id") in cited else [])}
                for row in shown]
-    return {"graph": graph, "results": results}
+    return {"graph": graph, "results": results}, {row["chunk_id"]: number for number, row in enumerate(shown, 1) if "chunk_id" in row}
+
+
+def safe_results(result, corpus, *, workspace_sources=False):
+    return numbered_results(result, corpus, workspace_sources=workspace_sources)[0]
 
 
 @asynccontextmanager
-async def opened(root, request, *, profile):
+async def opened(root, request, *, profile, k):
+    query = request.get("query")
+    context.check_search(query, "mix", k)
     ready_path = root / "ready.json"
     if not ready_path.is_file():
         raise ValueError("Candidate not ready")
-    query = request.get("query")
-    if not isinstance(query, str):
-        raise ValueError("Invalid query")
     models = ConfiguredModels(frozen_model(root, json.loads(ready_path.read_text()), profile))
     corpus, rag = await context.open_index(root / "index", models)
     try:
@@ -538,10 +538,10 @@ def check_principal(corpus, workspace_sources):
 
 
 async def search(root, request, *, profile=None, workspace_sources=False):
-    context.check_search(request.get("query"), "mix", request.get("k", 10))
-    async with opened(root, request, profile=profile) as (_, query, corpus, rag):
+    k = request.get("k", 10)
+    async with opened(root, request, profile=profile, k=k) as (_, query, corpus, rag):
         check_principal(corpus, workspace_sources)
-        result = await context.search(corpus, rag, query, "mix", request.get("k", 10))
+        result = await context.search(corpus, rag, query, "mix", k)
         if result["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
         return safe_results(result, corpus, workspace_sources=workspace_sources)
@@ -550,16 +550,13 @@ async def search(root, request, *, profile=None, workspace_sources=False):
 async def answer(root, request, *, profile=None, workspace_sources=False):
     if profile is None or not profile[1]["answer_model"]:
         raise ModelSettingsFailure("answer_model_unset")
-    context.check_search(request.get("query"), "mix", request.get("k", 10))
-    async with opened(root, request, profile=profile) as (models, question, corpus, rag):
+    async with opened(root, request, profile=profile, k=1) as (models, question, corpus, rag):
         check_principal(corpus, workspace_sources)
         packed = await context.pack_context(corpus, rag, question)
         if packed["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
-        _, shown = shown_results(packed, corpus, workspace_sources)
-        numbers = {row["chunk_id"]: number for number, row in enumerate(shown, 1)}
-        found = safe_results(packed, corpus, workspace_sources=workspace_sources)
-        return {**await context.write_answer(models, question, packed["context"], numbers), **found}
+        found, number_by_chunk_id = numbered_results(packed, corpus, workspace_sources=workspace_sources)
+        return {**await context.write_answer(models, question, packed["context"], number_by_chunk_id), **found}
 
 
 def parse_args():

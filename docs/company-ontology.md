@@ -65,7 +65,7 @@ Each build writes `keywords.sqlite` beside the generation: an SQLite FTS5 index 
 | Other words | A word is searched as a prefix as written and as its stem without one trailing particle: 예산을 searches `"예산을"* OR "예산"*`, which finds 예산에서 and 예산안. A directory name is searched as a prefix of the whole name, so 박지은 does not match 박지훈. |
 | Word list | Chunks holding every word, ordered by `bm25` with weights 1, 3 and 3 for text, title and people; when fewer than 20 match, chunks whose text or title holds any word are added. |
 | Person list | With a named person, that person's chunks from `chunk_people`: those whose text or title holds one of the other words, ordered by `bm25`, or newest first by message time when no other word remains. |
-| Fusion | The graph result's chunk order and these lists are fused by reciprocal rank fusion with offset 60, each list cut at 50, keeping the graph order among ties, in both `mix` and `naive`. Chunks only the keyword lists found are read from the corpus; entities and relations come from the graph result unchanged. |
+| Fusion | The graph result's chunk order and these lists are fused by reciprocal rank fusion with offset 60, each list cut at 100, keeping the graph order among ties, in both `mix` and `naive`. Chunks only the keyword lists found are read from the corpus; entities and relations come from the graph result unchanged. |
 | Failure | A keyword-side failure returns the graph result alone, with `retrieval.keyword_index` `failed` and `keyword_error_type`. |
 
 `unicode61` splits on spaces and punctuation, not inside Korean compounds, so a word matches only the start of a token: 제안서 finds 제안서를 but not 사업제안서. Words past the 32nd are not searched.
