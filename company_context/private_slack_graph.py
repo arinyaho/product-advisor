@@ -525,8 +525,7 @@ def main(args=None):
     if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
         raise ValueError("Root must be private")
     if args.command == "profile":
-        profile = configured_profile(args.model_settings_root)
-        return {"profile_id": profile[0]}
+        return {"profile_id": configured_profile(args.model_settings_root, ())[0]}
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")

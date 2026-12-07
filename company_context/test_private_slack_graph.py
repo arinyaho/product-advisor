@@ -1205,6 +1205,17 @@ def test_blank_openrouter_key_is_rejected_by_the_profile(tmp_path):
         graph.configured_profile(root)
 
 
+def test_the_profile_command_names_the_profile_while_an_openrouter_key_is_blank(tmp_path):
+    settings_root, generation = tmp_path / "settings", tmp_path / "generation"
+    settings_root.mkdir(mode=0o700)
+    generation.mkdir(mode=0o700)
+    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "embedding_key": "k"}
+    graph.private_textbooks.write(settings_root / "settings.json", settings)
+    arguments = SimpleNamespace(root=str(generation), model_settings_root=str(settings_root), command="profile",
+                                parallelism=1, workspace_sources=False)
+    assert graph.main(arguments) == {"profile_id": graph.profile_id(graph.approved_model_fields(settings))}
+
+
 def test_a_search_runs_while_the_openrouter_chat_key_it_never_sends_is_blank(tmp_path):
     settings_root, generation = tmp_path / "settings", tmp_path / "generation"
     settings_root.mkdir(mode=0o700)
