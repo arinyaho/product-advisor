@@ -24,7 +24,7 @@ def test_query_words_lose_one_trailing_korean_particle():
 def test_reciprocal_rank_fusion_cuts_each_list_and_keeps_graph_order_among_ties():
     assert keywords.fuse([["a", "b"], ["b", "c"]]) == ["b", "a", "c"]
     assert keywords.fuse([["a", "b"], ["b", "a"]]) == ["a", "b"]
-    assert keywords.fuse([[], [str(n) for n in range(60)]])[-1] == "49"
+    assert keywords.fuse([[], [str(n) for n in range(150)]])[-1] == "99"
 
 
 def written(tmp_path, value):

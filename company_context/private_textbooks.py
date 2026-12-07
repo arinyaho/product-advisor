@@ -635,6 +635,7 @@ async def build(root):
 
 
 async def search(root, request):
+    context.check_search(request.get('query', ''), request.get('mode', 'mix'), request.get('k', 5))
     version = read(root / 'active.json', {}).get('version')
     if not isinstance(version, str) or len(version) != 32 or any(c not in '0123456789abcdef' for c in version):
         return {'retrieval': {'status': 'not_configured'}, 'results': []}
