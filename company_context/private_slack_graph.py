@@ -269,7 +269,6 @@ def permalink(url):
 
 
 def upload_id(url):
-    """Bizmap's own origin: a DNS host name, an IPv4 address or a bracketed IPv6 address."""
     link = UPLOAD_LINK.fullmatch(url)
     if link is None:
         return None
