@@ -17,7 +17,7 @@ RESULTS = [{"url": "https://example.slack.com/archives/C1/p1", "title": "Pilot s
 
 def models(reply):
     request = AsyncMock(side_effect=reply if isinstance(reply, Exception) else None, return_value=None if isinstance(reply, Exception) else reply)
-    return SimpleNamespace(config={"chat_model": "chat", "chat_url": "http://x/v1"}, request=request)
+    return SimpleNamespace(config={"chat_model": "chat", "answer_model": "answerer", "chat_url": "http://x/v1"}, request=request)
 
 
 def answer(reply, results=RESULTS, question="Why is the pilot paused?"):
@@ -28,7 +28,7 @@ def answer(reply, results=RESULTS, question="Why is the pilot paused?"):
 def test_the_request_holds_only_the_question_and_the_numbered_results():
     result, fake = answer("North paused the pilot [1].")
     kind, endpoint, payload = fake.request.await_args.args
-    assert (kind, endpoint) == ("chat", "/chat/completions") and payload["model"] == "chat"
+    assert (kind, endpoint) == ("chat", "/chat/completions") and payload["model"] == "answerer"
     user = json.loads(payload["messages"][-1]["content"])
     assert user == {"question": "Why is the pilot paused?", "results": [
         {"number": 1, "title": "Pilot sync", "text": "North paused the pilot."}, {"number": 2, "title": "Budget", "text": "The budget was approved."}]}
@@ -113,16 +113,16 @@ def test_a_model_that_never_answers_fails_the_answer_after_the_time_limit():
     async def hang(*args):
         await asyncio.sleep(60)
 
-    fake = SimpleNamespace(config={"chat_model": "chat"}, request=hang)
+    fake = SimpleNamespace(config={"answer_model": "answerer"}, request=hang)
     with patch.object(context, "ANSWER_TIMEOUT_SECONDS", 0.05):
         assert asyncio.run(context.write_answer(fake, "Why?", RESULTS))["reason"] == "timeout"
 
 
-def test_the_graph_command_answers_with_the_extraction_model_and_keeps_zdr_on_openrouter(tmp_path):
+def test_the_graph_command_answers_with_the_answer_model_and_keeps_zdr_on_openrouter(tmp_path):
     settings_root, generation = tmp_path / "settings", tmp_path / "generation"
     settings_root.mkdir(mode=0o700)
     generation.mkdir(mode=0o700)
-    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "chat_key": "fake-chat", "embedding_key": "fake-embedding"}
+    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "chat_model": "vendor/extractor", "chat_key": "fake-chat", "embedding_key": "fake-embedding"}
     graph.private_textbooks.write(settings_root / "settings.json", settings)
     profile = graph.configured_profile(settings_root)
     graph.private_textbooks.write(generation / "ready.json", {"profile_id": profile[0]})
@@ -147,7 +147,7 @@ def test_the_graph_command_answers_with_the_extraction_model_and_keeps_zdr_on_op
         output = asyncio.run(graph.answer(generation, {"query": "Why is the pilot paused?"}, profile=profile))
     (url, payload, headers), = sent
     assert url == graph.private_textbooks.OPENROUTER + "/chat/completions" and headers == {"Authorization": "Bearer fake-chat"}
-    assert payload["model"] == settings["chat_model"] and payload["provider"] == {"zdr": True, "data_collection": "deny"}
+    assert payload["model"] == settings["answer_model"] != settings["chat_model"] and payload["provider"] == {"zdr": True, "data_collection": "deny"}
     assert payload["max_tokens"] <= 2048
     assert payload["reasoning"] == {"enabled": False}
     assert output["status"] == "answered" and output["citations"] == [1] and output["answer"] == "North paused the pilot [1]."
@@ -193,3 +193,35 @@ def test_a_real_truncated_reply_is_reported_as_truncated():
     client.__aenter__.return_value = SimpleNamespace(post=post)
     with patch.object(context.httpx, "AsyncClient", return_value=client):
         assert asyncio.run(context.write_answer(models, "Why?", RESULTS))["reason"] == "truncated"
+
+
+def prepared(tmp_path, **changes):
+    settings_root, generation = tmp_path / "settings", tmp_path / "generation"
+    settings_root.mkdir(mode=0o700)
+    generation.mkdir(mode=0o700)
+    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "chat_key": "fake-chat", "embedding_key": "fake-embedding"}
+    graph.private_textbooks.write(settings_root / "settings.json", settings)
+    profile = graph.configured_profile(settings_root)
+    graph.private_textbooks.write(generation / "ready.json", {"profile_id": profile[0]})
+    graph.private_textbooks.write(generation / "model-config.json", graph.approved_model_fields(settings))
+    graph.private_textbooks.write(settings_root / "settings.json", {**settings, **changes})
+    return generation, graph.configured_profile(settings_root), profile
+
+
+def test_changing_the_answer_model_keeps_the_profile_and_every_generation(tmp_path):
+    _, changed, original = prepared(tmp_path, answer_model="other/answerer")
+    assert changed[0] == original[0] and changed[1]["answer_model"] == "other/answerer"
+
+
+def test_a_blank_answer_model_refuses_the_answer_and_leaves_search_alone(tmp_path):
+    generation, profile, _ = prepared(tmp_path, answer_model="")
+    with patch.object(graph.context, "open_index", AsyncMock(side_effect=AssertionError("refused before the index opens"))):
+        with pytest.raises(graph.ModelSettingsFailure) as refused:
+            asyncio.run(graph.answer(generation, {"query": "Why?"}, profile=profile))
+    assert refused.value.code == "answer_model_unset"
+    corpus = SimpleNamespace(records={"slack:1": record()}, chunks=[1], principal=graph.SLACK_PRINCIPAL)
+    empty = {"retrieval": {"status": "ready"}, "graph": [], "results": []}
+    with patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, SimpleNamespace()))), \
+            patch.object(graph.context, "search", AsyncMock(return_value=empty)), \
+            patch.object(graph.context, "close_engine", new_callable=AsyncMock):
+        assert asyncio.run(graph.search(generation, {"query": "Why?"}, profile=profile)) == {"graph": [], "results": []}

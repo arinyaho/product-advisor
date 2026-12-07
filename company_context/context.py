@@ -675,9 +675,10 @@ async def write_answer(models, question, results):
     if not results:
         return {"status": "insufficient", "answer": NO_ANSWER, "citations": []}
     data = {"question": question, "results": [{"number": number, "title": row["title"], "text": row["text"]} for number, row in enumerate(results, 1)]}
-    payload = {"model": models.config["chat_model"],
+    model = models.config["answer_model"]
+    payload = {"model": model,
                "messages": [{"role": "system", "content": ANSWER_PROMPT}, {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
-               **{**extraction_options(models.config), "max_tokens": ANSWER_MAX_TOKENS}}
+               **{**extraction_options({**models.config, "chat_model": model}), "max_tokens": ANSWER_MAX_TOKENS}}
 
     def failed(reason):
         return {"status": "failed", "reason": reason, "answer": None, "citations": []}

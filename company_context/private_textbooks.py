@@ -44,7 +44,7 @@ COMMANDS = ("status", "settings", "upload", "edit-book", "build", "search", "tes
 DEFAULT = {"chat_url": "", "embedding_url": "", "chat_model": "", "embedding_model": "", "dimensions": 0}
 OPENROUTER_DEFAULT = {
     "chat_url": OPENROUTER, "embedding_url": OPENROUTER,
-    "chat_model": "anthropic/claude-haiku-5.5",
+    "chat_model": "anthropic/claude-haiku-5.5", "answer_model": "anthropic/claude-haiku-5.5",
     "embedding_model": "qwen/qwen3-embedding-4b", "dimensions": 2560,
 }
 
@@ -115,6 +115,7 @@ def status(root):
     settings = read(root / 'settings.json', defaults())
     public = {k: settings.get(k, DEFAULT[k]) for k in DEFAULT}
     public["embedding_backup_url"] = settings.get("embedding_backup_url", "")
+    public["answer_model"] = settings.get("answer_model", "")
     public.update({kind + "_key_set": bool(settings.get(kind + "_key")) for kind in MODEL_ROLES})
     version = read(root / "active.json", {}).get("version")
     membership = active_membership(root, version) if version is not None else set()
@@ -702,6 +703,10 @@ def main():
         if not isinstance(backup, str):
             raise ValueError("Invalid backup endpoint")
         settings["embedding_backup_url"] = allowed(backup) if backup.strip() else ""
+        answer = request.get("answer_model", settings.get("answer_model", ""))
+        if not isinstance(answer, str) or len(answer) > 512:
+            raise ValueError("Invalid model")
+        settings["answer_model"] = answer.strip()
         if settings["embedding_backup_url"] == settings["embedding_url"]:
             raise ValueError("Embedding endpoints must be different")
         for kind in MODEL_ROLES:

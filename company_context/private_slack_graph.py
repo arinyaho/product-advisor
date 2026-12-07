@@ -213,7 +213,10 @@ def configured_profile(settings_root, used=private_textbooks.MODEL_ROLES):
                     raise ModelSettingsFailure()
                 if key:
                     keys[role + "_key"] = key
-        return profile_id(fields), {**fields, **keys}
+        answer = settings.get("answer_model", "")
+        if not isinstance(answer, str) or len(answer) > 512:
+            raise ModelSettingsFailure()
+        return profile_id(fields), {**fields, **keys, "answer_model": answer.strip()}
     except ModelSettingsFailure:
         raise
     except (AttributeError, OSError, TypeError, ValueError):
@@ -515,6 +518,8 @@ async def search(root, request, *, profile=None, workspace_sources=False, finish
 
 
 async def answer(root, request, *, profile=None, workspace_sources=False):
+    if profile is not None and not profile[1]["answer_model"]:
+        raise ModelSettingsFailure("answer_model_unset")
     async def finish(models, question, found):
         return {**await context.write_answer(models, question, found["results"]), **found}
     return await search(root, request, profile=profile, workspace_sources=workspace_sources, finish=finish)

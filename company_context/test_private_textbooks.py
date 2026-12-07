@@ -153,6 +153,18 @@ def test_defaults_are_empty_until_the_administrator_connects_a_model(tmp_path):
     assert private.status(tmp_path)["settings"]["chat_url"] == ""
 
 
+def test_the_answer_model_is_a_separate_optional_setting(tmp_path):
+    assert private.OPENROUTER_DEFAULT["answer_model"] == "anthropic/claude-haiku-5.5"
+    assert private.status(tmp_path)["settings"]["answer_model"] == ""
+    settings = dict(private.OPENROUTER_DEFAULT, chat_key="synthetic-chat", embedding_key="synthetic-embedding")
+    assert json.loads(cli(tmp_path, "settings", settings).stdout)["settings"]["answer_model"] == settings["answer_model"]
+    settings.pop("answer_model")
+    assert json.loads(cli(tmp_path, "settings", settings).stdout)["settings"]["answer_model"] == "anthropic/claude-haiku-5.5"
+    assert json.loads(cli(tmp_path, "settings", dict(settings, answer_model="  ")).stdout)["settings"]["answer_model"] == ""
+    for invalid in (5, "x" * 513):
+        assert cli(tmp_path, "settings", dict(settings, answer_model=invalid)).returncode != 0
+
+
 def test_endpoint_change_does_not_reuse_existing_credential(tmp_path):
     local = dict(private.OPENROUTER_DEFAULT, chat_url=LOCAL, chat_key="synthetic-local")
     assert json.loads(cli(tmp_path, "settings", local).stdout)["settings"]["chat_key_set"]
