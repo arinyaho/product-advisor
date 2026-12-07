@@ -1075,7 +1075,7 @@ def graph_context(corpus, data, tokenizer, entity_types, budget=6000):
     return records, {"native_records": total, "returned": len(records), "omitted": total - len(records), "untraceable": untraceable, "tokens": tokens, "token_limit": budget}
 
 
-SEARCH_RULE = "Use mode mix/naive, k 1..20 and a query of up to 8000 characters that weighs at least 3, where a Korean, Chinese or Japanese character weighs 2 and any other character 1"
+SEARCH_RULE = "Use mode mix/naive, k 1..20 and a query of UTF-8-encodable text, up to 8000 characters, that weighs at least 3, where a Korean, Chinese or Japanese character weighs 2 and any other character 1"
 
 
 class InvalidQuery(ValueError):
