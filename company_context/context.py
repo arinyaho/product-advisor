@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 import shutil
 import sys
+import unicodedata
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -114,8 +115,7 @@ Use only the results given. Answer in a few sentences, in the language of the qu
 Cite the results a claim rests on only as [n] or [n, m] with their "number" values, and use square brackets for nothing else.
 Never cite a number that is not listed, and never state anything the results do not say.
 If the results do not answer the question, reply with exactly {NO_ANSWER_REPLY} and nothing else."""
-CITATION = re.compile(r"\[\s*([0-9]{1,4}(?:\s*,\s*[0-9]{1,4})*)\s*\]")
-SQUARE_BRACKETS = set("[]\uff3b\uff3d\u3010\u3011\u3014\u3015\u3016\u3017\u3018\u3019\u301a\u301b\u27e6\u27e7")
+CITATION = re.compile(r"\[ *([0-9]{1,4}(?: *, *[0-9]{1,4})*) *\]")
 
 
 def directory(people):
@@ -657,9 +657,15 @@ class Models:
         return await self.request("embedding", "/embeddings", {"model": self.config["embedding_model"], "input": texts})
 
 
+def square_bracket(character):
+    name = unicodedata.name(character, "")
+    return (any(kind in name for kind in ("SQUARE BRACKET", "TORTOISE SHELL BRACKET", "LENTICULAR BRACKET"))
+            or "[" in unicodedata.normalize("NFKC", character) or "]" in unicodedata.normalize("NFKC", character))
+
+
 def cited_numbers(reply):
     """The numbers in every ASCII [n, m] group, or None when any other square bracket remains."""
-    if SQUARE_BRACKETS & set(CITATION.sub("", reply)):
+    if any(map(square_bracket, set(CITATION.sub("", reply)))):
         return None
     return [int(number) for group in CITATION.findall(reply) for number in group.split(",")]
 
@@ -676,13 +682,16 @@ async def write_answer(models, question, results):
     def failed(reason):
         return {"status": "failed", "reason": reason, "answer": None, "citations": []}
 
+    earlier = getattr(models, "last_receipt", None)
     try:
         reply = (await asyncio.wait_for(models.request("chat", "/chat/completions", payload), ANSWER_TIMEOUT_SECONDS)).strip()
+        reply.encode()
     except TimeoutError:
         return failed("timeout")
     except (RuntimeError, ValueError):
-        return failed("truncated" if (getattr(models, "last_receipt", None) or {}).get("finish_reason") == "length" else "model_error")
-    if re.fullmatch(rf"[\W]*{NO_ANSWER_REPLY}[\W]*", reply):
+        receipt = getattr(models, "last_receipt", None)
+        return failed("truncated" if receipt is not earlier and (receipt or {}).get("finish_reason") == "length" else "model_error")
+    if re.fullmatch(rf"[\W_]*{NO_ANSWER_REPLY}[\W_]*", reply):
         return {"status": "insufficient", "answer": NO_ANSWER, "citations": []}
     cited = cited_numbers(reply)
     if cited is None or not set(cited) <= set(range(1, len(results) + 1)):

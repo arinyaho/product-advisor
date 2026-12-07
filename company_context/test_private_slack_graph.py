@@ -1364,6 +1364,21 @@ def test_an_index_extracted_under_another_profile_is_not_reused():
             graph.context.Corpus({**prior, "extraction_profile": invalid})
 
 
+def test_the_graph_rank_counts_only_the_graph_records_returned():
+    corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [record()]}))
+    url = record()["url"]
+
+    def entity(source_url, chunk_id):
+        return {"kind": "entity", "name": "Example", "description": "Derived", "sources": [{"url": source_url, "read_source": {"chunk_id": chunk_id}}]}
+
+    result = {"graph": [entity("https://evil.example", "c1"), entity(url, "c2"), entity(url, "c1")],
+              "results": [{"url": url, "chunk_id": "c1", "text": "Original", "matched": [{"retrieval": "mix", "rank": 1}, {"retrieval": "graph", "rank": 1}]}]}
+    assert graph.safe_results(result, corpus)["results"][0]["matched"] == [{"retrieval": "mix", "rank": 1}, {"retrieval": "graph", "rank": 2}]
+    beyond = {"graph": [entity(url, "c2")] * 20 + [entity(url, "c1")],
+              "results": [{"url": url, "chunk_id": "c1", "text": "Original", "matched": [{"retrieval": "graph", "rank": 21}]}]}
+    assert graph.safe_results(beyond, corpus)["results"][0]["matched"] == []
+
+
 def test_search_results_keep_how_each_matched():
     corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [record()]}))
     matched = [{"retrieval": "mix", "rank": 2}, {"retrieval": "keyword_text", "rank": 1}]

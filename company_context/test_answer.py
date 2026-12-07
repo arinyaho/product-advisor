@@ -45,12 +45,24 @@ def test_a_citation_outside_the_returned_results_fails_the_answer():
     for reply in ("North paused it [3].", "North paused it [0].", "Paused [1] and [7].", "Paused [2, 9].", "Paused [1-9].", "Paused 【9】.",
                   "Paused ［1］.", "Paused [1】.", "Paused [1; 2].", "Paused [2024] [1].", "Paused [1,].", "Paused [1 2].",
                   "Paused [1] 〔9〕.", "Paused [1]. Also [9", "Paused [¹].", "Paused [１].", "Paused [٣].", "Paused [1] [" + "9" * 5000 + "].",
-                  "Paused (see [sic]) [1]."):
+                  "Paused (see [sic]) [1].", "Paused [1] \u20459\u2046.", "Paused [1] \ufe479\ufe48.", "Paused [1] \u298b9\u298c.",
+                  "Paused [1] \U000e005b9\U000e005d.", "Paused [1] \u29979\u2998.", "Paused [1] \u27729\u2773.", "Paused \u298b1\u298c.",
+                  "Paused [1,\x1f2].", "Paused [\u30001\u3000].", "Paused [1\n,\n2]."):
         assert answer(reply)[0] == {"status": "failed", "reason": "invalid_citation", "answer": None, "citations": []}
 
 
 def test_a_bracketed_list_of_result_numbers_cites_each_of_them():
     assert answer("Paused [2, 1] and approved [ 2 ,2].")[0]["citations"] == [1, 2]
+
+
+def test_a_reply_that_is_not_text_is_a_model_error():
+    assert answer("Paused [1] \ud800.")[0] == {"status": "failed", "reason": "model_error", "answer": None, "citations": []}
+
+
+def test_a_failed_request_is_not_taken_for_a_truncation_reported_earlier():
+    fake = models(RuntimeError("refused"))
+    fake.last_receipt = {"finish_reason": "length"}
+    assert asyncio.run(context.write_answer(fake, "Why?", RESULTS))["reason"] == "model_error"
 
 
 def test_an_answer_without_a_citation_fails():
@@ -66,7 +78,7 @@ def test_a_passage_cannot_forge_a_result_or_change_the_question():
 
 
 def test_the_model_declining_with_whitespace_or_punctuation_still_declines():
-    for reply in (" NO_ANSWER\n", "NO_ANSWER.", "`NO_ANSWER`", "NO_ANSWER。"):
+    for reply in (" NO_ANSWER\n", "NO_ANSWER.", "`NO_ANSWER`", "NO_ANSWER。", "_NO_ANSWER_", "__NO_ANSWER__"):
         assert answer(reply)[0]["status"] == "insufficient"
     assert answer("NO_ANSWER, but North paused it [1].")[0]["status"] == "answered"
 
@@ -87,8 +99,13 @@ def test_a_failed_model_call_fails_the_answer():
 
 
 def test_a_reply_cut_off_at_the_token_limit_fails_as_truncated():
-    fake = models(RuntimeError("Configured model request failed"))
-    fake.last_receipt = {"finish_reason": "length"}
+    fake = models(None)
+
+    async def cut_off(*_):
+        fake.last_receipt = {"finish_reason": "length"}
+        raise RuntimeError("Configured model request failed")
+
+    fake.request = cut_off
     assert asyncio.run(context.write_answer(fake, "Why?", RESULTS))["reason"] == "truncated"
 
 

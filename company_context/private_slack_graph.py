@@ -468,12 +468,15 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
 def safe_results(result, corpus, *, workspace_sources=False):
     allowed = {row["url"]: row["title"] for row in corpus.records.values()
                if source_is_approved(row, workspace_sources)}
-    graph = []
+    graph, cited = [], {}
     for row in result.get("graph", [])[:20]:
-        sources = [{"url": ref["url"], "title": allowed[ref["url"]]}
-                   for ref in row.get("sources", []) if ref.get("url") in allowed][:10]
+        refs = [ref for ref in row.get("sources", []) if ref.get("url") in allowed][:10]
+        sources = [{"url": ref["url"], "title": allowed[ref["url"]]} for ref in refs]
         if not sources or row.get("kind") not in ("entity", "relationship"):
             continue
+        for ref in refs:
+            if chunk_id := (ref.get("read_source") or {}).get("chunk_id"):
+                cited.setdefault(chunk_id, len(graph) + 1)
         item = {"kind": row["kind"], "description": str(row.get("description", ""))[:4000], "sources": sources}
         if row["kind"] == "entity":
             item["name"] = str(row.get("name", ""))[:500]
@@ -481,7 +484,9 @@ def safe_results(result, corpus, *, workspace_sources=False):
             item.update({"from": str(row.get("source", ""))[:500], "to": str(row.get("target", ""))[:500],
                          "relation_types": row["relation_types"], "directed": row["directed"]})
         graph.append(item)
-    results = [{"url": row["url"], "title": allowed[row["url"]], "text": row["text"][:4000], "matched": row["matched"]}
+    results = [{"url": row["url"], "title": allowed[row["url"]], "text": row["text"][:4000],
+                "matched": [match for match in row["matched"] if match["retrieval"] != "graph"]
+                + ([{"retrieval": "graph", "rank": cited[row["chunk_id"]]}] if row.get("chunk_id") in cited else [])}
                for row in result.get("results", [])[:10] if row.get("url") in allowed and isinstance(row.get("text"), str)]
     return {"graph": graph, "results": results}
 
