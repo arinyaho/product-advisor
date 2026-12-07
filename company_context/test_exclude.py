@@ -1,5 +1,6 @@
 import asyncio
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -11,6 +12,7 @@ from company_context import context, keywords
 from company_context import private_slack_graph as graph
 from company_context.context import build, close_engine, open_index, pack_context, search
 from company_context.test_context import corpus, record
+from company_context.test_graph_context import native_id
 from company_context.test_native import SyntheticModels
 from company_context.test_private_slack_graph import record as graph_record
 from company_context.test_topk import settings_root
@@ -77,6 +79,37 @@ def test_a_search_leaves_out_an_excluded_source_and_every_graph_record_citing_it
     assert {"Pilot", "Example Organization"} <= names(everything["graph"])
     assert len(found["results"]) == 32 and excluded not in {row["source_id"] for row in found["results"]}
     assert names(found["graph"]) == {"Zebracorp", "Supply contract", frozenset(("Zebracorp", "Supply contract"))}
+
+
+def test_graph_candidates_refill_past_excluded_records_as_if_they_did_not_exist(index, monkeypatch):
+    # One candidate slot (40 in production) for entities and one for relationships, both taken by Zebracorp records citing zebra-0.
+    native = context.native_param
+    monkeypatch.setattr(context, "native_param", lambda *args, **limits: replace(native(*args, **limits), top_k=1))
+
+    async def work(opened, rag):
+        return await search(opened, rag, "Pilot evaluation", "mix", 10), await search(opened, rag, "Pilot evaluation", "mix", 10, exclude=["zebra-0"])
+    everything, found = run_with(index, work)
+    assert names(everything["graph"]) == {"Zebracorp", "Supply contract", frozenset(("Zebracorp", "Supply contract"))}
+    assert names(found["graph"]) == {"Pilot", "Example Organization", frozenset(("Example Organization", "Pilot"))}
+
+
+def test_a_relationship_endpoint_citing_an_excluded_source_lends_it_no_type():
+    value = corpus([record(), record("meeting-2")])
+    shown, hidden = (native_id(value, chunk) for chunk in value.chunks.values())
+    raw = {"metadata": {"query_mode": "mix"}, "data": {"chunks": [], "entities": [], "relationships": [
+        {"src_id": "의료 과제", "tgt_id": "김민수", "keywords": "유형:담당", "description": "김민수가 PM이다.", "source_id": shown}]}}
+    nodes = {"의료 과제": {"entity_type": "project", "source_id": shown}, "김민수": {"entity_type": "person", "source_id": shown}}
+    # The project's type came from both sources, though its graph node lists only the first.
+    tracked = {"의료 과제": {"chunk_ids": [shown, hidden]}, "김민수": {"chunk_ids": [shown]}}
+    rag = SimpleNamespace(aquery_data=AsyncMock(return_value=raw), tokenizer=SimpleNamespace(encode=list),
+                          chunk_entity_relation_graph=SimpleNamespace(get_nodes_batch=AsyncMock(side_effect=lambda names: {name: nodes[name] for name in names})),
+                          entity_chunks=SimpleNamespace(get_by_ids=AsyncMock(side_effect=lambda names: [tracked[name] for name in names])))
+
+    def relation(exclude):
+        row, = asyncio.run(search(value, rag, "의료 과제 담당자", k=1, exclude=exclude))["graph"]
+        return row["relation_types"], row["source"], row["target"], row["directed"]
+    assert relation([]) == (["담당"], "김민수", "의료 과제", True)
+    assert relation(["meeting-2"]) == ([], "의료 과제", "김민수", False)
 
 
 def test_excluded_chunks_leave_every_list_before_it_is_cut(index, monkeypatch):
@@ -150,11 +183,13 @@ def test_the_graph_commands_pass_exclude_to_the_engine_and_refuse_one_that_is_no
     opened = SimpleNamespace(records={"slack:1": graph_record()}, chunks=[1], principal=graph.SLACK_PRINCIPAL)
     empty = AsyncMock(return_value={"retrieval": {"status": "ready"}, "graph": [], "results": [], "context": ""})
     run = getattr(graph, command)
-    with patch.object(graph.context, "open_index", AsyncMock(return_value=(opened, SimpleNamespace()))), \
+    open_index = AsyncMock(return_value=(opened, SimpleNamespace()))
+    with patch.object(graph.context, "open_index", open_index), \
             patch.object(graph.context, engine_call, empty), patch.object(graph.context, "close_engine", new_callable=AsyncMock):
         asyncio.run(run(root, {"query": "Pilot evaluation", "exclude": ["slack:1", "gone"]}, profile=profile))
         asyncio.run(run(root, {"query": "Pilot evaluation"}, profile=profile))
         for exclude in ("slack:1", [1], None):
-            with pytest.raises(ValueError):
+            with pytest.raises(graph.context.InvalidQuery):
                 asyncio.run(run(root, {"query": "Pilot evaluation", "exclude": exclude}, profile=profile))
     assert [call.kwargs["exclude"] for call in empty.await_args_list] == [["slack:1", "gone"], []]
+    assert open_index.await_count == 2

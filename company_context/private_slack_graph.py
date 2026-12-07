@@ -521,13 +521,16 @@ def safe_results(result, corpus, *, workspace_sources=False):
 async def opened(root, request, *, profile, k):
     query = request.get("query")
     context.check_search(query, "mix", k)
+    exclude = request.get("exclude", [])
+    if not isinstance(exclude, list) or not all(isinstance(source, str) for source in exclude):
+        raise context.InvalidQuery("exclude must be a list of source IDs")
     ready_path = root / "ready.json"
     if not ready_path.is_file():
         raise ValueError("Candidate not ready")
     models = ConfiguredModels(frozen_model(root, json.loads(ready_path.read_text()), profile))
     corpus, rag = await context.open_index(root / "index", models)
     try:
-        yield models, query, corpus, rag
+        yield models, query, exclude, corpus, rag
     finally:
         await context.close_engine(rag)
 
@@ -537,18 +540,11 @@ def check_principal(corpus, workspace_sources):
         raise ValueError("Graph index source scope differs")
 
 
-def excluded_sources(request):
-    exclude = request.get("exclude", [])
-    if not isinstance(exclude, list) or not all(isinstance(source, str) for source in exclude):
-        raise ValueError("Invalid exclude")
-    return exclude
-
-
 async def search(root, request, *, profile=None, workspace_sources=False):
     k = request.get("k", 10)
-    async with opened(root, request, profile=profile, k=k) as (_, query, corpus, rag):
+    async with opened(root, request, profile=profile, k=k) as (_, query, exclude, corpus, rag):
         check_principal(corpus, workspace_sources)
-        result = await context.search(corpus, rag, query, "mix", k, exclude=excluded_sources(request))
+        result = await context.search(corpus, rag, query, "mix", k, exclude=exclude)
         if result["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
         return safe_results(result, corpus, workspace_sources=workspace_sources)
@@ -557,9 +553,9 @@ async def search(root, request, *, profile=None, workspace_sources=False):
 async def answer(root, request, *, profile=None, workspace_sources=False):
     if profile is None or not profile[1]["answer_model"]:
         raise ModelSettingsFailure("answer_model_unset")
-    async with opened(root, request, profile=profile, k=1) as (models, question, corpus, rag):
+    async with opened(root, request, profile=profile, k=1) as (models, question, exclude, corpus, rag):
         check_principal(corpus, workspace_sources)
-        packed = await context.pack_context(corpus, rag, question, exclude=excluded_sources(request))
+        packed = await context.pack_context(corpus, rag, question, exclude=exclude)
         if packed["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
         found, number_by_chunk_id = numbered_results(packed, corpus, workspace_sources=workspace_sources)
