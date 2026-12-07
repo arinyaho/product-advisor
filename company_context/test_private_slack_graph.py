@@ -436,10 +436,10 @@ def test_cli_dispatches_build_batch(tmp_path, monkeypatch):
     batch.assert_awaited_once_with(tmp_path, payload, profile=None, parallelism=2, workspace_sources=False)
 
 
-def test_cli_help_advertises_build_batch_to_callers():
+def test_cli_help_advertises_the_commands_to_callers():
     process = subprocess.run([sys.executable, "-B", graph.__file__, "--help"],
                              check=True, capture_output=True, text=True)
-    assert "{build,build-batch,search,profile}" in process.stdout
+    assert "{build,build-batch,search,answer,profile}" in process.stdout
     assert "--model-settings-root" in process.stdout
     assert "--workspace-sources" in process.stdout
 

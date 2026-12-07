@@ -1,0 +1,134 @@
+"""A short answer is written from the returned search results only and cites them by number."""
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import pytest
+
+from company_context import context
+from company_context import private_slack_graph as graph
+from company_context.test_private_slack_graph import record
+
+RESULTS = [{"url": "https://example.slack.com/archives/C1/p1", "title": "Pilot sync", "text": "North paused the pilot.", "matched": []},
+           {"url": "https://example.slack.com/archives/C1/p2", "title": "Budget", "text": "The budget was approved.", "matched": []}]
+
+
+def models(reply):
+    request = AsyncMock(side_effect=reply if isinstance(reply, Exception) else None, return_value=None if isinstance(reply, Exception) else reply)
+    return SimpleNamespace(config={"chat_model": "chat", "chat_url": "http://x/v1"}, request=request)
+
+
+def answer(reply, results=RESULTS, question="Why is the pilot paused?"):
+    fake = models(reply)
+    return asyncio.run(context.write_answer(fake, question, results)), fake
+
+
+def test_the_request_holds_only_the_question_and_the_numbered_results():
+    result, fake = answer("North paused the pilot [1].")
+    kind, endpoint, payload = fake.request.await_args.args
+    assert (kind, endpoint) == ("chat", "/chat/completions") and payload["model"] == "chat"
+    user = payload["messages"][-1]["content"]
+    assert "[1] Pilot sync" in user and "North paused the pilot." in user and "[2] Budget" in user and "Why is the pilot paused?" in user
+    assert "example.slack.com" not in str(payload["messages"]) and "matched" not in str(payload["messages"])
+    assert payload["messages"][0]["role"] == "system" and payload["max_tokens"] <= 1024
+    assert result == {"status": "answered", "answer": "North paused the pilot [1].", "citations": [1]}
+
+
+def test_citations_are_the_distinct_result_numbers_in_order():
+    assert answer("Paused [2] after the budget [1][2].")[0]["citations"] == [1, 2]
+
+
+def test_a_citation_outside_the_returned_results_fails_the_answer():
+    for reply in ("North paused it [3].", "North paused it [0].", "Paused [1] and [7]."):
+        assert answer(reply)[0] == {"status": "failed", "answer": None, "citations": []}
+
+
+def test_an_answer_without_a_citation_fails():
+    assert answer("North paused the pilot.")[0]["status"] == "failed"
+
+
+def test_the_model_declining_gives_the_fixed_statement_without_citations():
+    assert answer(context.NO_ANSWER_REPLY)[0] == {"status": "insufficient", "answer": context.NO_ANSWER, "citations": []}
+
+
+def test_no_results_give_the_fixed_statement_and_no_model_call():
+    result, fake = answer("unused", results=[])
+    assert result == {"status": "insufficient", "answer": context.NO_ANSWER, "citations": []}
+    fake.request.assert_not_awaited()
+
+
+def test_a_failed_model_call_fails_the_answer():
+    for error in (RuntimeError("down"), ValueError("empty")):
+        assert answer(error)[0]["status"] == "failed"
+
+
+def test_a_model_that_never_answers_fails_the_answer_after_the_time_limit():
+    async def hang(*args):
+        await asyncio.sleep(60)
+
+    fake = SimpleNamespace(config={"chat_model": "chat"}, request=hang)
+    with patch.object(context, "ANSWER_TIMEOUT_SECONDS", 0.05):
+        assert asyncio.run(context.write_answer(fake, "Why?", RESULTS))["status"] == "failed"
+
+
+def test_the_graph_command_answers_with_the_extraction_model_and_keeps_zdr_on_openrouter(tmp_path):
+    settings_root, generation = tmp_path / "settings", tmp_path / "generation"
+    settings_root.mkdir(mode=0o700)
+    generation.mkdir(mode=0o700)
+    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "chat_key": "fake-chat", "embedding_key": "fake-embedding"}
+    graph.private_textbooks.write(settings_root / "settings.json", settings)
+    profile = graph.configured_profile(settings_root)
+    graph.private_textbooks.write(generation / "ready.json", {"profile_id": profile[0]})
+    graph.private_textbooks.write(generation / "model-config.json", graph.approved_model_fields(settings))
+    sent = []
+
+    async def post(url, json, headers):
+        sent.append((url, json, headers))
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "id": "gen-abcdefgh12", "usage": {"cost": 0.001},
+            "choices": [{"message": {"content": "North paused the pilot [1]."}, "finish_reason": "stop", "native_finish_reason": "stop"}]})
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    chunk = record() | {"url": RESULTS[0]["url"]}
+    corpus = SimpleNamespace(records={"slack:1": chunk}, chunks=[1], principal=graph.SLACK_PRINCIPAL)
+    found = {"retrieval": {"status": "ready"}, "graph": [], "results": [{"url": chunk["url"], "text": "North paused the pilot.", "matched": [{"retrieval": "native", "rank": 1}]}]}
+    with patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, SimpleNamespace()))), \
+            patch.object(graph.context, "search", AsyncMock(return_value=found)), \
+            patch.object(graph.context, "close_engine", new_callable=AsyncMock), \
+            patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        output = asyncio.run(graph.answer(generation, {"query": "Why is the pilot paused?"}, profile=profile))
+    (url, payload, headers), = sent
+    assert url == graph.private_textbooks.OPENROUTER + "/chat/completions" and headers == {"Authorization": "Bearer fake-chat"}
+    assert payload["model"] == settings["chat_model"] and payload["provider"] == {"zdr": True, "data_collection": "deny"}
+    assert payload["max_tokens"] <= 1024
+    assert output["status"] == "answered" and output["citations"] == [1] and output["answer"] == "North paused the pilot [1]."
+    assert output["results"] == [{"url": chunk["url"], "title": "Synthetic", "text": "North paused the pilot.", "matched": [{"retrieval": "native", "rank": 1}]}]
+    assert output["graph"] == []
+
+
+def test_a_search_with_no_results_never_calls_the_model_through_the_command(tmp_path):
+    settings_root, generation = tmp_path / "settings", tmp_path / "generation"
+    settings_root.mkdir(mode=0o700)
+    generation.mkdir(mode=0o700)
+    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "chat_key": "fake-chat", "embedding_key": "fake-embedding"}
+    graph.private_textbooks.write(settings_root / "settings.json", settings)
+    profile = graph.configured_profile(settings_root)
+    graph.private_textbooks.write(generation / "ready.json", {"profile_id": profile[0]})
+    graph.private_textbooks.write(generation / "model-config.json", graph.approved_model_fields(settings))
+    corpus = SimpleNamespace(records={"slack:1": record()}, chunks=[1], principal=graph.SLACK_PRINCIPAL)
+    empty = {"retrieval": {"status": "ready"}, "graph": [], "results": []}
+    with patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, SimpleNamespace()))), \
+            patch.object(graph.context, "search", AsyncMock(return_value=empty)), \
+            patch.object(graph.context, "close_engine", new_callable=AsyncMock), \
+            patch.object(graph.context.httpx, "AsyncClient", side_effect=AssertionError("no model call")):
+        output = asyncio.run(graph.answer(generation, {"query": "Anything?"}, profile=profile))
+    assert output == {"status": "insufficient", "answer": context.NO_ANSWER, "citations": [], "graph": [], "results": []}
+
+
+def test_the_answer_command_needs_the_chat_key_that_search_does_not(tmp_path):
+    graph.private_textbooks.write(tmp_path / "settings.json", {**graph.private_textbooks.OPENROUTER_DEFAULT, "embedding_key": "fake-embedding"})
+    assert graph.configured_profile(tmp_path, graph.SEARCH_ROLES)
+    with pytest.raises(graph.ModelSettingsFailure):
+        graph.configured_profile(tmp_path, graph.ANSWER_ROLES)

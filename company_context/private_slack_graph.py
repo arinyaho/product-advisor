@@ -180,6 +180,8 @@ def profile_id(fields):
 
 # A search embeds the query and never calls the chat model.
 SEARCH_ROLES = ("embedding", "embedding_backup")
+# An answer also asks the extraction (chat) model.
+ANSWER_ROLES = ("chat",) + SEARCH_ROLES
 
 
 def configured_profile(settings_root, used=private_textbooks.MODEL_ROLES):
@@ -484,7 +486,7 @@ def safe_results(result, corpus, *, workspace_sources=False):
     return {"graph": graph, "results": results}
 
 
-async def search(root, request, *, profile=None, workspace_sources=False):
+async def search(root, request, *, profile=None, workspace_sources=False, finish=None):
     ready_path = root / "ready.json"
     if not ready_path.is_file():
         raise ValueError("Candidate not ready")
@@ -492,7 +494,8 @@ async def search(root, request, *, profile=None, workspace_sources=False):
     if not isinstance(query, str):
         raise ValueError("Invalid query")
     config = frozen_model(root, json.loads(ready_path.read_text()), profile)
-    corpus, rag = await context.open_index(root / "index", ConfiguredModels(config))
+    models = ConfiguredModels(config)
+    corpus, rag = await context.open_index(root / "index", models)
     try:
         principal = WORKSPACE_PRINCIPAL if workspace_sources else SLACK_PRINCIPAL
         if corpus.principal != principal:
@@ -500,9 +503,16 @@ async def search(root, request, *, profile=None, workspace_sources=False):
         result = await context.search(corpus, rag, query, "mix", 10)
         if result["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
-        return safe_results(result, corpus, workspace_sources=workspace_sources)
+        found = safe_results(result, corpus, workspace_sources=workspace_sources)
+        return found if finish is None else await finish(models, query, found)
     finally:
         await context.close_engine(rag)
+
+
+async def answer(root, request, *, profile=None, workspace_sources=False):
+    async def finish(models, question, found):
+        return {**await context.write_answer(models, question, found["results"]), **found}
+    return await search(root, request, profile=profile, workspace_sources=workspace_sources, finish=finish)
 
 
 def parse_args():
@@ -511,7 +521,7 @@ def parse_args():
     parser.add_argument("--model-settings-root")
     parser.add_argument("--parallelism", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--workspace-sources", action="store_true")
-    parser.add_argument("command", choices=("build", "build-batch", "search", "profile"))
+    parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "profile"))
     return parser.parse_args()
 
 
@@ -529,9 +539,10 @@ def main(args=None):
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
-    if args.command == "search":
-        return asyncio.run(search(root, request, profile=configured_profile(args.model_settings_root, SEARCH_ROLES),
-                                  workspace_sources=args.workspace_sources))
+    if args.command in ("search", "answer"):
+        roles = SEARCH_ROLES if args.command == "search" else ANSWER_ROLES
+        return asyncio.run((search if args.command == "search" else answer)(
+            root, request, profile=configured_profile(args.model_settings_root, roles), workspace_sources=args.workspace_sources))
     operation = build if args.command == "build" else build_batch
     profile = (configured_profile(args.model_settings_root)
                if args.model_settings_root is not None else None)
