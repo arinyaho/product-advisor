@@ -14,6 +14,7 @@ from company_context import context
 from company_context import private_slack_graph as graph
 from company_context.context import InvalidQuery, build, close_engine, open_index, search
 from company_context.test_context import corpus, record
+from company_context.slack_snapshot import source_record
 from company_context.test_native import SyntheticModels
 from company_context.test_private_slack_graph import record as graph_record
 
@@ -166,17 +167,30 @@ def test_an_empty_context_is_told_from_a_failed_query_by_its_shape():
     assert asyncio.run(context.pack_context(*stub(failed), "Pilot evaluation"))["retrieval"]["status"] != "ready"
 
 
-def test_a_full_mix_list_of_100_reaches_search_at_real_chunk_size(tmp_path, monkeypatch):
-    monkeypatch.setattr(context, "CHUNK_CHARACTERS", 3000)
+@pytest.mark.parametrize("mode", ("mix", "naive"))
+def test_a_full_native_list_of_100_reaches_search_on_slack_chunks_of_real_size(tmp_path, mode):
+    channel_info = {"id": "C001", "name": "pilot", "is_im": False, "is_mpim": False, "is_private": False, "is_member": True}
     korean = "고객과 함께 파일럿 결과를 검토하고 다음 단계를 논의했습니다. "
-    rows = [record(f"long-{n}", text=(f"파일럿 평가 {n}번 회의. " + korean * 100)[:3000]) for n in range(110)]
+    rows = []
+    for thread in range(40):
+        base = 1790000000 + thread * 100000
+        messages = [{"ts": f"{base + n}.000100", "user": f"U{n}", "text": f"파일럿 평가 {thread}번 스레드 {n}번 메시지. " + korean * 5} for n in range(40)]
+        rows.append(source_record("T1", "https://workspace.slack.com/", channel_info, "thread", messages[0]["ts"], messages, "2026-11-26T00:00:00+00:00"))
+    value = corpus(rows)
+    assert len(value.chunks) >= 100
     directory = tmp_path / "snapshot"
-    asyncio.run(build(corpus(rows).snapshot, directory, SyntheticModels()))
+    asyncio.run(build(value.snapshot, directory, SyntheticModels()))
 
     async def work(opened, rag):
-        found = await search(opened, rag, "파일럿 평가", "naive", 100)
-        return found, tokens(rag, opened.render(opened.chunks[found["results"][0]["chunk_id"]]))
-    found, one = run_with(directory, work)
-    assert one > 1400
-    assert len(found["results"]) == 100
-    assert max(match["rank"] for row in found["results"] for match in row["matched"] if match["retrieval"] == "naive") == 100
+        native = rag.aquery_data
+        listed = []
+
+        async def spy(*args, **kwargs):
+            listed.append(await native(*args, **kwargs))
+            return listed[-1]
+        rag.aquery_data = spy
+        found = await search(opened, rag, "파일럿 평가", mode, 100)
+        return found, listed, [tokens(rag, rendered) for rendered in opened.by_content]
+    found, (raw,), sizes = run_with(directory, work)
+    assert max(sizes) > 2800
+    assert len(raw["data"]["chunks"]) == 100 and len(found["results"]) == 100
