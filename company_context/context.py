@@ -269,6 +269,7 @@ class Corpus:
                     native_id = f"{doc_id}-{native_id}"
                 self.native_chunks[native_id] = chunk
                 self.native_document_chunks[self.document_ids[identity]].append(native_id)
+        self.largest_chunk_bytes = max((len(rendered.encode()) for rendered in self.by_content), default=0)
         self.people = {person: entry for person, entry in self.people.items() if person in referenced}
         names = {keywords.name_key(entry["name"]) for entry in self.people.values()}
         for entry in self.people.values():
@@ -1213,8 +1214,7 @@ def search_budget(corpus):
     """A token budget that cannot cut a native list before CHUNK_TOP_K: search makes no model call.
 
     A token takes at least one byte, so CHUNK_TOP_K of the largest rendered chunks in UTF-8 bytes, each with its JSON entry overhead, plus the entity and relationship budgets, always holds the list."""
-    largest = max((len(rendered.encode()) for rendered in corpus.by_content), default=0)
-    return CHUNK_TOP_K * (largest + CHUNK_ENTRY_OVERHEAD_TOKENS) + DEFAULT_MAX_ENTITY_TOKENS + DEFAULT_MAX_RELATION_TOKENS
+    return CHUNK_TOP_K * (corpus.largest_chunk_bytes + CHUNK_ENTRY_OVERHEAD_TOKENS) + DEFAULT_MAX_ENTITY_TOKENS + DEFAULT_MAX_RELATION_TOKENS
 
 
 async def search(corpus, rag, query, mode="mix", k=5):

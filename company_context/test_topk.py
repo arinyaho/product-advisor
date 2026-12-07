@@ -153,7 +153,7 @@ def test_the_answer_prompt_survives_str_format_unchanged():
 
 def stub(reply):
     rag = SimpleNamespace(aquery_llm=AsyncMock(return_value=reply), tokenizer=None)
-    return SimpleNamespace(records={"slack:1": 1}, version="v", by_content={}), rag
+    return SimpleNamespace(records={"slack:1": 1}, version="v", by_content={}, largest_chunk_bytes=0), rag
 
 
 def test_an_empty_context_is_told_from_a_failed_query_by_its_shape():
