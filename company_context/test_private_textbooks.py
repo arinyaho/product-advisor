@@ -4,7 +4,10 @@ import io
 import json
 import subprocess
 import sys
+import threading
 import zipfile
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 import httpx
@@ -139,7 +142,7 @@ def test_malformed_endpoints_are_rejected(url):
 
 def test_openrouter_requests_carry_zdr_for_both_roles(tmp_path):
     keys = {"chat_key": "synthetic-chat", "embedding_key": "synthetic-embedding"}
-    config = private.model_config(dict(private.OPENROUTER_DEFAULT, **keys), tmp_path)
+    config = private.model_config(dict(private.OPENROUTER_DEFAULT, **keys))
     assert config["external_provider"] == "openrouter"
     models = private.TextbookModels(config)
     with patch.object(private.context.Models, "request", new_callable=AsyncMock) as request:
@@ -199,7 +202,7 @@ def test_embedding_fallback_only_retries_transient_errors(tmp_path, primary_stat
     settings = dict(private.OPENROUTER_DEFAULT, dimensions=3, chat_key="synthetic-chat",
                     embedding_key="synthetic-primary", embedding_backup_url=LOCAL,
                     embedding_backup_key="synthetic-secondary")
-    config = private.model_config(settings, tmp_path)
+    config = private.model_config(settings)
     models = private.TextbookModels(config)
     calls = []
 
@@ -599,8 +602,8 @@ SPELLINGS = ("https://OpenRouter.ai/api/v1", "HTTPS://openrouter.ai/api/v1", "ht
 def test_every_openrouter_spelling_gets_the_protections(tmp_path, url):
     settings = dict(private.OPENROUTER_DEFAULT, chat_url=url, embedding_url=url, chat_key="k1", embedding_key="k2")
     with pytest.raises(ValueError, match="OpenRouter key"):
-        private.model_config({**settings, "chat_key": ""}, tmp_path)
-    config = private.model_config(settings, tmp_path)
+        private.model_config({**settings, "chat_key": ""})
+    config = private.model_config(settings)
     assert config["external_provider"] == "openrouter"
     assert private.build_budget(config) == 5.0
     with patch.object(private.context.Models, "request", new_callable=AsyncMock) as request:
@@ -611,7 +614,7 @@ def test_every_openrouter_spelling_gets_the_protections(tmp_path, url):
 def test_lookalike_host_is_not_openrouter(tmp_path):
     url = "https://openrouter.ai.example.com/v1"
     assert not private.context.is_openrouter(url)
-    config = private.model_config(dict(private.OPENROUTER_DEFAULT, chat_url=url, embedding_url=url), tmp_path)
+    config = private.model_config(dict(private.OPENROUTER_DEFAULT, chat_url=url, embedding_url=url))
     assert "external_provider" not in config
     assert private.build_budget(config) == 100000
 
@@ -631,7 +634,14 @@ def test_empty_query_or_fragment_is_rejected(url):
 def test_blank_openrouter_key_is_absent(tmp_path):
     settings = dict(private.OPENROUTER_DEFAULT, chat_key="k1", embedding_key="   ")
     with pytest.raises(ValueError, match="OpenRouter key"):
-        private.model_config(settings, tmp_path)
+        private.model_config(settings)
+
+
+def test_search_needs_only_the_openrouter_keys_it_sends():
+    settings = dict(private.OPENROUTER_DEFAULT, embedding_key="synthetic-embedding")
+    with pytest.raises(ValueError, match="OpenRouter key"):
+        private.model_config(settings)
+    assert private.model_config(settings, private.SEARCH_ROLES)["embedding_key"] == "synthetic-embedding"
 
 
 def test_embedding_backup_spends_from_the_primary_budget(tmp_path):
@@ -644,6 +654,14 @@ def test_embedding_backup_spends_from_the_primary_budget(tmp_path):
     assert models.spend.cost == 4.0
     with pytest.raises(RuntimeError):
         models.embedding_backup.reserve("e", "/embeddings", 2.0)
+
+
+def built_generation(root, version):
+    fields = {'chat_url': LOCAL, 'embedding_url': LOCAL, 'chat_model': 'chat', 'embedding_model': 'embed',
+              'dimensions': 4, 'embedding_backup_url': ''}
+    private.write(root / 'settings.json', fields)
+    (root / 'generations' / version).mkdir(parents=True)
+    private.write(root / 'generations' / version / 'config.json', fields)
 
 
 def search_cli(root, request):
@@ -663,8 +681,7 @@ runpy.run_module('company_context.private_textbooks', run_name='__main__')
 def test_search_refuses_a_query_the_engine_rejects_as_invalid_query(tmp_path, request_body):
     version = 'a' * 32
     private.write(tmp_path / 'active.json', {'version': version})
-    (tmp_path / 'generations' / version).mkdir(parents=True)
-    private.write(tmp_path / 'generations' / version / 'config.json', {'chat_url': LOCAL, 'embedding_url': LOCAL})
+    built_generation(tmp_path, version)
     result = search_cli(tmp_path, request_body)
     assert json.loads(result.stdout) == {'error': 'invalid_query'}
 
@@ -673,16 +690,14 @@ def test_search_refuses_a_query_the_engine_rejects_as_invalid_query(tmp_path, re
 def test_search_refuses_a_bad_mode_or_k_as_invalid_query(tmp_path, request_body):
     version = 'a' * 32
     private.write(tmp_path / 'active.json', {'version': version})
-    (tmp_path / 'generations' / version).mkdir(parents=True)
-    private.write(tmp_path / 'generations' / version / 'config.json', {'chat_url': LOCAL, 'embedding_url': LOCAL})
+    built_generation(tmp_path, version)
     assert json.loads(search_cli(tmp_path, {'query': 'valid query', **request_body}).stdout) == {'error': 'invalid_query'}
 
 
 def test_search_counts_length_and_weight_after_trimming(tmp_path):
     version = 'a' * 32
     private.write(tmp_path / 'active.json', {'version': version})
-    (tmp_path / 'generations' / version).mkdir(parents=True)
-    private.write(tmp_path / 'generations' / version / 'config.json', {'chat_url': LOCAL, 'embedding_url': LOCAL})
+    built_generation(tmp_path, version)
     assert 'error' not in json.loads(search_cli(tmp_path, {'query': ' ' * 9000 + 'abc'}).stdout)
 
 
@@ -707,3 +722,81 @@ def test_search_results_carry_the_current_catalog_title_and_book_id(tmp_path, mo
 @pytest.mark.parametrize('request_body', [{'k': 0}, {'k': 101}, {'mode': 'bogus'}, {'query': 'a'}])
 def test_search_checks_the_request_before_it_looks_for_an_active_index(tmp_path, request_body):
     assert json.loads(search_cli(tmp_path, {'query': 'valid query', **request_body}).stdout) == {'error': 'invalid_query'}
+
+
+@contextmanager
+def embedding_server(accepted):
+    """A fake OpenAI-compatible embedding endpoint that answers only the Authorization values in accepted."""
+    sent = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            authorization = self.headers.get("Authorization")
+            sent.append(authorization)
+            accepted_key = authorization in accepted
+            body = json.dumps({"data": [{"index": i, "embedding": [1, .1, .1, .1]} for i in range(len(payload["input"]))]}
+                              if accepted_key else {"error": "invalid key"}).encode()
+            self.send_response(200 if accepted_key else 401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/v1", sent
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def build_textbook(root, monkeypatch, settings):
+    assert cli(root, 'settings', settings).returncode == 0
+    assert cli(root, 'upload', {'filename': 'book.pdf', 'title': 'Textbook', 'content': base64.b64encode(synthetic_pdf()).decode()}).returncode == 0
+    monkeypatch.setattr(private.context.Models, 'extract', SyntheticModels.extract)
+    asyncio.run(private.build(root))
+
+
+def test_a_rotated_embedding_key_reaches_a_built_textbook_and_no_key_is_copied_into_it(tmp_path, monkeypatch):
+    accepted = {"Bearer fake-embed-1"}
+    with embedding_server(accepted) as (url, sent):
+        settings = {'chat_url': url, 'embedding_url': url, 'chat_model': 'chat', 'embedding_model': 'embed',
+                    'dimensions': 4, 'chat_key': 'fake-chat-1', 'embedding_key': 'fake-embed-1'}
+        build_textbook(tmp_path, monkeypatch, settings)
+        for path in tmp_path.rglob('*'):
+            if path.is_file() and path.name != 'settings.json':
+                assert b'fake-embed-1' not in path.read_bytes() and b'fake-chat-1' not in path.read_bytes(), path
+
+        accepted.clear()
+        accepted.add("Bearer fake-embed-2")
+        assert cli(tmp_path, 'settings', {**settings, 'embedding_key': 'fake-embed-2'}).returncode == 0
+        sent.clear()
+        found = json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout)
+        assert found['retrieval']['status'] == 'ready' and found['results']
+        assert set(sent) == {"Bearer fake-embed-2"}
+
+        accepted.clear()
+        accepted.add(None)
+        assert cli(tmp_path, 'settings', {**settings, 'embedding_key': ''}).returncode == 0
+        sent.clear()
+        found = json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout)
+        assert found['retrieval']['status'] == 'ready' and found['results']
+        assert set(sent) == {None}
+
+
+@pytest.mark.parametrize('change', [{'embedding_model': 'other-embed'}, {'dimensions': 5}, {'embedding_url': 'other'}, {'chat_model': 'other-chat'}])
+def test_a_textbook_refuses_search_after_its_model_settings_change(tmp_path, monkeypatch, change):
+    with embedding_server({None}) as (url, sent):
+        settings = {'chat_url': url, 'embedding_url': url, 'chat_model': 'chat', 'embedding_model': 'embed', 'dimensions': 4}
+        build_textbook(tmp_path, monkeypatch, settings)
+        if change.get('embedding_url') == 'other':
+            change = {'embedding_url': url.replace('/v1', '/v2')}
+        assert cli(tmp_path, 'settings', {**settings, **change}).returncode == 0
+        sent.clear()
+        assert json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout) == {'error': 'not_ready'}
+        assert sent == []

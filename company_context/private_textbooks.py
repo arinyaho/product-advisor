@@ -40,8 +40,10 @@ EPUB_MIMETYPE = b"application/epub+zip"
 EPUB_EXTRACT_LIMIT = 80 * 1024 * 1024
 OPENROUTER = "https://openrouter.ai/api/v1"
 MODEL_ROLES = ("chat", "embedding", "embedding_backup")
+SEARCH_ROLES = ("embedding", "embedding_backup")
 COMMANDS = ("status", "settings", "upload", "edit-book", "build", "search", "test-connection")
 DEFAULT = {"chat_url": "", "embedding_url": "", "chat_model": "", "embedding_model": "", "dimensions": 0}
+MODEL_FIELDS = (*DEFAULT, "embedding_backup_url")
 OPENROUTER_DEFAULT = {
     "chat_url": OPENROUTER, "embedding_url": OPENROUTER,
     "chat_model": "anthropic/claude-haiku-5.5",
@@ -129,7 +131,8 @@ def status(root):
     }
 
 
-def model_config(settings, directory):
+def model_config(settings, used=MODEL_ROLES):
+    """Read the model fields and the keys the settings hold now; a generation stores the fields only."""
     config = {k: settings[k] for k in DEFAULT}
     config["embedding_backup_url"] = settings.get("embedding_backup_url", "")
     if config["embedding_backup_url"] == config["embedding_url"]:
@@ -142,14 +145,11 @@ def model_config(settings, directory):
         key = settings.get(kind + "_key")
         key = key.strip() if isinstance(key, str) else key
         if context.is_openrouter(base):
-            if not key:
+            if kind in used and not key:
                 raise ValueError("Set the OpenRouter key for each selected OpenRouter endpoint")
             config["external_provider"] = "openrouter"
         if key:
-            path = directory / (kind + '.key')
-            path.write_text(key)
-            os.chmod(path, 0o600)
-            config[kind + '_key_file'] = str(path)
+            config[kind + "_key"] = key
     return config
 
 
@@ -210,10 +210,12 @@ class TextbookModels(context.Models):
         if backup := config.get("embedding_backup_url"):
             backup_config = {**config, "embedding_url": allowed(backup)}
             backup_config.pop("embedding_backup_url")
-            backup_config.pop("embedding_key_file", None)
-            if key_file := config.get("embedding_backup_key_file"):
-                backup_config["embedding_key_file"] = key_file
+            backup_config["embedding_key"] = config.get("embedding_backup_key")
             self.embedding_backup = TextbookModels(backup_config, spend=self.spend)
+
+    def model_headers(self, kind):
+        key = self.config.get(kind + "_key")
+        return {"Authorization": "Bearer " + key} if key else {}
 
     async def request(self, kind, endpoint, payload):
         base = allowed(self.config[kind + "_url"])
@@ -239,15 +241,6 @@ class TextbookModels(context.Models):
 
 class ConnectionKeyRequired(ValueError):
     pass
-
-
-class ConnectionTestModels(TextbookModels):
-    def __init__(self, config, key):
-        super().__init__(config, max_calls=1)
-        self.key = key.strip()
-
-    def model_headers(self, kind):
-        return {"Authorization": "Bearer " + self.key} if self.key else {}
 
 
 async def test_connection(root, request):
@@ -277,7 +270,7 @@ async def test_connection(root, request):
     if context.is_openrouter(base):
         config["external_provider"] = "openrouter"
 
-    models = ConnectionTestModels(config, key)
+    models = TextbookModels({**config, kind + "_key": key.strip()}, max_calls=1)
     if kind == "chat":
         await asyncio.wait_for(models.request("chat", "/chat/completions", {
             "model": model,
@@ -612,7 +605,7 @@ async def build(root):
     generation.mkdir(mode=0o700)
     publishing = False
     try:
-        config = model_config(settings, generation)
+        config = model_config(settings)
         budget = build_budget(config)
         models = TextbookModels(config, max_calls=100000, budget=budget, ingestion=True)
         await context.build(snapshot, generation / 'index', models)
@@ -621,9 +614,7 @@ async def build(root):
             await verify_textbook_retrieval(corpus, rag, snapshot["records"])
         finally:
             await context.close_engine(rag)
-        if key_file := config.pop("chat_key_file", None):
-            Path(key_file).unlink()
-        write(generation / 'config.json', config)
+        write(generation / 'config.json', {field: config[field] for field in MODEL_FIELDS})
         write(generation / 'membership.json', {'version': version, 'book_ids': membership_from_snapshot(snapshot)})
         publishing = True
         write(root / 'active.json', {'version': version})
@@ -640,9 +631,11 @@ async def search(root, request):
     if not isinstance(version, str) or len(version) != 32 or any(c not in '0123456789abcdef' for c in version):
         return {'retrieval': {'status': 'not_configured'}, 'results': []}
     generation = root / 'generations' / version
-    config = read(generation / 'config.json', {})
-    for field in ('chat_url', 'embedding_url'):
-        allowed(config[field])
+    built = read(generation / 'config.json', {})
+    # The current keys may reach only the endpoints the textbook was built with.
+    config = model_config(read(root / 'settings.json', defaults()), SEARCH_ROLES)
+    if any(config[field] != built.get(field) for field in MODEL_FIELDS):
+        raise ValueError("The model settings differ from the textbook build")
     titles = {book['id']: book['title'] for book in read(root / 'books.json', [])}
     corpus, rag = await context.open_index(generation / 'index', TextbookModels(config))
     try:
