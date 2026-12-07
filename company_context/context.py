@@ -1075,10 +1075,18 @@ def graph_context(corpus, data, tokenizer, entity_types, budget=6000):
     return records, {"native_records": total, "returned": len(records), "omitted": total - len(records), "untraceable": untraceable, "tokens": tokens, "token_limit": budget}
 
 
+SEARCH_RULE = "Use mode mix/naive, k 1..20 and a query of up to 8000 characters that weighs at least 3, where a Korean, Chinese or Japanese character weighs 2 and any other character 1"
+
+
+class InvalidQuery(ValueError):
+    pass
+
+
 async def search(corpus, rag, query, mode="mix", k=5):
-    if (mode not in ("mix", "naive") or type(k) is not int or not 1 <= k <= 20 or len(query.strip()) > 8000
-            or not meets_min_rag_query_weight(query)):
-        raise ValueError("Use mode mix/naive, k 1..20 and a query of up to 8000 characters that weighs at least 3, where a Korean, Chinese or Japanese character weighs 2 and any other character 1")
+    if mode not in ("mix", "naive") or type(k) is not int or not 1 <= k <= 20:
+        raise ValueError(SEARCH_RULE)
+    if len(query.strip()) > 8000 or not meets_min_rag_query_weight(query):
+        raise InvalidQuery(SEARCH_RULE)
     result = {"snapshot": corpus.version, "retrieval": {"requested_mode": mode, "actual_mode": None, "status": "unavailable", "fallback": False, "profile": "graph-source-context-v3", "keyword_index": "unavailable"}, "evidence_status": "unavailable", "results": [], "graph": [], "graph_coverage": {"native_records": 0, "returned": 0, "omitted": 0, "untraceable": 0, "tokens": 0, "token_limit": 6000}}
     if not corpus.records:
         result["retrieval"].update(actual_mode=mode, status="ready")
