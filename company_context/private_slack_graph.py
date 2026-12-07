@@ -1,7 +1,7 @@
 """Private graph index for an already authorized Slack or Workspace snapshot."""
 import argparse
 import asyncio
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
@@ -178,9 +178,7 @@ def profile_id(fields):
     return context.digest({"models": fields, "index": index})
 
 
-# A search embeds the query and never calls the chat model.
 SEARCH_ROLES = ("embedding", "embedding_backup")
-# An answer also asks the extraction (chat) model.
 ANSWER_ROLES = ("chat",) + SEARCH_ROLES
 
 
@@ -494,7 +492,8 @@ def safe_results(result, corpus, *, workspace_sources=False):
     return {"graph": graph, "results": results}
 
 
-async def search(root, request, *, profile=None, workspace_sources=False, finish=None):
+@asynccontextmanager
+async def opened(root, request, *, profile, workspace_sources):
     ready_path = root / "ready.json"
     if not ready_path.is_file():
         raise ValueError("Candidate not ready")
@@ -511,18 +510,21 @@ async def search(root, request, *, profile=None, workspace_sources=False, finish
         result = await context.search(corpus, rag, query, "mix", 10)
         if result["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
-        found = safe_results(result, corpus, workspace_sources=workspace_sources)
-        return found if finish is None else await finish(models, query, found)
+        yield models, query, safe_results(result, corpus, workspace_sources=workspace_sources)
     finally:
         await context.close_engine(rag)
+
+
+async def search(root, request, *, profile=None, workspace_sources=False):
+    async with opened(root, request, profile=profile, workspace_sources=workspace_sources) as (_, _, found):
+        return found
 
 
 async def answer(root, request, *, profile=None, workspace_sources=False):
     if profile is not None and not profile[1]["answer_model"]:
         raise ModelSettingsFailure("answer_model_unset")
-    async def finish(models, question, found):
+    async with opened(root, request, profile=profile, workspace_sources=workspace_sources) as (models, question, found):
         return {**await context.write_answer(models, question, found["results"]), **found}
-    return await search(root, request, profile=profile, workspace_sources=workspace_sources, finish=finish)
 
 
 def parse_args():

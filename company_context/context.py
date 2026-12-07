@@ -332,6 +332,10 @@ def retryable_chat_reply(receipt):
             and receipt.get("has_content") is False and native in CHAT_NATIVE_STOPS)
 
 
+class ReplyCutOff(RuntimeError):
+    pass
+
+
 class Spend:
     def __init__(self, budget):
         self.cost, self.budget = 0.0, budget
@@ -623,7 +627,7 @@ class Models:
                             print(f"Model call {receipt['call']} was cut off; its complete lines were used",
                                   file=sys.stderr)
                             return TruncatedResponse(complete_lines), None
-                        raise ValueError(failure)
+                        raise ReplyCutOff(failure) if receipt["finish_reason"] == "length" else ValueError(failure)
                 else:
                     output = self.embedding_array(result, payload["input"])
                 receipt["status"] = "completed"
@@ -643,7 +647,7 @@ class Models:
                     receipt["embedding_backup"] = "completed"
                     return recovered, None
             self.failed = True
-            raise RuntimeError(failure) from None
+            raise (ReplyCutOff if isinstance(error, ReplyCutOff) else RuntimeError)(failure) from None
         finally:
             self.record_receipt(receipt)
 
@@ -663,15 +667,23 @@ def square_bracket(character):
             or "[" in unicodedata.normalize("NFKC", character) or "]" in unicodedata.normalize("NFKC", character))
 
 
+def has_stray_bracket(reply):
+    return any(map(square_bracket, set(CITATION.sub("", reply))))
+
+
 def cited_numbers(reply):
-    """The numbers in every ASCII [n, m] group, or None when any other square bracket remains."""
-    if any(map(square_bracket, set(CITATION.sub("", reply)))):
-        return None
     return [int(number) for group in CITATION.findall(reply) for number in group.split(",")]
 
 
+def utf8_encodable(text):
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 async def write_answer(models, question, results):
-    """A few sentences from the results alone, each cited by its 1-based number; any citation outside them fails the answer."""
     if not results:
         return {"status": "insufficient", "answer": NO_ANSWER, "citations": []}
     data = {"question": question, "results": [{"number": number, "title": row["title"], "text": row["text"]} for number, row in enumerate(results, 1)]}
@@ -683,19 +695,20 @@ async def write_answer(models, question, results):
     def failed(reason):
         return {"status": "failed", "reason": reason, "answer": None, "citations": []}
 
-    earlier = getattr(models, "last_receipt", None)
     try:
         reply = (await asyncio.wait_for(models.request("chat", "/chat/completions", payload), ANSWER_TIMEOUT_SECONDS)).strip()
-        reply.encode()
     except TimeoutError:
         return failed("timeout")
+    except ReplyCutOff:
+        return failed("truncated")
     except (RuntimeError, ValueError):
-        receipt = getattr(models, "last_receipt", None)
-        return failed("truncated" if receipt is not earlier and (receipt or {}).get("finish_reason") == "length" else "model_error")
+        return failed("model_error")
+    if not utf8_encodable(reply):
+        return failed("model_error")
     if re.fullmatch(rf"[\W_]*{NO_ANSWER_REPLY}[\W_]*", reply):
         return {"status": "insufficient", "answer": NO_ANSWER, "citations": []}
     cited = cited_numbers(reply)
-    if cited is None or not set(cited) <= set(range(1, len(results) + 1)):
+    if has_stray_bracket(reply) or not set(cited) <= set(range(1, len(results) + 1)):
         return failed("invalid_citation")
     if not cited:
         return failed("no_citation")

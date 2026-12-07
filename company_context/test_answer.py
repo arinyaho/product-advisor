@@ -1,4 +1,3 @@
-"""A short answer is written from the returned search results only and cites them by number."""
 import asyncio
 import json
 from types import SimpleNamespace
@@ -41,7 +40,7 @@ def test_citations_are_the_distinct_result_numbers_in_order():
     assert answer("Paused [2] after the budget [1][2].")[0]["citations"] == [1, 2]
 
 
-def test_a_citation_outside_the_returned_results_fails_the_answer():
+def test_a_number_outside_the_results_and_every_other_bracket_fail_the_answer():
     for reply in ("North paused it [3].", "North paused it [0].", "Paused [1] and [7].", "Paused [2, 9].", "Paused [1-9].", "Paused 【9】.",
                   "Paused ［1］.", "Paused [1】.", "Paused [1; 2].", "Paused [2024] [1].", "Paused [1,].", "Paused [1 2].",
                   "Paused [1] 〔9〕.", "Paused [1]. Also [9", "Paused [¹].", "Paused [１].", "Paused [٣].", "Paused [1] [" + "9" * 5000 + "].",
@@ -99,14 +98,7 @@ def test_a_failed_model_call_fails_the_answer():
 
 
 def test_a_reply_cut_off_at_the_token_limit_fails_as_truncated():
-    fake = models(None)
-
-    async def cut_off(*_):
-        fake.last_receipt = {"finish_reason": "length"}
-        raise RuntimeError("Configured model request failed")
-
-    fake.request = cut_off
-    assert asyncio.run(context.write_answer(fake, "Why?", RESULTS))["reason"] == "truncated"
+    assert answer(context.ReplyCutOff("cut off"))[0]["reason"] == "truncated"
 
 
 def test_a_model_that_never_answers_fails_the_answer_after_the_time_limit():
@@ -225,3 +217,23 @@ def test_a_blank_answer_model_refuses_the_answer_and_leaves_search_alone(tmp_pat
             patch.object(graph.context, "search", AsyncMock(return_value=empty)), \
             patch.object(graph.context, "close_engine", new_callable=AsyncMock):
         assert asyncio.run(graph.search(generation, {"query": "Why?"}, profile=profile)) == {"graph": [], "results": []}
+
+
+def test_a_failed_request_after_a_truncated_one_is_a_model_error():
+    models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT, "chat_key": "fake", "external_provider": "openrouter"})
+    replies = iter([httpx.Response(200, json={"id": "gen-abcdefgh12", "usage": {"cost": 0.001}, "choices": [
+        {"message": {"content": "North paused [1"}, "finish_reason": "length", "native_finish_reason": "length"}]}),
+        httpx.Response(500, json={})])
+
+    def reply(url):
+        response = next(replies)
+        response.request = httpx.Request("POST", url)
+        return response
+
+    async def post(url, json, headers):
+        return reply(url)
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    with patch.object(context.httpx, "AsyncClient", return_value=client):
+        assert [asyncio.run(context.write_answer(models, "Why?", RESULTS))["reason"] for _ in range(2)] == ["truncated", "model_error"]
