@@ -64,7 +64,7 @@ def test_an_upload_is_approved_by_the_same_id_in_its_url_scope_and_source_id():
     with pytest.raises(ValueError):
         graph.snapshot(payload)
     corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [row]}, workspace_sources=True))
-    results = {"graph": [], "results": [{"url": row["url"], "text": "Grounded"}]}
+    results = {"graph": [], "results": [{"url": row["url"], "text": "Grounded", "matched": []}]}
     assert [r["url"] for r in graph.safe_results(results, corpus, workspace_sources=True)["results"]] == [row["url"]]
 
 
