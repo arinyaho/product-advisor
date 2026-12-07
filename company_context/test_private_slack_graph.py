@@ -12,7 +12,7 @@ import httpx
 import networkx
 import pytest
 
-from company_context import private_slack_graph as graph
+from company_context import context, private_slack_graph as graph
 from company_context.test_native import SyntheticModels
 
 
@@ -82,6 +82,9 @@ OTHER = "fedcba9876543210fedcba9876543210"
     {"url": f"https://bizmap-.example.test/sources/uploads/{UPLOAD_ID}"},
     {"url": f"https://bizmap.example.test:0/sources/uploads/{UPLOAD_ID}"},
     {"url": f"https://bizmap.example.test:65536/sources/uploads/{UPLOAD_ID}"},
+    {"url": "https://" + ".".join(["a" * 63] * 4) + f"/sources/uploads/{UPLOAD_ID}"},
+    {"url": f"https://bizmap.123/sources/uploads/{UPLOAD_ID}"},
+    {"url": f"https://999.999.999.999/sources/uploads/{UPLOAD_ID}"},
     {"url": f"https://bizmap.example.test/sources/documents/{UPLOAD_ID}"},
     {"url": "https://bizmap.example.test/sources/uploads/" + UPLOAD_ID.upper()},
     {"source_id": f"upload:{OTHER}"},
@@ -96,6 +99,18 @@ OTHER = "fedcba9876543210fedcba9876543210"
 def test_an_upload_with_a_mismatched_identity_is_rejected(changes):
     with pytest.raises(ValueError):
         graph.snapshot({"revision": "a" * 64, "records": [upload_document() | changes]}, workspace_sources=True)
+
+
+@pytest.mark.parametrize("origin", ("https://192.168.50.10:8443", "https://[::1]:8443", "https://[2001:db8::1]", "https://bizmap.example.test"))
+def test_an_upload_from_an_ip_or_host_name_origin_is_approved(origin):
+    row = upload_document() | {"url": f"{origin}/sources/uploads/{UPLOAD_ID}"}
+    assert graph.snapshot({"revision": "a" * 64, "records": [row]}, workspace_sources=True)["principal"] == graph.WORKSPACE_PRINCIPAL
+
+
+def test_an_upload_outside_a_workspace_snapshot_is_refused_by_the_corpus():
+    snapshot = {"principal": "company-reader", "records": [upload_document()]}
+    with pytest.raises(ValueError):
+        context.Corpus(snapshot)
 
 
 def test_only_authorized_slack_sources_and_canonical_links():

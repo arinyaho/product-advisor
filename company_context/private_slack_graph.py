@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import ipaddress
 import json
 from itertools import zip_longest
 from types import SimpleNamespace
@@ -26,7 +27,7 @@ DRIVE_LINK = re.compile(r"https://drive\.google\.com/file/d/([A-Za-z0-9_-]{1,128
 NOTION_LINK = re.compile(r"https://www\.notion\.so/([a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})")
 LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 PORT = r"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
-UPLOAD_LINK = re.compile(rf"https://{LABEL}(?:\.{LABEL})*(?::{PORT})?/sources/uploads/([0-9a-f]{{32}})")
+UPLOAD_LINK = re.compile(rf"https://(?:(?P<name>{LABEL}(?:\.{LABEL})*)|\[(?P<ip6>[0-9a-f:.]+)\])(?::{PORT})?/sources/uploads/(?P<id>[0-9a-f]{{32}})")
 PROVIDER_CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 CHAT_RATE_LIMIT_RETRIES = 2
 MAX_CHAT_RATE_LIMIT_WAIT = 30
@@ -267,6 +268,22 @@ def permalink(url):
                 and re.fullmatch(r"/archives/[CG][A-Z0-9]+/p[0-9]+", parsed.path))
 
 
+def upload_id(url):
+    """Bizmap's own origin: a DNS host name, an IPv4 address or a bracketed IPv6 address."""
+    link = UPLOAD_LINK.fullmatch(url)
+    if link is None:
+        return None
+    name = link["name"]
+    try:
+        if name is None:
+            ipaddress.IPv6Address(link["ip6"])
+        elif len(name) > 253 or name.rsplit(".", 1)[-1].isdigit():
+            ipaddress.IPv4Address(name)
+    except ValueError:
+        return None
+    return link["id"]
+
+
 def source_is_approved(row, workspace_sources):
     if not isinstance(row, dict):
         return False
@@ -276,16 +293,17 @@ def source_is_approved(row, workspace_sources):
     if not workspace_sources or not isinstance(url, str) or row.get("record_kind") != "source":
         return False
     if kind == "docs":
-        provider, link = "drive", DRIVE_LINK.fullmatch(url)
+        link = DRIVE_LINK.fullmatch(url)
+        provider, resource = "drive", link and link[1]
     elif kind == "notion":
-        provider, link = "notion", NOTION_LINK.fullmatch(url)
+        link = NOTION_LINK.fullmatch(url)
+        provider, resource = "notion", link and link[1].replace("-", "")
     elif kind == "upload":
-        provider, link = "upload", UPLOAD_LINK.fullmatch(url)
+        provider, resource = "upload", upload_id(url)
     else:
         return False
-    if link is None:
+    if resource is None:
         return False
-    resource = link[1].replace("-", "") if provider == "notion" else link[1]
     scope = row.get("provider_scope")
     source_id = row.get("source_id")
     return (

@@ -192,7 +192,8 @@ class Corpus:
             for key in ("source_id", "source_type", "url", "title", "text"):
                 if not isinstance(source.get(key), str) or not source[key].strip():
                     raise ValueError(f"Missing source field: {key}")
-            if source["source_type"] not in ("slack", "docs", "jira", "notion", "upload", "user_update"):
+            if source["source_type"] not in ("slack", "docs", "jira", "notion", "user_update") and (
+                    source["source_type"] != "upload" or self.principal != "private-workspace-owner"):
                 raise ValueError("Unknown source type")
             if source.get("record_kind") not in ("source", "summary"):
                 raise ValueError("Records are sources or summaries, never verified facts")
