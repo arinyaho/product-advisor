@@ -362,25 +362,18 @@ def same_names(row, people, old_people):
         return False
 
 
-def in_turn(rows):
-    """Newest first, taking one record from each source type in turn; the source holding the newest record leads."""
+def interleave_sources_newest_first(rows):
     queues = {}
     for row in sorted(rows, key=recency, reverse=True):
         queues.setdefault(row.get("source_type"), []).append(row)
     return [row for turn in zip_longest(*queues.values()) for row in turn if row is not None]
 
 
-def chunk_estimate(row):
-    """Chunks of a record at 1,600 characters each: exact for documents; for Slack records, which chunk by messages at a 3,200-character target, never below the real count and at most about twice it."""
-    return max(1, -(-len(row["text"]) // context.CHUNK_CHARACTERS))
-
-
-def batch_prefix(pending):
-    """The leading records within BATCH_SIZE and BATCH_CHUNKS estimated chunks, at least one."""
+def batch_length(pending):
     chunks = 0
     for count, row in enumerate(pending[:BATCH_SIZE]):
-        chunks += chunk_estimate(row)
-        if count and chunks > BATCH_CHUNKS:
+        chunks += len(list(context.chunk_ranges(row)))
+        if count > 0 and chunks > BATCH_CHUNKS:
             return count
     return min(len(pending), BATCH_SIZE)
 
@@ -393,9 +386,9 @@ def plan_batch(records, old_records, people, old_people):
             unchanged.append(old)
         else:
             pending.append(row)
-    pending = in_turn([row for row in pending if row["source_id"] in old_records]) + in_turn(
+    pending = interleave_sources_newest_first([row for row in pending if row["source_id"] in old_records]) + interleave_sources_newest_first(
         [row for row in pending if row["source_id"] not in old_records])
-    size = batch_prefix(pending)
+    size = batch_length(pending)
     batch, later = pending[:size], pending[size:]
     retained = [old_records[row["source_id"]] for row in later
                 if row["source_id"] in old_records and same_text_and_link(old_records[row["source_id"]], row)

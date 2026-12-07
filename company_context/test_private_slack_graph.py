@@ -1398,17 +1398,13 @@ def test_a_batch_takes_the_sources_in_turn_each_newest_first_and_changed_records
     assert (len(batch), result["remaining"]) == (graph.BATCH_SIZE, 330 - graph.BATCH_SIZE)
 
 
-EB680CE_PROFILE_ID = "7a383d126fe8381ebf48f915786bea19028fd820092f662e985c6bd66f18fcd6"
-
-
 def test_a_generation_built_newest_first_is_reused_by_the_interleaved_order(tmp_path, profile):
-    """The earlier generation's profile id and index configuration are the literal values eb680ce wrote."""
     slack = [message(n, stamp(n)) for n in range(1, 151)]
     drive = [document("drive", n, stamp(n)) for n in range(1, 6)]
     built = newest_first(slack)[:graph.BATCH_SIZE]
-    config = json.loads((Path(__file__).parent / "eb680ce_index_config.json").read_text())
-    previous = published_generation(tmp_path / "previous", built, (EB680CE_PROFILE_ID, profile[1]), principal=graph.WORKSPACE_PRINCIPAL,
-                                    config=config)
+    stored = json.loads((Path(__file__).parent / "newest_first_generation.json").read_text())
+    previous = published_generation(tmp_path / "previous", built, (stored["profile_id"], profile[1]), principal=graph.WORKSPACE_PRINCIPAL,
+                                    config=stored["config"])
     seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
                                  "records": [*slack, *drive]}, profile, workspace_sources=True)
     assert seen["previous"] == previous / "index"
@@ -1432,14 +1428,14 @@ def test_a_batch_of_large_document_parts_stops_at_the_chunk_budget(tmp_path, pro
 
 
 def test_a_single_part_larger_than_the_chunk_budget_is_built_alone(tmp_path, profile, monkeypatch):
-    monkeypatch.setattr(graph, "BATCH_CHUNKS", 10, raising=False)
+    monkeypatch.setattr(graph, "BATCH_CHUNKS", 10)
     big, small = large_part("drive", 1, 1600 * 50, stamp(2)), message(1, stamp(1))
     seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "records": [small, big]}, profile, workspace_sources=True)
     assert seen["records"] == [big] and (result["indexed"], result["remaining"]) == ([big["source_id"]], 1)
 
 
 def test_records_left_over_by_the_chunk_budget_keep_their_previous_text_as_retained(tmp_path, profile, monkeypatch):
-    monkeypatch.setattr(graph, "BATCH_CHUNKS", 10, raising=False)
+    monkeypatch.setattr(graph, "BATCH_CHUNKS", 10)
     first, second = large_part("drive", 1, 1600 * 8, stamp(2)), large_part("drive", 2, 1600 * 8, stamp(1))
     previous = published_generation(tmp_path / "previous", [first, second], profile, principal=graph.WORKSPACE_PRINCIPAL)
     changed = [{**first, "updated_at": stamp(5), "text": "y" * 1600 * 8}, {**second, "updated_at": stamp(4), "title": "Renamed"}]
@@ -1469,7 +1465,7 @@ def test_split_document_parts_keep_their_order(tmp_path, profile):
     assert [r["source_id"] for r in seen["records"] if r["source_type"] == "docs"] == [p["source_id"] for p in parts]
 
 
-def test_a_batch_whose_estimate_equals_the_chunk_budget_is_taken_whole(tmp_path, profile, monkeypatch):
+def test_a_batch_whose_chunk_count_equals_the_budget_is_taken_whole(tmp_path, profile, monkeypatch):
     monkeypatch.setattr(graph, "BATCH_CHUNKS", 10)
     parts = [large_part("drive", n, 1600 * 5, stamp(n)) for n in (1, 2, 3)]
     seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "records": parts}, profile, workspace_sources=True)
