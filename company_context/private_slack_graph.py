@@ -521,7 +521,7 @@ async def search(root, request, *, profile=None, workspace_sources=False):
 
 
 async def answer(root, request, *, profile=None, workspace_sources=False):
-    if profile is not None and not profile[1]["answer_model"]:
+    if profile is None or not profile[1]["answer_model"]:
         raise ModelSettingsFailure("answer_model_unset")
     async with opened(root, request, profile=profile, workspace_sources=workspace_sources) as (models, question, found):
         return {**await context.write_answer(models, question, found["results"]), **found}

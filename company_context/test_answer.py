@@ -211,6 +211,9 @@ def test_a_blank_answer_model_refuses_the_answer_and_leaves_search_alone(tmp_pat
         with pytest.raises(graph.ModelSettingsFailure) as refused:
             asyncio.run(graph.answer(generation, {"query": "Why?"}, profile=profile))
     assert refused.value.code == "answer_model_unset"
+    with pytest.raises(graph.ModelSettingsFailure) as refused:
+        asyncio.run(graph.answer(generation, {"query": "Why?"}))
+    assert refused.value.code == "answer_model_unset"
     corpus = SimpleNamespace(records={"slack:1": record()}, chunks=[1], principal=graph.SLACK_PRINCIPAL)
     empty = {"retrieval": {"status": "ready"}, "graph": [], "results": []}
     with patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, SimpleNamespace()))), \
