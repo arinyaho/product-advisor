@@ -209,7 +209,7 @@ Optional `embedding_backup_url` and `embedding_backup_key` configure a distinct 
 
 `answer` takes the same request as `search`, runs the same search, and asks the model named by the `answer_model` setting for a short answer.
 
-`answer_model` is an optional setting of the `settings` command beside `chat_model`: omitting it keeps the saved value, a blank value clears it, and the OpenRouter preset is `anthropic/claude-haiku-5.5`. The request goes to the chat endpoint with the chat key, both from the current settings, so `answer` needs the chat key as well as the embedding key. `answer_model` is not part of the profile ID or of any generation, so changing it needs no rebuild and refuses no search. While it is blank, `answer` is refused with `answer_model_unset` and `search` is unaffected.
+`answer_model` is an optional setting of the `settings` command beside `chat_model`: omitting it keeps the saved value, and a blank value clears it; no command fills it in. The request goes to the chat endpoint with the chat key, both from the current settings, so `answer` needs the chat key as well as the embedding key. `answer_model` is not part of the profile ID or of any generation, so changing it needs no rebuild and refuses no search. While it is blank, `answer` is refused with `answer_model_unset` and `search` is unaffected.
 
 The prompt (`ANSWER_PROMPT` in `context.py`) is sent with one JSON message holding the `question` and the returned `results` as `number`, `title` and `text` (no links, `matched` or graph records), so a passage cannot start another result or change the question. It asks for a few sentences in the question's language that cite the supporting results only as `[n]` or `[n, m]`, and for `NO_ANSWER` when the results do not answer.
 

@@ -44,7 +44,7 @@ COMMANDS = ("status", "settings", "upload", "edit-book", "build", "search", "tes
 DEFAULT = {"chat_url": "", "embedding_url": "", "chat_model": "", "embedding_model": "", "dimensions": 0}
 OPENROUTER_DEFAULT = {
     "chat_url": OPENROUTER, "embedding_url": OPENROUTER,
-    "chat_model": "anthropic/claude-haiku-5.5", "answer_model": "anthropic/claude-haiku-5.5",
+    "chat_model": "anthropic/claude-haiku-5.5",
     "embedding_model": "qwen/qwen3-embedding-4b", "dimensions": 2560,
 }
 

@@ -114,7 +114,7 @@ def test_the_graph_command_answers_with_the_answer_model_and_keeps_zdr_on_openro
     settings_root, generation = tmp_path / "settings", tmp_path / "generation"
     settings_root.mkdir(mode=0o700)
     generation.mkdir(mode=0o700)
-    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "chat_model": "vendor/extractor", "chat_key": "fake-chat", "embedding_key": "fake-embedding"}
+    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "answer_model": "anthropic/claude-haiku-5.5", "chat_model": "vendor/extractor", "chat_key": "fake-chat", "embedding_key": "fake-embedding"}
     graph.private_textbooks.write(settings_root / "settings.json", settings)
     profile = graph.configured_profile(settings_root)
     graph.private_textbooks.write(generation / "ready.json", {"profile_id": profile[0]})
@@ -151,7 +151,7 @@ def test_a_search_with_no_results_never_calls_the_model_through_the_command(tmp_
     settings_root, generation = tmp_path / "settings", tmp_path / "generation"
     settings_root.mkdir(mode=0o700)
     generation.mkdir(mode=0o700)
-    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "chat_key": "fake-chat", "embedding_key": "fake-embedding"}
+    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "answer_model": "vendor/answerer", "chat_key": "fake-chat", "embedding_key": "fake-embedding"}
     graph.private_textbooks.write(settings_root / "settings.json", settings)
     profile = graph.configured_profile(settings_root)
     graph.private_textbooks.write(generation / "ready.json", {"profile_id": profile[0]})
@@ -167,14 +167,14 @@ def test_a_search_with_no_results_never_calls_the_model_through_the_command(tmp_
 
 
 def test_the_answer_command_needs_the_chat_key_that_search_does_not(tmp_path):
-    graph.private_textbooks.write(tmp_path / "settings.json", {**graph.private_textbooks.OPENROUTER_DEFAULT, "embedding_key": "fake-embedding"})
+    graph.private_textbooks.write(tmp_path / "settings.json", {**graph.private_textbooks.OPENROUTER_DEFAULT, "answer_model": "vendor/answerer", "embedding_key": "fake-embedding"})
     assert graph.configured_profile(tmp_path, graph.SEARCH_ROLES)
     with pytest.raises(graph.ModelSettingsFailure):
         graph.configured_profile(tmp_path, graph.ANSWER_ROLES)
 
 
 def test_a_real_truncated_reply_is_reported_as_truncated():
-    models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT, "chat_key": "fake", "external_provider": "openrouter"})
+    models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT, "answer_model": "vendor/answerer", "chat_key": "fake", "external_provider": "openrouter"})
 
     async def post(url, json, headers):
         return httpx.Response(200, request=httpx.Request("POST", url), json={
@@ -191,7 +191,7 @@ def prepared(tmp_path, **changes):
     settings_root, generation = tmp_path / "settings", tmp_path / "generation"
     settings_root.mkdir(mode=0o700)
     generation.mkdir(mode=0o700)
-    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "chat_key": "fake-chat", "embedding_key": "fake-embedding"}
+    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "answer_model": "vendor/answerer", "chat_key": "fake-chat", "embedding_key": "fake-embedding"}
     graph.private_textbooks.write(settings_root / "settings.json", settings)
     profile = graph.configured_profile(settings_root)
     graph.private_textbooks.write(generation / "ready.json", {"profile_id": profile[0]})
@@ -223,7 +223,7 @@ def test_a_blank_answer_model_refuses_the_answer_and_leaves_search_alone(tmp_pat
 
 
 def test_a_failed_request_after_a_truncated_one_is_a_model_error():
-    models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT, "chat_key": "fake", "external_provider": "openrouter"})
+    models = graph.ConfiguredModels({**graph.private_textbooks.OPENROUTER_DEFAULT, "answer_model": "vendor/answerer", "chat_key": "fake", "external_provider": "openrouter"})
     replies = iter([httpx.Response(200, json={"id": "gen-abcdefgh12", "usage": {"cost": 0.001}, "choices": [
         {"message": {"content": "North paused [1"}, "finish_reason": "length", "native_finish_reason": "length"}]}),
         httpx.Response(500, json={})])
