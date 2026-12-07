@@ -69,7 +69,7 @@ def create_app(root, token_file):
     @mcp.tool()
     async def search_book(query: str, k: StrictInt = 5, mode: str = 'mix') -> dict:
         """Search all books in the active private index. Query must be at most 8000 characters and weigh at least 3,
-        where a Korean, Chinese or Japanese character weighs 2 and any other character 1; k is 1..20, and mode is mix or naive. Filtering by book is not supported."""
+        where a Korean, Chinese or Japanese character weighs 2 and any other character 1; k is 1..100, and mode is mix or naive. Filtering by book is not supported."""
         query = query.strip()
         try:
             context.check_search(query, mode, k)

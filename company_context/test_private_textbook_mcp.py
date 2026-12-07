@@ -47,7 +47,7 @@ def test_wire_auth_validation_and_current_version(tmp_path):
         rotated.replace(token)
         assert rpc(client, 'tools/list').status_code == 401
         assert rpc(client, 'tools/list', token='y' * 32).status_code == 200
-        for args in ({'query': 'x'}, {'query': 'valid', 'k': 21}, {'query': 'valid', 'k': True},
+        for args in ({'query': 'x'}, {'query': 'valid', 'k': 101}, {'query': 'valid', 'k': True},
                      {'query': 'valid', 'k': '3'}, {'query': 'valid', 'mode': 'bad'}):
             assert result(rpc(client, 'tools/call', {'name': 'search_book', 'arguments': args},
                               token='y' * 32))['result']['isError']

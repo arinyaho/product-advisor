@@ -669,7 +669,7 @@ def test_search_refuses_a_query_the_engine_rejects_as_invalid_query(tmp_path, re
     assert json.loads(result.stdout) == {'error': 'invalid_query'}
 
 
-@pytest.mark.parametrize('request_body', [{'mode': 'bogus'}, {'mode': None}, {'k': 0}, {'k': 21}, {'k': '5'}, {'k': True}])
+@pytest.mark.parametrize('request_body', [{'mode': 'bogus'}, {'mode': None}, {'k': 0}, {'k': 101}, {'k': '5'}, {'k': True}])
 def test_search_refuses_a_bad_mode_or_k_as_invalid_query(tmp_path, request_body):
     version = 'a' * 32
     private.write(tmp_path / 'active.json', {'version': version})

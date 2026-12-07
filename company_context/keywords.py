@@ -10,7 +10,7 @@ import tempfile
 import unicodedata
 
 FILE = "keywords.sqlite"
-LIST_LIMIT = 50
+LIST_LIMIT = 100
 AND_MINIMUM = 20
 RRF_OFFSET = 60
 MAX_WORDS = 32
