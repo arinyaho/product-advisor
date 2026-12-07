@@ -5,6 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
+from itertools import zip_longest
 from types import SimpleNamespace
 import os
 from pathlib import Path
@@ -360,6 +361,14 @@ def same_names(row, people, old_people):
         return False
 
 
+def in_turn(rows):
+    """Newest first, taking one record from each source type in turn; the source holding the newest record leads."""
+    queues = {}
+    for row in sorted(rows, key=recency, reverse=True):
+        queues.setdefault(row.get("source_type"), []).append(row)
+    return [row for turn in zip_longest(*queues.values()) for row in turn if row is not None]
+
+
 def plan_batch(records, old_records, people, old_people):
     unchanged, pending = [], []
     for row in records:
@@ -368,8 +377,8 @@ def plan_batch(records, old_records, people, old_people):
             unchanged.append(old)
         else:
             pending.append(row)
-    pending.sort(key=recency, reverse=True)
-    pending.sort(key=lambda row: row["source_id"] not in old_records)
+    pending = in_turn([row for row in pending if row["source_id"] in old_records]) + in_turn(
+        [row for row in pending if row["source_id"] not in old_records])
     batch, later = pending[:BATCH_SIZE], pending[BATCH_SIZE:]
     retained = [old_records[row["source_id"]] for row in later
                 if row["source_id"] in old_records and same_text_and_link(old_records[row["source_id"]], row)

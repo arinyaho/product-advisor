@@ -1362,3 +1362,51 @@ def test_an_index_extracted_under_another_profile_is_not_reused():
     for invalid in ([], {}):
         with pytest.raises(ValueError):
             graph.context.Corpus({**prior, "extraction_profile": invalid})
+
+
+def document(provider, number, modified):
+    identity = f"doc{number:03d}" if provider == "drive" else f"{number:032x}"
+    row = workspace_document(provider)
+    url = f"https://drive.google.com/file/d/{identity}/view" if provider == "drive" else f"https://www.notion.so/{identity}"
+    return {**row, "source_id": f"{provider}:{identity}", "url": url, "updated_at": modified,
+            "provider_scope": {**row["provider_scope"], "resource_id": identity}}
+
+
+def stamp(day):
+    return f"2026-{day // 28 + 1:02d}-{day % 28 + 1:02d}T00:00:00+00:00"
+
+
+def newest_first(rows):
+    return sorted(rows, key=graph.recency, reverse=True)
+
+
+def test_a_batch_takes_the_sources_in_turn_each_newest_first_and_changed_records_still_lead(tmp_path, profile):
+    slack = [message(n, stamp(n)) for n in range(1, 301)]
+    drive = [document("drive", n, stamp(n)) for n in range(1, 21)]
+    notion = [document("notion", n, stamp(n)) for n in range(1, 11)]
+    previous = published_generation(tmp_path / "previous", [slack[0], drive[0]], profile, principal=graph.WORKSPACE_PRINCIPAL)
+    changed = [{**slack[0], "text": "Changed body"}, {**drive[0], "text": "Changed document"}]
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
+                                 "records": [*slack[1:], *drive[1:], *notion, *changed]}, profile, workspace_sources=True)
+    batch = seen["records"]
+    assert batch[:2] == newest_first(changed)
+    by_source = lambda kind: [r for r in batch[2:] if r["source_type"] == kind]
+    assert by_source("notion") == newest_first(notion)
+    assert by_source("docs") == newest_first(drive[1:])
+    assert by_source("slack") == newest_first(slack[1:])[:len(batch) - 2 - len(notion) - len(drive[1:])]
+    assert (len(batch), result["remaining"]) == (graph.BATCH_SIZE, 330 - graph.BATCH_SIZE)
+
+
+def test_a_generation_built_newest_first_is_reused_by_the_interleaved_order(tmp_path, profile):
+    slack = [message(n, stamp(n)) for n in range(1, 151)]
+    drive = [document("drive", n, stamp(n)) for n in range(1, 6)]
+    built = newest_first(slack)[:graph.BATCH_SIZE]
+    previous = published_generation(tmp_path / "previous", built, profile, principal=graph.WORKSPACE_PRINCIPAL)
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
+                                 "records": [*slack, *drive]}, profile, workspace_sources=True)
+    assert seen["previous"] == previous / "index"
+    ids = [row["source_id"] for row in seen["records"]]
+    assert ids[:len(built)] == [row["source_id"] for row in slack if row in built]
+    assert set(ids[len(built):]) == {row["source_id"] for row in drive} | {row["source_id"] for row in newest_first(slack)[graph.BATCH_SIZE:]}
+    assert seen["progress"]["processed_count"] == len(built)
+    assert result["remaining"] == 0
