@@ -273,10 +273,12 @@ def upload_id(url):
     if link is None:
         return None
     name = link["name"]
+    if name is not None and len(name) > 253:
+        return None
     try:
         if name is None:
             ipaddress.IPv6Address(link["ip6"])
-        elif len(name) > 253 or name.rsplit(".", 1)[-1].isdigit():
+        elif name.rsplit(".", 1)[-1].isdigit():
             ipaddress.IPv4Address(name)
     except ValueError:
         return None
