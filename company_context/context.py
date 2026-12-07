@@ -114,8 +114,8 @@ Use only the results given. Answer in a few sentences, in the language of the qu
 Cite the results a claim rests on only as [n] or [n, m] with their "number" values, and use square brackets for nothing else.
 Never cite a number that is not listed, and never state anything the results do not say.
 If the results do not answer the question, reply with exactly {NO_ANSWER_REPLY} and nothing else."""
-CITATION_BRACKETS = re.compile(r"[\[\uff3b\u3010]([^\]\uff3d\u3011]*)[\]\uff3d\u3011]")
-CITATION_LIST = re.compile(r"\[\s*\d+(?:\s*,\s*\d+)*\s*\]")
+CITATION = re.compile(r"\[\s*([0-9]{1,4}(?:\s*,\s*[0-9]{1,4})*)\s*\]")
+SQUARE_BRACKETS = set("[]\uff3b\uff3d\u3010\u3011\u3014\u3015\u3016\u3017\u3018\u3019\u301a\u301b\u27e6\u27e7")
 
 
 def directory(people):
@@ -658,14 +658,10 @@ class Models:
 
 
 def cited_numbers(reply):
-    """The numbers in every bracketed group holding a digit, or None when a group is not an ASCII [n, m] list."""
-    numbers = []
-    for group in CITATION_BRACKETS.finditer(reply):
-        if re.search(r"\d", group.group(1)):
-            if not CITATION_LIST.fullmatch(group.group(0)):
-                return None
-            numbers += map(int, re.findall(r"\d+", group.group(1)))
-    return numbers
+    """The numbers in every ASCII [n, m] group, or None when any other square bracket remains."""
+    if SQUARE_BRACKETS & set(CITATION.sub("", reply)):
+        return None
+    return [int(number) for group in CITATION.findall(reply) for number in group.split(",")]
 
 
 async def write_answer(models, question, results):

@@ -43,13 +43,14 @@ def test_citations_are_the_distinct_result_numbers_in_order():
 
 def test_a_citation_outside_the_returned_results_fails_the_answer():
     for reply in ("North paused it [3].", "North paused it [0].", "Paused [1] and [7].", "Paused [2, 9].", "Paused [1-9].", "Paused 【9】.",
-                  "Paused ［1］.", "Paused [1】.", "Paused [1; 2].", "Paused [2024] [1].", "Paused [1,].", "Paused [1 2]."):
+                  "Paused ［1］.", "Paused [1】.", "Paused [1; 2].", "Paused [2024] [1].", "Paused [1,].", "Paused [1 2].",
+                  "Paused [1] 〔9〕.", "Paused [1]. Also [9", "Paused [¹].", "Paused [１].", "Paused [٣].", "Paused [1] [" + "9" * 5000 + "].",
+                  "Paused (see [sic]) [1]."):
         assert answer(reply)[0] == {"status": "failed", "reason": "invalid_citation", "answer": None, "citations": []}
 
 
 def test_a_bracketed_list_of_result_numbers_cites_each_of_them():
     assert answer("Paused [2, 1] and approved [ 2 ,2].")[0]["citations"] == [1, 2]
-    assert answer("Paused (see [sic]) [1].")[0]["citations"] == [1]
 
 
 def test_an_answer_without_a_citation_fails():
@@ -121,7 +122,7 @@ def test_the_graph_command_answers_with_the_extraction_model_and_keeps_zdr_on_op
     client.__aenter__.return_value = SimpleNamespace(post=post)
     chunk = record() | {"url": RESULTS[0]["url"]}
     corpus = SimpleNamespace(records={"slack:1": chunk}, chunks=[1], principal=graph.SLACK_PRINCIPAL)
-    found = {"retrieval": {"status": "ready"}, "graph": [], "results": [{"url": chunk["url"], "text": "North paused the pilot.", "matched": [{"retrieval": "native", "rank": 1}]}]}
+    found = {"retrieval": {"status": "ready"}, "graph": [], "results": [{"url": chunk["url"], "text": "North paused the pilot.", "matched": [{"retrieval": "mix", "rank": 1}]}]}
     with patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, SimpleNamespace()))), \
             patch.object(graph.context, "search", AsyncMock(return_value=found)), \
             patch.object(graph.context, "close_engine", new_callable=AsyncMock), \
@@ -133,7 +134,7 @@ def test_the_graph_command_answers_with_the_extraction_model_and_keeps_zdr_on_op
     assert payload["max_tokens"] <= 2048
     assert payload["reasoning"] == {"enabled": False}
     assert output["status"] == "answered" and output["citations"] == [1] and output["answer"] == "North paused the pilot [1]."
-    assert output["results"] == [{"url": chunk["url"], "title": "Synthetic", "text": "North paused the pilot.", "matched": [{"retrieval": "native", "rank": 1}]}]
+    assert output["results"] == [{"url": chunk["url"], "title": "Synthetic", "text": "North paused the pilot.", "matched": [{"retrieval": "mix", "rank": 1}]}]
     assert output["graph"] == []
 
 
