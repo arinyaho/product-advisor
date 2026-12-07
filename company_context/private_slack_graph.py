@@ -24,6 +24,7 @@ SLACK_PRINCIPAL = "private-slack-owner"
 WORKSPACE_PRINCIPAL = "private-workspace-owner"
 DRIVE_LINK = re.compile(r"https://drive\.google\.com/file/d/([A-Za-z0-9_-]{1,128})/view")
 NOTION_LINK = re.compile(r"https://www\.notion\.so/([a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})")
+UPLOAD_LINK = re.compile(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/sources/uploads/([0-9a-f]{32})")
 PROVIDER_CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 CHAT_RATE_LIMIT_RETRIES = 2
 MAX_CHAT_RATE_LIMIT_WAIT = 30
@@ -276,6 +277,8 @@ def source_is_approved(row, workspace_sources):
         provider, link = "drive", DRIVE_LINK.fullmatch(url)
     elif kind == "notion":
         provider, link = "notion", NOTION_LINK.fullmatch(url)
+    elif kind == "upload":
+        provider, link = "upload", UPLOAD_LINK.fullmatch(url)
     else:
         return False
     if link is None:
@@ -288,6 +291,7 @@ def source_is_approved(row, workspace_sources):
         and scope.get("resource_id") == resource
         and isinstance(source_id, str) and re.fullmatch(re.escape(f"{provider}:{resource}") + r"(?::[1-9][0-9]*)?", source_id)
         and isinstance(scope.get("connection"), str) and PROVIDER_CONNECTION.fullmatch(scope["connection"]) is not None
+        and (provider != "upload" or scope["connection"] == "uploads")
     )
 
 
