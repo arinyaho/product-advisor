@@ -106,7 +106,7 @@ def test_output_sources_come_only_from_snapshot():
     corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [record()]}))
     result = {"graph": [{"kind": "entity", "name": "Example", "description": "Derived", "sources": [
         {"url": record()["url"], "title": "untrusted"}, {"url": "https://evil.example", "title": "evil"}]}],
-        "results": [{"url": record()["url"], "title": "untrusted", "text": "Original"}]}
+        "results": [{"url": record()["url"], "title": "untrusted", "text": "Original", "matched": []}]}
     safe = graph.safe_results(result, corpus)
     assert safe["graph"][0]["sources"] == [{"url": record()["url"], "title": "Synthetic"}]
     assert safe["results"][0]["title"] == "Synthetic"
@@ -126,7 +126,7 @@ def test_workspace_search_outputs_only_snapshot_canonical_document_links():
     corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [row]}, workspace_sources=True))
     results = {"graph": [{"kind": "entity", "description": "Synthetic claim", "sources": [
         {"url": row["url"]}, {"url": extra}]}],
-        "results": [{"url": row["url"], "text": "Grounded text"}, {"url": extra, "text": "Other text"}]}
+        "results": [{"url": row["url"], "text": "Grounded text", "matched": []}, {"url": extra, "text": "Other text", "matched": []}]}
     filtered = graph.safe_results(results, corpus, workspace_sources=True)
     assert filtered["graph"][0]["sources"] == [{"url": row["url"], "title": row["title"]}]
     assert [r["url"] for r in filtered["results"]] == [row["url"]]
@@ -437,10 +437,10 @@ def test_cli_dispatches_build_batch(tmp_path, monkeypatch):
     batch.assert_awaited_once_with(tmp_path, payload, profile=None, parallelism=2, workspace_sources=False)
 
 
-def test_cli_help_advertises_build_batch_to_callers():
+def test_cli_help_advertises_the_commands_to_callers():
     process = subprocess.run([sys.executable, "-B", graph.__file__, "--help"],
                              check=True, capture_output=True, text=True)
-    assert "{build,build-batch,search,profile}" in process.stdout
+    assert "{build,build-batch,search,answer,profile}" in process.stdout
     assert "--model-settings-root" in process.stdout
     assert "--workspace-sources" in process.stdout
 
@@ -1477,3 +1477,25 @@ def test_a_record_longer_than_whole_chunks_counts_its_partial_chunk(tmp_path, pr
     parts = [large_part("drive", n, 1601, stamp(n)) for n in (1, 2, 3)]
     seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "records": parts}, profile, workspace_sources=True)
     assert seen["records"] == newest_first(parts)[:2] and result["remaining"] == 1
+
+
+def test_the_graph_rank_counts_only_the_graph_records_returned():
+    corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [record()]}))
+    url = record()["url"]
+
+    def entity(source_url, chunk_id):
+        return {"kind": "entity", "name": "Example", "description": "Derived", "sources": [{"url": source_url, "read_source": {"chunk_id": chunk_id}}]}
+
+    result = {"graph": [entity("https://evil.example", "c1"), entity(url, "c2"), entity(url, "c1")],
+              "results": [{"url": url, "chunk_id": "c1", "text": "Original", "matched": [{"retrieval": "mix", "rank": 1}, {"retrieval": "graph", "rank": 1}]}]}
+    assert graph.safe_results(result, corpus)["results"][0]["matched"] == [{"retrieval": "mix", "rank": 1}, {"retrieval": "graph", "rank": 2}]
+    beyond = {"graph": [entity(url, "c2")] * 20 + [entity(url, "c1")],
+              "results": [{"url": url, "chunk_id": "c1", "text": "Original", "matched": [{"retrieval": "graph", "rank": 21}]}]}
+    assert graph.safe_results(beyond, corpus)["results"][0]["matched"] == []
+
+
+def test_search_results_keep_how_each_matched():
+    corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [record()]}))
+    matched = [{"retrieval": "mix", "rank": 2}, {"retrieval": "keyword_text", "rank": 1}]
+    result = {"graph": [], "results": [{"url": record()["url"], "text": "Original", "matched": matched}]}
+    assert graph.safe_results(result, corpus)["results"][0]["matched"] == matched

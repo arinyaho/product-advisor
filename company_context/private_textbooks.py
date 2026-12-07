@@ -115,6 +115,7 @@ def status(root):
     settings = read(root / 'settings.json', defaults())
     public = {k: settings.get(k, DEFAULT[k]) for k in DEFAULT}
     public["embedding_backup_url"] = settings.get("embedding_backup_url", "")
+    public["answer_model"] = settings.get("answer_model", "")
     public.update({kind + "_key_set": bool(settings.get(kind + "_key")) for kind in MODEL_ROLES})
     version = read(root / "active.json", {}).get("version")
     membership = active_membership(root, version) if version is not None else set()
@@ -641,14 +642,16 @@ async def search(root, request):
     config = read(generation / 'config.json', {})
     for field in ('chat_url', 'embedding_url'):
         allowed(config[field])
+    titles = {book['id']: book['title'] for book in read(root / 'books.json', [])}
     corpus, rag = await context.open_index(generation / 'index', TextbookModels(config))
     try:
         result = await context.search(corpus, rag, request.get('query', ''), request.get('mode', 'mix'), request.get('k', 5))
         return {
             "retrieval": result["retrieval"] | {"index_version": version},
             "results": [
-                {key: row[key] for key in ("text", "title", "section", "source_id", "chunk_id")}
-                | {"location": {"pdf_page": row["pdf_page"]}}
+                {key: row[key] for key in ("text", "section", "source_id", "chunk_id")}
+                | {"book_id": (book_id := row["source_id"].split(":")[0]), "title": titles[book_id],
+                   "location": {"pdf_page": row["pdf_page"]}}
                 for row in result["results"]
             ],
         }
@@ -702,6 +705,10 @@ def main():
         if not isinstance(backup, str):
             raise ValueError("Invalid backup endpoint")
         settings["embedding_backup_url"] = allowed(backup) if backup.strip() else ""
+        answer = request.get("answer_model", settings.get("answer_model", ""))
+        if not isinstance(answer, str) or len(answer) > 512:
+            raise ValueError("Invalid model")
+        settings["answer_model"] = answer.strip()
         if settings["embedding_backup_url"] == settings["embedding_url"]:
             raise ValueError("Embedding endpoints must be different")
         for kind in MODEL_ROLES:
@@ -835,7 +842,7 @@ if __name__ == '__main__':
             else:
                 code = "connection_failed"
         elif command in ('build', 'search') and isinstance(error, ValueError):
-            code = 'not_ready'
+            code = 'invalid_query' if isinstance(error, context.InvalidQuery) else 'not_ready'
         elif command == 'build':
             code = 'model_or_index_failed'
         else:

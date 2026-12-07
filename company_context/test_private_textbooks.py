@@ -153,6 +153,17 @@ def test_defaults_are_empty_until_the_administrator_connects_a_model(tmp_path):
     assert private.status(tmp_path)["settings"]["chat_url"] == ""
 
 
+def test_the_answer_model_is_a_separate_optional_setting(tmp_path):
+    assert private.status(tmp_path)["settings"]["answer_model"] == ""
+    settings = dict(private.OPENROUTER_DEFAULT, answer_model="vendor/answerer", chat_key="synthetic-chat", embedding_key="synthetic-embedding")
+    assert json.loads(cli(tmp_path, "settings", settings).stdout)["settings"]["answer_model"] == "vendor/answerer"
+    settings.pop("answer_model")
+    assert json.loads(cli(tmp_path, "settings", settings).stdout)["settings"]["answer_model"] == "vendor/answerer"
+    assert json.loads(cli(tmp_path, "settings", dict(settings, answer_model="  ")).stdout)["settings"]["answer_model"] == ""
+    for invalid in (5, "x" * 513):
+        assert cli(tmp_path, "settings", dict(settings, answer_model=invalid)).returncode != 0
+
+
 def test_endpoint_change_does_not_reuse_existing_credential(tmp_path):
     local = dict(private.OPENROUTER_DEFAULT, chat_url=LOCAL, chat_key="synthetic-local")
     assert json.loads(cli(tmp_path, "settings", local).stdout)["settings"]["chat_key_set"]
@@ -633,3 +644,61 @@ def test_embedding_backup_spends_from_the_primary_budget(tmp_path):
     assert models.spend.cost == 4.0
     with pytest.raises(RuntimeError):
         models.embedding_backup.reserve("e", "/embeddings", 2.0)
+
+
+def search_cli(root, request):
+    script = """
+import runpy, sys
+from unittest.mock import AsyncMock, MagicMock
+from company_context import context, private_textbooks as private
+context.open_index = AsyncMock(return_value=(MagicMock(), MagicMock()))
+context.close_engine = AsyncMock()
+context.Models.__init__ = lambda self, config, **kwargs: None
+runpy.run_module('company_context.private_textbooks', run_name='__main__')
+"""
+    return subprocess.run([sys.executable, '-c', script, '--root', str(root), 'search'], input=json.dumps(request), text=True, capture_output=True)
+
+
+@pytest.mark.parametrize('request_body', [{'query': 'x' * 8001}, {'query': 'ab'}, {'query': ''}, {'query': 5}, {'query': None}, {'query': ['abc']}, {'query': 'abc\ud800'}, {'query': ' ' * 8000 + 'ab'}])
+def test_search_refuses_a_query_the_engine_rejects_as_invalid_query(tmp_path, request_body):
+    version = 'a' * 32
+    private.write(tmp_path / 'active.json', {'version': version})
+    (tmp_path / 'generations' / version).mkdir(parents=True)
+    private.write(tmp_path / 'generations' / version / 'config.json', {'chat_url': LOCAL, 'embedding_url': LOCAL})
+    result = search_cli(tmp_path, request_body)
+    assert json.loads(result.stdout) == {'error': 'invalid_query'}
+
+
+@pytest.mark.parametrize('request_body', [{'mode': 'bogus'}, {'mode': None}, {'k': 0}, {'k': 21}, {'k': '5'}, {'k': True}])
+def test_search_refuses_a_bad_mode_or_k_as_invalid_query(tmp_path, request_body):
+    version = 'a' * 32
+    private.write(tmp_path / 'active.json', {'version': version})
+    (tmp_path / 'generations' / version).mkdir(parents=True)
+    private.write(tmp_path / 'generations' / version / 'config.json', {'chat_url': LOCAL, 'embedding_url': LOCAL})
+    assert json.loads(search_cli(tmp_path, {'query': 'valid query', **request_body}).stdout) == {'error': 'invalid_query'}
+
+
+def test_search_counts_length_and_weight_after_trimming(tmp_path):
+    version = 'a' * 32
+    private.write(tmp_path / 'active.json', {'version': version})
+    (tmp_path / 'generations' / version).mkdir(parents=True)
+    private.write(tmp_path / 'generations' / version / 'config.json', {'chat_url': LOCAL, 'embedding_url': LOCAL})
+    assert 'error' not in json.loads(search_cli(tmp_path, {'query': ' ' * 9000 + 'abc'}).stdout)
+
+
+def test_search_results_carry_the_current_catalog_title_and_book_id(tmp_path, monkeypatch):
+    settings = private.DEFAULT | {'chat_url': LOCAL, 'embedding_url': LOCAL, 'chat_model': 'chat', 'embedding_model': 'embed', 'dimensions': 4}
+    assert cli(tmp_path, 'settings', settings).returncode == 0
+    uploaded = cli(tmp_path, 'upload', {'filename': 'book.pdf', 'title': 'Built title', 'content': base64.b64encode(synthetic_pdf()).decode()})
+    book_id = json.loads(uploaded.stdout)['books'][0]['id']
+    monkeypatch.setattr(private.context.Models, 'extract', SyntheticModels.extract)
+    monkeypatch.setattr(private.context.Models, 'embed', SyntheticModels.embed)
+
+    async def exercise():
+        await private.build(tmp_path)
+        assert cli(tmp_path, 'edit-book', {'id': book_id, 'title': 'Renamed title'}).returncode == 0
+        found = await private.search(tmp_path, {'query': 'pilot', 'mode': 'naive'})
+        assert found['results']
+        assert {(row['title'], row['book_id']) for row in found['results']} == {('Renamed title', book_id)}
+
+    asyncio.run(exercise())
