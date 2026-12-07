@@ -1410,3 +1410,53 @@ def test_a_generation_built_newest_first_is_reused_by_the_interleaved_order(tmp_
     assert set(ids[len(built):]) == {row["source_id"] for row in drive} | {row["source_id"] for row in newest_first(slack)[graph.BATCH_SIZE:]}
     assert seen["progress"]["processed_count"] == len(built)
     assert result["remaining"] == 0
+
+
+def large_part(provider, number, characters, modified):
+    return {**document(provider, number, modified), "text": "x" * characters}
+
+
+def test_a_batch_of_large_document_parts_stops_at_the_chunk_budget(tmp_path, profile):
+    parts = [large_part("drive", n, 2_000_000, stamp(n)) for n in range(1, 6)]
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "records": parts}, profile, workspace_sources=True)
+    assert seen["records"] == newest_first(parts)[:2]
+    assert (result["indexed"], result["remaining"]) == ([r["source_id"] for r in newest_first(parts)[:2]], 3)
+    assert seen["progress"] == {"processed_count": 0, "batch_total": 2, "retained_count": 0, "total_count": 5}
+
+
+def test_a_single_part_larger_than_the_chunk_budget_is_built_alone(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_CHUNKS", 10, raising=False)
+    big, small = large_part("drive", 1, 1600 * 50, stamp(2)), message(1, stamp(1))
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "records": [small, big]}, profile, workspace_sources=True)
+    assert seen["records"] == [big] and (result["indexed"], result["remaining"]) == ([big["source_id"]], 1)
+
+
+def test_records_left_over_by_the_chunk_budget_keep_their_previous_text_as_retained(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_CHUNKS", 10, raising=False)
+    first, second = large_part("drive", 1, 1600 * 8, stamp(2)), large_part("drive", 2, 1600 * 8, stamp(1))
+    previous = published_generation(tmp_path / "previous", [first, second], profile, principal=graph.WORKSPACE_PRINCIPAL)
+    changed = [{**first, "updated_at": stamp(5), "text": "y" * 1600 * 8}, {**second, "updated_at": stamp(4), "title": "Renamed"}]
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous), "records": changed},
+                                 profile, workspace_sources=True)
+    assert seen["records"] == [changed[0], second]
+    assert (result["indexed"], result["retained"], result["remaining"]) == ([first["source_id"]], [second["source_id"]], 1)
+    assert seen["progress"] == {"processed_count": 0, "batch_total": 1, "retained_count": 1, "total_count": 2}
+
+
+def test_consecutive_batch_records_alternate_sources_and_ties_follow_request_order(tmp_path, profile):
+    slack = [message(n, stamp(1)) for n in range(1, 6)]
+    drive = [document("drive", n, stamp(1)) for n in range(1, 6)]
+    notion = [document("notion", n, stamp(1)) for n in range(1, 6)]
+    seen, _ = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "records": [*slack, *drive, *notion]},
+                            profile, workspace_sources=True)
+    batch = seen["records"]
+    assert [r["source_type"] for r in batch[:3]] == ["slack", "docs", "notion"]
+    assert [r["source_type"] for r in batch[3:6]] == ["slack", "docs", "notion"]
+    assert batch[::3][:5] == slack and batch[1::3][:5] == drive and batch[2::3][:5] == notion
+
+
+def test_split_document_parts_keep_their_order(tmp_path, profile):
+    parts = [{**document("drive", 1, stamp(3)), "source_id": f"drive:doc001:{n}"} for n in (1, 2, 3)]
+    seen, _ = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "records": [*parts, message(1, stamp(1))]},
+                            profile, workspace_sources=True)
+    assert [r["source_id"] for r in seen["records"] if r["source_type"] == "docs"] == [p["source_id"] for p in parts]

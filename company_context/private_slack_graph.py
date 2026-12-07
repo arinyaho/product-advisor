@@ -29,6 +29,7 @@ CHAT_RATE_LIMIT_RETRIES = 2
 MAX_CHAT_RATE_LIMIT_WAIT = 30
 COOLDOWN_RELEASE_SPREAD = 5
 BATCH_SIZE = 100
+BATCH_CHUNKS = 3000
 EXTRACTION_PROFILE = "business"
 RESPONSE_STORE = "extraction-responses.json"
 
@@ -369,6 +370,21 @@ def in_turn(rows):
     return [row for turn in zip_longest(*queues.values()) for row in turn if row is not None]
 
 
+def chunk_estimate(row):
+    """Chunks of a record at context's fixed chunk size; Slack chunking by messages can differ slightly."""
+    return max(1, -(-len(row["text"]) // context.CHUNK_CHARACTERS))
+
+
+def batch_prefix(pending):
+    """The leading records within BATCH_SIZE and BATCH_CHUNKS estimated chunks, at least one."""
+    chunks = 0
+    for count, row in enumerate(pending[:BATCH_SIZE]):
+        chunks += chunk_estimate(row)
+        if count and chunks > BATCH_CHUNKS:
+            return count
+    return min(len(pending), BATCH_SIZE)
+
+
 def plan_batch(records, old_records, people, old_people):
     unchanged, pending = [], []
     for row in records:
@@ -379,7 +395,8 @@ def plan_batch(records, old_records, people, old_people):
             pending.append(row)
     pending = in_turn([row for row in pending if row["source_id"] in old_records]) + in_turn(
         [row for row in pending if row["source_id"] not in old_records])
-    batch, later = pending[:BATCH_SIZE], pending[BATCH_SIZE:]
+    size = batch_prefix(pending)
+    batch, later = pending[:size], pending[size:]
     retained = [old_records[row["source_id"]] for row in later
                 if row["source_id"] in old_records and same_text_and_link(old_records[row["source_id"]], row)
                 and same_names(old_records[row["source_id"]], people, old_people)]
