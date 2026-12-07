@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+from pathlib import Path
 from io import StringIO
 import subprocess
 import sys
@@ -1397,11 +1398,17 @@ def test_a_batch_takes_the_sources_in_turn_each_newest_first_and_changed_records
     assert (len(batch), result["remaining"]) == (graph.BATCH_SIZE, 330 - graph.BATCH_SIZE)
 
 
+EB680CE_PROFILE_ID = "7a383d126fe8381ebf48f915786bea19028fd820092f662e985c6bd66f18fcd6"
+
+
 def test_a_generation_built_newest_first_is_reused_by_the_interleaved_order(tmp_path, profile):
+    """The earlier generation's profile id and index configuration are the literal values eb680ce wrote."""
     slack = [message(n, stamp(n)) for n in range(1, 151)]
     drive = [document("drive", n, stamp(n)) for n in range(1, 6)]
     built = newest_first(slack)[:graph.BATCH_SIZE]
-    previous = published_generation(tmp_path / "previous", built, profile, principal=graph.WORKSPACE_PRINCIPAL)
+    config = json.loads((Path(__file__).parent / "eb680ce_index_config.json").read_text())
+    previous = published_generation(tmp_path / "previous", built, (EB680CE_PROFILE_ID, profile[1]), principal=graph.WORKSPACE_PRINCIPAL,
+                                    config=config)
     seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
                                  "records": [*slack, *drive]}, profile, workspace_sources=True)
     assert seen["previous"] == previous / "index"
@@ -1460,3 +1467,17 @@ def test_split_document_parts_keep_their_order(tmp_path, profile):
     seen, _ = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "records": [*parts, message(1, stamp(1))]},
                             profile, workspace_sources=True)
     assert [r["source_id"] for r in seen["records"] if r["source_type"] == "docs"] == [p["source_id"] for p in parts]
+
+
+def test_a_batch_whose_estimate_equals_the_chunk_budget_is_taken_whole(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_CHUNKS", 10)
+    parts = [large_part("drive", n, 1600 * 5, stamp(n)) for n in (1, 2, 3)]
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "records": parts}, profile, workspace_sources=True)
+    assert seen["records"] == newest_first(parts)[:2] and result["remaining"] == 1
+
+
+def test_a_record_longer_than_whole_chunks_counts_its_partial_chunk(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_CHUNKS", 4)
+    parts = [large_part("drive", n, 1601, stamp(n)) for n in (1, 2, 3)]
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "records": parts}, profile, workspace_sources=True)
+    assert seen["records"] == newest_first(parts)[:2] and result["remaining"] == 1

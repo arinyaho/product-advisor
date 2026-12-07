@@ -371,7 +371,7 @@ def in_turn(rows):
 
 
 def chunk_estimate(row):
-    """Chunks of a record at 1,600 characters each: exact for documents, about twice the real count for Slack records, which chunk by messages at a 3,200-character target."""
+    """Chunks of a record at 1,600 characters each: exact for documents; for Slack records, which chunk by messages at a 3,200-character target, never below the real count and at most about twice it."""
     return max(1, -(-len(row["text"]) // context.CHUNK_CHARACTERS))
 
 
