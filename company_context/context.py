@@ -2,6 +2,8 @@
 
 import asyncio
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import replace
 from datetime import datetime
 import fcntl
 import hashlib
@@ -17,12 +19,12 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
-from lightrag import LightRAG, QueryParam
+from lightrag import LightRAG, QueryParam, operate
 from lightrag.constants import DEFAULT_MAX_ENTITY_TOKENS, DEFAULT_MAX_RELATION_TOKENS, DEFAULT_MAX_TOTAL_TOKENS
 from lightrag.kg.shared_storage import commit_manual_retry_request, get_namespace_data, get_namespace_lock, get_pipeline_ingress
 from lightrag.prompt import PROMPTS
 from lightrag.query_validation import meets_min_rag_query_weight
-from lightrag.utils import EmbeddingFunc, TruncatedResponse, sanitize_text_for_encoding
+from lightrag.utils import EmbeddingFunc, TruncatedResponse, make_relation_chunk_key, sanitize_text_for_encoding
 from lightrag.utils_pipeline import make_custom_chunk_id
 import numpy as np
 import yaml
@@ -1199,6 +1201,57 @@ def native_param(mode, query, **limits):
     return QueryParam(mode=mode, top_k=40, chunk_top_k=CHUNK_TOP_K, ll_keywords=[query] if mode == "mix" else [], hl_keywords=[query] if mode == "mix" else [], enable_rerank=False, **limits)
 
 
+# LightRAG 1.5.7 has no query filter, so these wrap its two retrieval steps: an excluded source's chunks, and every graph record
+# citing one, leave before its budgets rank and cut the rest. EXCLUDED holds the excluded LightRAG chunk IDs and the engine.
+EXCLUDED = ContextVar("excluded", default=None)
+LIGHTRAG_VECTOR_CONTEXT, LIGHTRAG_GRAPH_SEARCH = operate._get_vector_context, operate._perform_kg_search
+
+
+async def vector_context(query, chunks_vdb, query_param, query_embedding=None):
+    if not (excluded := EXCLUDED.get()):
+        return await LIGHTRAG_VECTOR_CONTEXT(query, chunks_vdb, query_param, query_embedding)
+    chunks, _ = excluded
+    limit = query_param.chunk_top_k or query_param.top_k
+    found = await LIGHTRAG_VECTOR_CONTEXT(query, chunks_vdb, replace(query_param, chunk_top_k=limit + len(chunks)), query_embedding)
+    return [row for row in found if row["chunk_id"] not in chunks][:limit]
+
+
+async def graph_search(*args, **kwargs):
+    found = await LIGHTRAG_GRAPH_SEARCH(*args, **kwargs)
+    if excluded := EXCLUDED.get():
+        chunks, rag = excluded
+        found["final_entities"] = await uncited(chunks, rag.entity_chunks, found["final_entities"], lambda row: row["entity_name"])
+        found["final_relations"] = await uncited(chunks, rag.relation_chunks, found["final_relations"],
+                                                 lambda row: make_relation_chunk_key(*(row.get("src_tgt") or (row["src_id"], row["tgt_id"]))))
+    return found
+
+
+async def uncited(chunks, tracking, rows, key):
+    """The records citing none of the chunks; a record keeps at most 200 sources, LightRAG's tracking store holds them all."""
+    tracked = await tracking.get_by_ids([key(row) for row in rows])
+    return [row for row, sources in zip(rows, tracked)
+            if chunks.isdisjoint(row.get("source_id", "").split("<SEP>")) and chunks.isdisjoint((sources or {}).get("chunk_ids", []))]
+
+
+operate._get_vector_context, operate._perform_kg_search = vector_context, graph_search
+
+
+def excluded_chunks(corpus, exclude):
+    """The chunk IDs and the LightRAG chunk IDs of the excluded sources; a source the snapshot does not hold is ignored."""
+    sources = [source for source in dict.fromkeys(exclude) if source in corpus.records]
+    return ({key for source in sources for key in corpus.source_chunks[source]},
+            {key for source in sources for key in corpus.native_document_chunks[corpus.document_ids[source]]})
+
+
+@contextmanager
+def excluding(native, rag):
+    token = EXCLUDED.set((native, rag) if native else None)
+    try:
+        yield
+    finally:
+        EXCLUDED.reset(token)
+
+
 def native_chunks(corpus, raw, mode):
     actual = raw.get("metadata", {}).get("query_mode") or raw.get("metadata", {}).get("mode")
     if actual != mode:
@@ -1210,19 +1263,21 @@ def native_chunks(corpus, raw, mode):
     return list(selected)
 
 
-async def search(corpus, rag, query, mode="mix", k=5):
+async def search(corpus, rag, query, mode="mix", k=5, exclude=()):
     check_search(query, mode, k)
     result = empty_result(corpus, mode)
     if not corpus.records:
         result["retrieval"].update(actual_mode=mode, status="ready")
         result["evidence_status"] = "no_matches"
         return result
+    excluded, native = excluded_chunks(corpus, exclude)
     try:
-        raw = await rag.aquery_data(query, param=native_param(mode, query, max_total_tokens=SEARCH_TOTAL_TOKENS))
+        with excluding(native, rag):
+            raw = await rag.aquery_data(query, param=native_param(mode, query, max_total_tokens=SEARCH_TOTAL_TOKENS))
         ranked = [native_chunks(corpus, raw, mode)]
         names = [mode]
         try:
-            lists = await asyncio.to_thread(keywords.search, corpus.keyword_index, query, corpus.people)
+            lists = await asyncio.to_thread(keywords.search, corpus.keyword_index, query, corpus.people, excluded)
             if not {key for found in lists for key in found} <= corpus.chunks.keys():
                 raise ValueError("The keyword index differs from the authorized snapshot")
             ranked += lists
@@ -1245,7 +1300,7 @@ async def search(corpus, rag, query, mode="mix", k=5):
         return result
 
 
-async def pack_context(corpus, rag, query):
+async def pack_context(corpus, rag, query, exclude=()):
     result = empty_result(corpus, "mix")
     result["context"] = ""
     if not corpus.records:
@@ -1253,8 +1308,9 @@ async def pack_context(corpus, rag, query):
         result["evidence_status"] = "no_matches"
         return result
     try:
-        raw = await rag.aquery_llm(query, param=native_param("mix", query, only_need_context=True, max_entity_tokens=DEFAULT_MAX_ENTITY_TOKENS,
-                                                             max_relation_tokens=DEFAULT_MAX_RELATION_TOKENS, max_total_tokens=DEFAULT_MAX_TOTAL_TOKENS), system_prompt=ANSWER_PROMPT)
+        with excluding(excluded_chunks(corpus, exclude)[1], rag):
+            raw = await rag.aquery_llm(query, param=native_param("mix", query, only_need_context=True, max_entity_tokens=DEFAULT_MAX_ENTITY_TOKENS,
+                                                                 max_relation_tokens=DEFAULT_MAX_RELATION_TOKENS, max_total_tokens=DEFAULT_MAX_TOTAL_TOKENS), system_prompt=ANSWER_PROMPT)
         data = raw.get("data", {})
         # LightRAG reports an empty context as a failure that still carries the empty data lists; a failed query carries none.
         empty = raw.get("metadata", {}).get("failure_reason") == "no_results" or ("chunks" in data and not any(data.values()))

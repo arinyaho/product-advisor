@@ -537,11 +537,18 @@ def check_principal(corpus, workspace_sources):
         raise ValueError("Graph index source scope differs")
 
 
+def excluded_sources(request):
+    exclude = request.get("exclude", [])
+    if not isinstance(exclude, list) or not all(isinstance(source, str) for source in exclude):
+        raise ValueError("Invalid exclude")
+    return exclude
+
+
 async def search(root, request, *, profile=None, workspace_sources=False):
     k = request.get("k", 10)
     async with opened(root, request, profile=profile, k=k) as (_, query, corpus, rag):
         check_principal(corpus, workspace_sources)
-        result = await context.search(corpus, rag, query, "mix", k)
+        result = await context.search(corpus, rag, query, "mix", k, exclude=excluded_sources(request))
         if result["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
         return safe_results(result, corpus, workspace_sources=workspace_sources)
@@ -552,7 +559,7 @@ async def answer(root, request, *, profile=None, workspace_sources=False):
         raise ModelSettingsFailure("answer_model_unset")
     async with opened(root, request, profile=profile, k=1) as (models, question, corpus, rag):
         check_principal(corpus, workspace_sources)
-        packed = await context.pack_context(corpus, rag, question)
+        packed = await context.pack_context(corpus, rag, question, exclude=excluded_sources(request))
         if packed["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
         found, number_by_chunk_id = numbered_results(packed, corpus, workspace_sources=workspace_sources)
