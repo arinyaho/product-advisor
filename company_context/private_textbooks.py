@@ -836,10 +836,8 @@ if __name__ == '__main__':
                 code = "connection_timeout"
             else:
                 code = "connection_failed"
-        elif command == 'search' and isinstance(error, context.InvalidQuery):
-            code = 'invalid_query'
         elif command in ('build', 'search') and isinstance(error, ValueError):
-            code = 'not_ready'
+            code = 'invalid_query' if isinstance(error, context.InvalidQuery) else 'not_ready'
         elif command == 'build':
             code = 'model_or_index_failed'
         else:

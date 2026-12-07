@@ -636,7 +636,6 @@ def test_embedding_backup_spends_from_the_primary_budget(tmp_path):
 
 
 def search_cli(root, request):
-    """Run the search command with the index open stubbed, so only the engine's own query check runs."""
     script = """
 import runpy, sys
 from unittest.mock import AsyncMock, MagicMock
@@ -657,7 +656,15 @@ def test_search_refuses_a_query_the_engine_rejects_as_invalid_query(tmp_path, re
     private.write(tmp_path / 'generations' / version / 'config.json', {'chat_url': LOCAL, 'embedding_url': LOCAL})
     result = search_cli(tmp_path, request_body)
     assert json.loads(result.stdout) == {'error': 'invalid_query'}
-    assert search_cli(tmp_path, {'query': 'valid query', 'mode': 'bogus'}).stdout.strip() == '{"error": "not_ready"}'
+
+
+@pytest.mark.parametrize('request_body', [{'mode': 'bogus'}, {'mode': None}, {'k': 0}, {'k': 21}, {'k': '5'}, {'k': True}])
+def test_search_refuses_a_bad_mode_or_k_as_invalid_query(tmp_path, request_body):
+    version = 'a' * 32
+    private.write(tmp_path / 'active.json', {'version': version})
+    (tmp_path / 'generations' / version).mkdir(parents=True)
+    private.write(tmp_path / 'generations' / version / 'config.json', {'chat_url': LOCAL, 'embedding_url': LOCAL})
+    assert json.loads(search_cli(tmp_path, {'query': 'valid query', **request_body}).stdout) == {'error': 'invalid_query'}
 
 
 def test_search_counts_length_and_weight_after_trimming(tmp_path):

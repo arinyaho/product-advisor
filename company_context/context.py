@@ -1084,7 +1084,7 @@ class InvalidQuery(ValueError):
 
 def check_search(query, mode, k):
     if mode not in ("mix", "naive") or type(k) is not int or not 1 <= k <= 20:
-        raise ValueError(SEARCH_RULE)
+        raise InvalidQuery(SEARCH_RULE)
     try:
         if not isinstance(query, str) or len(query.strip()) > 8000 or not meets_min_rag_query_weight(query):
             raise InvalidQuery(SEARCH_RULE)
