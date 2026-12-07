@@ -12,7 +12,7 @@ import httpx
 import networkx
 import pytest
 
-from company_context import private_slack_graph as graph
+from company_context import context, private_slack_graph as graph
 from company_context.test_native import SyntheticModels
 
 
@@ -44,6 +44,73 @@ def workspace_document(provider):
     return {**row, "source_id": f"{provider}:{identity}", "source_type": "docs" if provider == "drive" else "notion",
             "url": url, "text": f"Synthetic {provider} pilot decision",
             "provider_scope": {"provider": provider, "connection": "connection-1", "resource_id": identity}}
+
+
+UPLOAD_ID = "0123456789abcdef0123456789abcdef"
+
+
+def upload_document():
+    row = workspace_document("notion")
+    return {**row, "source_id": f"upload:{UPLOAD_ID}", "source_type": "upload",
+            "url": f"https://bizmap.example.test/sources/uploads/{UPLOAD_ID}", "text": "Synthetic upload decision",
+            "provider_scope": {"provider": "upload", "connection": "uploads", "resource_id": UPLOAD_ID}}
+
+
+def test_an_upload_is_approved_by_the_same_id_in_its_url_scope_and_source_id():
+    row = upload_document()
+    part = {**row, "source_id": row["source_id"] + ":2"}
+    payload = {"revision": "a" * 64, "records": [row, part]}
+    assert graph.snapshot(payload, workspace_sources=True)["principal"] == graph.WORKSPACE_PRINCIPAL
+    with pytest.raises(ValueError):
+        graph.snapshot(payload)
+    corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [row]}, workspace_sources=True))
+    results = {"graph": [], "results": [{"url": row["url"], "text": "Grounded", "matched": []}]}
+    assert [r["url"] for r in graph.safe_results(results, corpus, workspace_sources=True)["results"]] == [row["url"]]
+
+
+OTHER = "fedcba9876543210fedcba9876543210"
+
+
+@pytest.mark.parametrize("changes", (
+    {"url": f"https://bizmap.example.test/sources/uploads/{OTHER}"},
+    {"url": f"https://bizmap.example.test/sources/uploads/{UPLOAD_ID}?x=1"},
+    {"url": f"https://bizmap.example.test/sources/uploads/{UPLOAD_ID}#a"},
+    {"url": f"https://user@bizmap.example.test/sources/uploads/{UPLOAD_ID}"},
+    {"url": f"http://bizmap.example.test/sources/uploads/{UPLOAD_ID}"},
+    {"url": f"https://./sources/uploads/{UPLOAD_ID}"},
+    {"url": f"https://-/sources/uploads/{UPLOAD_ID}"},
+    {"url": f"https://bizmap-.example.test/sources/uploads/{UPLOAD_ID}"},
+    {"url": f"https://bizmap.example.test:0/sources/uploads/{UPLOAD_ID}"},
+    {"url": f"https://bizmap.example.test:65536/sources/uploads/{UPLOAD_ID}"},
+    {"url": "https://" + ".".join(["a" * 63] * 4) + f"/sources/uploads/{UPLOAD_ID}"},
+    {"url": f"https://bizmap.123/sources/uploads/{UPLOAD_ID}"},
+    {"url": f"https://999.999.999.999/sources/uploads/{UPLOAD_ID}"},
+    {"url": f"https://bizmap.example.test/sources/documents/{UPLOAD_ID}"},
+    {"url": "https://bizmap.example.test/sources/uploads/" + UPLOAD_ID.upper()},
+    {"source_id": f"upload:{OTHER}"},
+    {"source_id": f"upload:{UPLOAD_ID}:0"},
+    {"source_type": "docs"},
+    {"record_kind": "summary"},
+    {"provider_scope": {"provider": "upload", "connection": "other", "resource_id": UPLOAD_ID}},
+    {"provider_scope": {"provider": "upload", "connection": "uploads", "resource_id": OTHER}},
+    {"provider_scope": {"provider": "drive", "connection": "uploads", "resource_id": UPLOAD_ID}},
+    {"provider_scope": None},
+))
+def test_an_upload_with_a_mismatched_identity_is_rejected(changes):
+    with pytest.raises(ValueError):
+        graph.snapshot({"revision": "a" * 64, "records": [upload_document() | changes]}, workspace_sources=True)
+
+
+@pytest.mark.parametrize("origin", ("https://192.168.50.10:8443", "https://[::1]:8443", "https://[2001:db8::1]", "https://bizmap.example.test"))
+def test_an_upload_from_an_ip_or_host_name_origin_is_approved(origin):
+    row = upload_document() | {"url": f"{origin}/sources/uploads/{UPLOAD_ID}"}
+    assert graph.snapshot({"revision": "a" * 64, "records": [row]}, workspace_sources=True)["principal"] == graph.WORKSPACE_PRINCIPAL
+
+
+def test_an_upload_outside_a_workspace_snapshot_is_refused_by_the_corpus():
+    snapshot = {"principal": "company-reader", "records": [upload_document()]}
+    with pytest.raises(ValueError):
+        context.Corpus(snapshot)
 
 
 def test_only_authorized_slack_sources_and_canonical_links():

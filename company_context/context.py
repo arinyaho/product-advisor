@@ -195,7 +195,8 @@ class Corpus:
             for key in ("source_id", "source_type", "url", "title", "text"):
                 if not isinstance(source.get(key), str) or not source[key].strip():
                     raise ValueError(f"Missing source field: {key}")
-            if source["source_type"] not in ("slack", "docs", "jira", "notion", "user_update"):
+            if source["source_type"] not in ("slack", "docs", "jira", "notion", "user_update") and (
+                    source["source_type"] != "upload" or self.principal != "private-workspace-owner"):
                 raise ValueError("Unknown source type")
             if source.get("record_kind") not in ("source", "summary"):
                 raise ValueError("Records are sources or summaries, never verified facts")
@@ -207,7 +208,7 @@ class Corpus:
             validate_slack_source(source)
             if "provider_scope" in source:
                 scope = source["provider_scope"]
-                if not isinstance(scope, dict) or scope.get("provider") not in ("notion", "drive", "jira") or any(not isinstance(scope.get(key), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", scope[key]) for key in ("connection", "resource_id")):
+                if not isinstance(scope, dict) or scope.get("provider") not in ("notion", "drive", "jira", "upload") or any(not isinstance(scope.get(key), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", scope[key]) for key in ("connection", "resource_id")):
                     raise ValueError("Document sources require a validated provider identity")
                 if not isinstance(scope.get("dependencies", []), list) or any(not isinstance(v, str) or not re.fullmatch(r"block:[A-Za-z0-9_-]{1,128}", v) or scope["provider"] != "notion" for v in scope.get("dependencies", [])):
                     raise ValueError("Invalid document dependency identity")
