@@ -789,14 +789,62 @@ def test_a_rotated_embedding_key_reaches_a_built_textbook_and_no_key_is_copied_i
         assert set(sent) == {None}
 
 
-@pytest.mark.parametrize('change', [{'embedding_model': 'other-embed'}, {'dimensions': 5}, {'embedding_url': 'other'}, {'chat_model': 'other-chat'}])
-def test_a_textbook_refuses_search_after_its_model_settings_change(tmp_path, monkeypatch, change):
+TEXTBOOK_SETTINGS = {'chat_model': 'chat', 'embedding_model': 'embed', 'dimensions': 4}
+
+
+def resolve(change, url):
+    """Parametrised cases name an endpoint as 'other'; the fake server's port is known only at run time."""
+    return {field: url.replace('/v1', '/v2') if value == 'other' else value for field, value in change.items()}
+
+
+@pytest.mark.parametrize('change', [{'embedding_model': 'other-embed'}, {'dimensions': 5}, {'embedding_url': 'other'},
+                                    {'embedding_backup_url': 'other'}])
+def test_a_textbook_refuses_search_after_its_embedding_settings_change(tmp_path, monkeypatch, change):
     with embedding_server({None}) as (url, sent):
-        settings = {'chat_url': url, 'embedding_url': url, 'chat_model': 'chat', 'embedding_model': 'embed', 'dimensions': 4}
+        settings = {'chat_url': url, 'embedding_url': url, **TEXTBOOK_SETTINGS}
         build_textbook(tmp_path, monkeypatch, settings)
-        if change.get('embedding_url') == 'other':
-            change = {'embedding_url': url.replace('/v1', '/v2')}
-        assert cli(tmp_path, 'settings', {**settings, **change}).returncode == 0
+        assert cli(tmp_path, 'settings', {**settings, **resolve(change, url)}).returncode == 0
         sent.clear()
         assert json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout) == {'error': 'not_ready'}
         assert sent == []
+
+
+def test_search_ignores_a_key_copy_an_older_generation_holds(tmp_path, monkeypatch):
+    with embedding_server({None}) as (url, sent):
+        settings = {'chat_url': url, 'embedding_url': url, **TEXTBOOK_SETTINGS}
+        build_textbook(tmp_path, monkeypatch, settings)
+        config = tmp_path / 'generations' / json.loads((tmp_path / 'active.json').read_text())['version'] / 'config.json'
+        private.write(config, {**json.loads(config.read_text()), 'embedding_key': 'revoked-copy'})
+        sent.clear()
+        found = json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout)
+        assert found['retrieval']['status'] == 'ready' and found['results']
+        assert set(sent) == {None}
+
+
+@pytest.mark.parametrize('change', [{'chat_model': 'other-chat'}, {'chat_url': 'other'}])
+def test_a_chat_setting_change_leaves_textbook_search_working(tmp_path, monkeypatch, change):
+    # The chat endpoint the generation holds refuses every connection, so a search that sent a chat request could not answer.
+    with embedding_server({None}) as (url, _):
+        settings = {'chat_url': 'http://127.0.0.1:1/v1', 'embedding_url': url, **TEXTBOOK_SETTINGS}
+        build_textbook(tmp_path, monkeypatch, settings)
+        assert cli(tmp_path, 'settings', {**settings, **resolve(change, url)}).returncode == 0
+        found = json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'mix'}).stdout)
+        assert found['retrieval']['status'] == 'ready' and found['results']
+
+
+def test_status_reports_which_textbooks_need_a_rebuild(tmp_path, monkeypatch):
+    with embedding_server({None}) as (url, _):
+        settings = {'chat_url': url, 'embedding_url': url, **TEXTBOOK_SETTINGS}
+        build_textbook(tmp_path, monkeypatch, settings)
+
+        def books():
+            return [(book['indexed'], book['rebuild_required']) for book in json.loads(cli(tmp_path, 'status').stdout)['books']]
+
+        assert books() == [(True, False)]
+        assert cli(tmp_path, 'settings', {**settings, 'chat_model': 'other-chat'}).returncode == 0
+        assert books() == [(True, False)]
+        assert cli(tmp_path, 'settings', {**settings, 'embedding_model': 'other-embed'}).returncode == 0
+        assert books() == [(True, True)]
+        assert cli(tmp_path, 'upload', {'filename': 'second.pdf', 'title': 'Unbuilt',
+                                        'content': base64.b64encode(synthetic_pdf('Unbuilt')).decode()}).returncode == 0
+        assert books() == [(True, True), (False, False)]

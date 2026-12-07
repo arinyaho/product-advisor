@@ -111,6 +111,22 @@ def test_search_worker_times_out_and_discards_private_diagnostics(tmp_path, monk
         assert json.loads(ready['content'][0]['text'])['retrieval']['status'] == 'ready'
 
 
+def test_search_tool_reports_why_the_worker_refused(tmp_path, monkeypatch):
+    token = tmp_path / 'token'
+    token.write_text('x' * 32)
+    token.chmod(0o600)
+    spawn = asyncio.create_subprocess_exec
+
+    async def start(*args, **kwargs):
+        return await spawn(sys.executable, '-c', 'import sys; print(\'{"error": "not_ready"}\'); sys.exit(1)', **kwargs)
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', start)
+    with TestClient(server.create_app(tmp_path, token)) as client:
+        refused = result(rpc(client, 'tools/call', {'name': 'search_book', 'arguments': {'query': 'pricing'}}))['result']
+        assert refused['isError']
+        assert 'rebuild' in refused['content'][0]['text'].lower()
+
+
 @pytest.mark.parametrize('cancel_during_startup', [False, True])
 def test_worker_cleanup_survives_request_cancellation(tmp_path, monkeypatch, cancel_during_startup):
     async def cancel_search():

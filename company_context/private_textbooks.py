@@ -41,6 +41,7 @@ EPUB_EXTRACT_LIMIT = 80 * 1024 * 1024
 OPENROUTER = "https://openrouter.ai/api/v1"
 MODEL_ROLES = ("chat", "embedding", "embedding_backup")
 SEARCH_ROLES = ("embedding", "embedding_backup")
+SEARCH_FIELDS = ("embedding_url", "embedding_model", "dimensions", "embedding_backup_url")
 COMMANDS = ("status", "settings", "upload", "edit-book", "build", "search", "test-connection")
 DEFAULT = {"chat_url": "", "embedding_url": "", "chat_model": "", "embedding_model": "", "dimensions": 0}
 MODEL_FIELDS = (*DEFAULT, "embedding_backup_url")
@@ -113,6 +114,11 @@ def active_membership(root, version):
         return None
 
 
+def rebuild_required(settings, built):
+    """Search sends the keys the settings hold now to the generation's own embedding endpoints, so a key fits only while those endpoints and their model stand."""
+    return any(settings.get(field, "") != built.get(field) for field in SEARCH_FIELDS)
+
+
 def status(root):
     settings = read(root / 'settings.json', defaults())
     public = {k: settings.get(k, DEFAULT[k]) for k in DEFAULT}
@@ -121,9 +127,11 @@ def status(root):
     public.update({kind + "_key_set": bool(settings.get(kind + "_key")) for kind in MODEL_ROLES})
     version = read(root / "active.json", {}).get("version")
     membership = active_membership(root, version) if version is not None else set()
+    stale = bool(membership) and rebuild_required(settings, read(root / "generations" / version / "config.json", {}))
     internal = {"index_records", "index_characters", "epub_index_version", "epub_package_validated"}
     books = [{**{key: value for key, value in book.items() if key not in internal},
-              "indexed": book.get("id") in membership if membership is not None else None}
+              "indexed": book.get("id") in membership if membership is not None else None,
+              "rebuild_required": stale and book.get("id") in membership}
              for book in read(root / "books.json", [])]
     return {
         "books": books, "settings": public,
@@ -632,10 +640,13 @@ async def search(root, request):
         return {'retrieval': {'status': 'not_configured'}, 'results': []}
     generation = root / 'generations' / version
     built = read(generation / 'config.json', {})
-    # The current keys may reach only the endpoints the textbook was built with.
-    config = model_config(read(root / 'settings.json', defaults()), SEARCH_ROLES)
-    if any(config[field] != built.get(field) for field in MODEL_FIELDS):
-        raise ValueError("The model settings differ from the textbook build")
+    settings = read(root / 'settings.json', defaults())
+    if rebuild_required(settings, built):
+        raise ValueError("The embedding settings differ from the textbook build")
+    # Search sends the generation's own model fields, and carries only the keys the settings hold now for the roles it sends,
+    # so a key copy left in a generation built before the no-key rule reaches nothing.
+    keys = {kind + "_key": settings[kind + "_key"] for kind in SEARCH_ROLES if kind + "_key" in settings}
+    config = model_config({field: built.get(field) for field in MODEL_FIELDS} | keys, SEARCH_ROLES)
     titles = {book['id']: book['title'] for book in read(root / 'books.json', [])}
     corpus, rag = await context.open_index(generation / 'index', TextbookModels(config))
     try:

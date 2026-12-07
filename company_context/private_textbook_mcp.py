@@ -18,6 +18,8 @@ from company_context import context
 from company_context.mcp_http import authenticated_http_app
 
 SEARCH_TIMEOUT = 110
+# The worker prints an error code from a fixed vocabulary, so the client can be told why without any private detail reaching it.
+WORKER_REFUSALS = {'not_ready': 'The private textbook index does not fit the current model settings. Rebuild the textbooks, or restore the embedding settings they were built with.'}
 
 
 def token_from_file(path):
@@ -50,7 +52,8 @@ async def search_worker(root, request):
     try:
         stdout, _ = await process.communicate(json.dumps(request).encode())
         if process.returncode:
-            raise ValueError('Search worker failed')
+            code = json.loads(stdout).get('error') if stdout.strip() else None
+            raise ToolError(WORKER_REFUSALS.get(code, 'Private textbook search failed'))
         return json.loads(stdout)
     finally:
         if process.returncode is None:
@@ -82,6 +85,8 @@ def create_app(root, token_file):
             return await asyncio.wait_for(run(), timeout=SEARCH_TIMEOUT)
         except TimeoutError:
             raise ToolError('Private textbook search timed out') from None
+        except ToolError:
+            raise
         except Exception:
             raise ToolError('Private textbook search failed') from None
 
