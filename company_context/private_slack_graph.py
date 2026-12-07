@@ -538,6 +538,7 @@ def check_principal(corpus, workspace_sources):
 
 
 async def search(root, request, *, profile=None, workspace_sources=False):
+    context.check_search(request.get("query"), "mix", request.get("k", 10))
     async with opened(root, request, profile=profile) as (_, query, corpus, rag):
         check_principal(corpus, workspace_sources)
         result = await context.search(corpus, rag, query, "mix", request.get("k", 10))
@@ -549,6 +550,7 @@ async def search(root, request, *, profile=None, workspace_sources=False):
 async def answer(root, request, *, profile=None, workspace_sources=False):
     if profile is None or not profile[1]["answer_model"]:
         raise ModelSettingsFailure("answer_model_unset")
+    context.check_search(request.get("query"), "mix", request.get("k", 10))
     async with opened(root, request, profile=profile) as (models, question, corpus, rag):
         check_principal(corpus, workspace_sources)
         packed = await context.pack_context(corpus, rag, question)
@@ -606,6 +608,9 @@ if __name__ == "__main__":
         sys.exit(1)
     except ModelSettingsFailure as failure:
         print(json.dumps({"error": failure.code}))
+        sys.exit(1)
+    except context.InvalidQuery:
+        print(json.dumps({"error": "invalid_query"}))
         sys.exit(1)
     except Exception:
         print(json.dumps({"error": "slack_graph_failed"}))

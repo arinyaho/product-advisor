@@ -3,15 +3,19 @@
 import asyncio
 import json
 import re
+import subprocess
+import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from company_context import context
+from company_context import private_slack_graph as graph
 from company_context.context import InvalidQuery, build, close_engine, open_index, search
 from company_context.test_context import corpus, record
 from company_context.test_native import SyntheticModels
+from company_context.test_private_slack_graph import record as graph_record
 
 SOURCES = 130
 
@@ -67,19 +71,32 @@ async def sent_request(opened, rag):
     return payload, packed
 
 
+def section(rag, packed, key):
+    lines = re.findall(rf'^\{{"{key}".*$', packed["context"], re.M)
+    return lines, tokens(rag, "\n".join(lines))
+
+
 def test_the_answer_context_holds_entities_relations_and_chunks_within_the_budgets_and_no_more(index, monkeypatch):
-    monkeypatch.setattr(context, "ANSWER_ENTITY_TOKENS", 12)
-    monkeypatch.setattr(context, "ANSWER_RELATION_TOKENS", 12)
+    monkeypatch.setattr(context, "ANSWER_ENTITY_TOKENS", 60)
+    monkeypatch.setattr(context, "ANSWER_RELATION_TOKENS", 60)
     monkeypatch.setattr(context, "ANSWER_TOTAL_TOKENS", 3000)
 
     async def work(opened, rag):
         payload, packed = await sent_request(opened, rag)
-        return payload, packed, tokens(rag, "".join(message["content"] for message in payload["messages"])), \
-            {key: tokens(rag, "\n".join(re.findall(rf'^\{{"{key}".*$', packed["context"], re.M))) for key in ("entity", "entity1")}
-    payload, packed, sent, parts = run_with(index, work)
+        return packed, tokens(rag, "".join(message["content"] for message in payload["messages"])), section(rag, packed, "entity"), section(rag, packed, "entity1")
+    packed, sent, (entities, entity_tokens), (relations, relation_tokens) = run_with(index, work)
     assert 0 < len(packed["results"]) < SOURCES and sent <= 3000
-    assert len(packed["graph"]) == 0 and "Pilot" not in packed["context"].split("Document Chunks")[0]
-    assert parts == {"entity": 0, "entity1": 0}
+    assert entities and relations and entity_tokens <= 60 and relation_tokens <= 60
+
+
+def test_budgets_too_small_for_one_entity_or_relation_leave_them_out(index, monkeypatch):
+    monkeypatch.setattr(context, "ANSWER_ENTITY_TOKENS", 5)
+    monkeypatch.setattr(context, "ANSWER_RELATION_TOKENS", 5)
+
+    async def work(opened, rag):
+        packed = await context.pack_context(opened, rag, "Pilot evaluation")
+        return section(rag, packed, "entity")[0], section(rag, packed, "entity1")[0], packed["graph"]
+    assert run_with(index, work) == ([], [], [])
 
 
 def test_the_default_budgets_fill_the_context_with_more_chunks(index):
@@ -92,20 +109,22 @@ def test_the_default_budgets_fill_the_context_with_more_chunks(index):
     assert (context.ANSWER_ENTITY_TOKENS, context.ANSWER_RELATION_TOKENS, context.ANSWER_TOTAL_TOKENS) == (6000, 8000, 30000)
 
 
-def test_the_graph_search_passes_its_k_and_shows_every_result_it_asked_for():
-    from company_context import private_slack_graph as graph
-    from company_context.test_private_slack_graph import record as graph_record
+def settings_root(path):
+    path.mkdir(mode=0o700)
+    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "answer_model": "vendor/answerer", "chat_key": "fake", "embedding_key": "fake"}
+    graph.private_textbooks.write(path / "settings.json", settings)
+    return settings
 
+
+def test_the_graph_search_passes_its_k_and_shows_every_result_it_asked_for(tmp_path):
     rows = [{"url": graph_record()["url"], "title": "x", "text": f"Passage {n}", "chunk_id": f"c{n}", "matched": []} for n in range(60)]
     opened = SimpleNamespace(records={"slack:1": graph_record()}, chunks=[1], principal=graph.SLACK_PRINCIPAL)
     found = {"retrieval": {"status": "ready"}, "graph": [], "results": rows}
     search_mock = AsyncMock(return_value=found)
-    from unittest.mock import patch
-    import tempfile, pathlib
-    root = pathlib.Path(tempfile.mkdtemp())
-    settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "answer_model": "vendor/answerer", "chat_key": "fake", "embedding_key": "fake"}
-    graph.private_textbooks.write(root / "settings.json", settings)
-    profile = graph.configured_profile(root)
+    settings = settings_root(tmp_path / "settings")
+    profile = graph.configured_profile(tmp_path / "settings")
+    root = tmp_path / "generation"
+    root.mkdir(mode=0o700)
     graph.private_textbooks.write(root / "ready.json", {"profile_id": profile[0]})
     graph.private_textbooks.write(root / "model-config.json", graph.approved_model_fields(settings))
     with patch.object(graph.context, "open_index", AsyncMock(return_value=(opened, SimpleNamespace()))), \
@@ -114,3 +133,50 @@ def test_the_graph_search_passes_its_k_and_shows_every_result_it_asked_for():
         asyncio.run(graph.search(root, {"query": "Pilot evaluation"}, profile=profile))
     assert len(shown["results"]) == 60
     assert [call.args[3:] for call in search_mock.await_args_list] == [("mix", 60), ("mix", 10)]
+
+
+@pytest.mark.parametrize("command", ("search", "answer"))
+@pytest.mark.parametrize("k", (0, 101, "5", True))
+def test_the_graph_command_refuses_a_k_out_of_range_as_invalid_query(tmp_path, command, k):
+    settings_root(tmp_path / "settings")
+    run = subprocess.run([sys.executable, "-B", graph.__file__, "--root", str(tmp_path / "generation"), "--model-settings-root", str(tmp_path / "settings"), command],
+                         input=json.dumps({"query": "valid query", "k": k}), capture_output=True, text=True)
+    assert json.loads(run.stdout) == {"error": "invalid_query"} and run.returncode == 1
+
+
+def test_the_answer_prompt_survives_str_format_unchanged():
+    from string import Formatter
+    assert [field for _, field, _, _ in Formatter().parse(context.ANSWER_PROMPT) if field is not None] == []
+    assert context.ANSWER_PROMPT.format(context_data="", response_type="x", user_prompt="") == context.ANSWER_PROMPT
+
+
+def stub(reply):
+    rag = SimpleNamespace(aquery_llm=AsyncMock(return_value=reply), tokenizer=None)
+    return SimpleNamespace(records={"slack:1": 1}, version="v", by_content={}), rag
+
+
+def test_an_empty_context_is_told_from_a_failed_query_by_its_shape():
+    empty = {"status": "failure", "message": "whatever LightRAG words it", "data": {"entities": [], "relationships": [], "chunks": [], "references": []},
+             "metadata": {"query_mode": "mix"}, "llm_response": {"content": "", "llm_generated": False}}
+    packed = asyncio.run(context.pack_context(*stub(empty), "Pilot evaluation"))
+    assert packed["retrieval"]["status"] == "ready" and packed["results"] == [] and packed["context"] == ""
+    no_results = {"status": "failure", "message": "x", "data": {}, "metadata": {"failure_reason": "no_results", "mode": "mix"}, "llm_response": {"content": "", "llm_generated": False}}
+    assert asyncio.run(context.pack_context(*stub(no_results), "Pilot evaluation"))["retrieval"]["status"] == "ready"
+    failed = {"status": "failure", "message": "Query failed: boom", "data": {}, "metadata": {}, "llm_response": {"content": None, "llm_generated": False}}
+    assert asyncio.run(context.pack_context(*stub(failed), "Pilot evaluation"))["retrieval"]["status"] != "ready"
+
+
+def test_a_full_mix_list_of_100_reaches_search_at_real_chunk_size(tmp_path, monkeypatch):
+    monkeypatch.setattr(context, "CHUNK_CHARACTERS", 3000)
+    korean = "고객과 함께 파일럿 결과를 검토하고 다음 단계를 논의했습니다. "
+    rows = [record(f"long-{n}", text=(f"파일럿 평가 {n}번 회의. " + korean * 100)[:3000]) for n in range(110)]
+    directory = tmp_path / "snapshot"
+    asyncio.run(build(corpus(rows).snapshot, directory, SyntheticModels()))
+
+    async def work(opened, rag):
+        found = await search(opened, rag, "파일럿 평가", "naive", 100)
+        return found, tokens(rag, opened.render(opened.chunks[found["results"][0]["chunk_id"]]))
+    found, one = run_with(directory, work)
+    assert one > 1400
+    assert len(found["results"]) == 100
+    assert max(match["rank"] for row in found["results"] for match in row["matched"] if match["retrieval"] == "naive") == 100

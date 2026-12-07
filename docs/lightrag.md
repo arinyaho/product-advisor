@@ -20,7 +20,7 @@ TL;DR: `search_book` and `retrieve_decision_context` use LightRAG 1.5.7 and an O
 
 Structured decision-context requests use the explicit decision as the graph-search focus. The whole context remains the book-vector query. Plain book questions use the question itself. There is no application-side top-three framework gate and no list of framework names selected before LightRAG searches its graph.
 
-LightRAG uses the candidate ceilings `top_k=40` and `chunk_top_k=100`, then packs candidates within 7,000 context tokens, including ceilings of 2,500 entity tokens and 2,000 relationship tokens. The response's `k` limits returned book pages, not the internal candidate pool.
+LightRAG uses its default candidate ceilings (`top_k=40`, `chunk_top_k=20`), then packs candidates within 7,000 context tokens, including ceilings of 2,500 entity tokens and 2,000 relationship tokens. The response's `k` limits returned book pages, not the internal candidate pool.
 
 Appearing in the graph is not sufficient for a framework recommendation. OpenRouter's `POST /api/v1/rerank` scores the retrieved framework descriptions, with the explicit decision first and the caller-supplied context following it. `RERANK_MODEL` defaults to `cohere/rerank-v3.5`; the adapter reuses `OPENROUTER_API_KEY`. The previous 60/40 cosine weighting and score-drop grouping have been removed.
 
