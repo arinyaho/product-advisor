@@ -26,7 +26,7 @@ def test_graph_connects_original_sources_outside_top_chunks_without_declaring_ov
     rag = SimpleNamespace(aquery_data=AsyncMock(return_value=raw), tokenizer=SimpleNamespace(encode=list), chunk_entity_relation_graph=store)
     result = asyncio.run(search(value, rag, "Which opportunity changed?", k=1))
     assert [{k: v for k, v in r.items() if k != "matched"} for r in result["results"]] == [value.read(first["chunk_id"])]
-    assert result["results"][0]["matched"] == [{"retrieval": "native", "rank": 1}, {"retrieval": "graph", "rank": 1}]
+    assert result["results"][0]["matched"] == [{"retrieval": "mix", "rank": 1}, {"retrieval": "graph", "rank": 1}]
     entity, relation = result["graph"]
     assert entity["name"] == "North" and relation["target"] == "Pilot" and relation["relation_types"] == []
     assert {r["source_id"] for r in entity["sources"]} == {"meeting-1", "meeting-2"}

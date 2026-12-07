@@ -146,9 +146,16 @@ def test_each_result_says_which_retrievals_found_it_and_its_rank_in_each(tmp_pat
     result = asyncio.run(search(value, rag, "Budget", "mix", 5))
     text = keywords.search(value.keyword_index, "Budget", value.people)[0]
     matched = {r["source_id"]: r["matched"] for r in result["results"]}
-    assert matched["graph-only"] == [{"retrieval": "native", "rank": 1}]
-    assert matched["both"] == [{"retrieval": "native", "rank": 2}, {"retrieval": "keyword_text", "rank": text.index(chunk["both"]) + 1}]
+    assert matched["graph-only"] == [{"retrieval": "mix", "rank": 1}]
+    assert matched["both"] == [{"retrieval": "mix", "rank": 2}, {"retrieval": "keyword_text", "rank": text.index(chunk["both"]) + 1}]
     assert matched["keyword-only"] == [{"retrieval": "keyword_text", "rank": text.index(chunk["keyword-only"]) + 1}]
+
+
+def test_the_engine_list_is_named_by_the_mode_it_ran(tmp_path):
+    value = corpus([record("a", text="Budget owner")])
+    value.keyword_index = written(tmp_path, value)
+    result = asyncio.run(search(value, graph_rag(value, list(value.chunks)), "Budget", "naive", 5))
+    assert [m["retrieval"] for m in result["results"][0]["matched"]] == ["naive", "keyword_text"]
 
 
 def test_a_directory_person_list_is_reported_as_keyword_people(tmp_path):

@@ -1366,6 +1366,6 @@ def test_an_index_extracted_under_another_profile_is_not_reused():
 
 def test_search_results_keep_how_each_matched():
     corpus = graph.context.Corpus(graph.snapshot({"revision": "a" * 64, "records": [record()]}))
-    matched = [{"retrieval": "native", "rank": 2}, {"retrieval": "keyword_text", "rank": 1}]
+    matched = [{"retrieval": "mix", "rank": 2}, {"retrieval": "keyword_text", "rank": 1}]
     result = {"graph": [], "results": [{"url": record()["url"], "text": "Original", "matched": matched}]}
     assert graph.safe_results(result, corpus)["results"][0]["matched"] == matched

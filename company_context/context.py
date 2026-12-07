@@ -1094,7 +1094,7 @@ async def search(corpus, rag, query, mode="mix", k=5):
             chunk = corpus.by_content[hit["content"]]
             selected[chunk["chunk_id"]] = chunk
         ranked = [list(selected)]
-        names = ["native"]
+        names = [mode]
         try:
             lists = await asyncio.to_thread(keywords.search, corpus.keyword_index, query, corpus.people)
             if not {key for found in lists for key in found} <= corpus.chunks.keys():
