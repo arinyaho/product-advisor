@@ -1,7 +1,7 @@
 """Private graph index for an already authorized Slack or Workspace snapshot."""
 import argparse
 import asyncio
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
@@ -178,8 +178,8 @@ def profile_id(fields):
     return context.digest({"models": fields, "index": index})
 
 
-# A search embeds the query and never calls the chat model.
 SEARCH_ROLES = ("embedding", "embedding_backup")
+ANSWER_ROLES = ("chat",) + SEARCH_ROLES
 
 
 def configured_profile(settings_root, used=private_textbooks.MODEL_ROLES):
@@ -211,7 +211,10 @@ def configured_profile(settings_root, used=private_textbooks.MODEL_ROLES):
                     raise ModelSettingsFailure()
                 if key:
                     keys[role + "_key"] = key
-        return profile_id(fields), {**fields, **keys}
+        answer = settings.get("answer_model", "")
+        if not isinstance(answer, str) or len(answer) > 512:
+            raise ModelSettingsFailure()
+        return profile_id(fields), {**fields, **keys, "answer_model": answer.strip()}
     except ModelSettingsFailure:
         raise
     except (AttributeError, OSError, TypeError, ValueError):
@@ -466,12 +469,15 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
 def safe_results(result, corpus, *, workspace_sources=False):
     allowed = {row["url"]: row["title"] for row in corpus.records.values()
                if source_is_approved(row, workspace_sources)}
-    graph = []
+    graph, cited = [], {}
     for row in result.get("graph", [])[:20]:
-        sources = [{"url": ref["url"], "title": allowed[ref["url"]]}
-                   for ref in row.get("sources", []) if ref.get("url") in allowed][:10]
+        refs = [ref for ref in row.get("sources", []) if ref.get("url") in allowed][:10]
+        sources = [{"url": ref["url"], "title": allowed[ref["url"]]} for ref in refs]
         if not sources or row.get("kind") not in ("entity", "relationship"):
             continue
+        for ref in refs:
+            if chunk_id := (ref.get("read_source") or {}).get("chunk_id"):
+                cited.setdefault(chunk_id, len(graph) + 1)
         item = {"kind": row["kind"], "description": str(row.get("description", ""))[:4000], "sources": sources}
         if row["kind"] == "entity":
             item["name"] = str(row.get("name", ""))[:500]
@@ -479,12 +485,15 @@ def safe_results(result, corpus, *, workspace_sources=False):
             item.update({"from": str(row.get("source", ""))[:500], "to": str(row.get("target", ""))[:500],
                          "relation_types": row["relation_types"], "directed": row["directed"]})
         graph.append(item)
-    results = [{"url": row["url"], "title": allowed[row["url"]], "text": row["text"][:4000]}
+    results = [{"url": row["url"], "title": allowed[row["url"]], "text": row["text"][:4000],
+                "matched": [match for match in row["matched"] if match["retrieval"] != "graph"]
+                + ([{"retrieval": "graph", "rank": cited[row["chunk_id"]]}] if row.get("chunk_id") in cited else [])}
                for row in result.get("results", [])[:10] if row.get("url") in allowed and isinstance(row.get("text"), str)]
     return {"graph": graph, "results": results}
 
 
-async def search(root, request, *, profile=None, workspace_sources=False):
+@asynccontextmanager
+async def opened(root, request, *, profile, workspace_sources):
     ready_path = root / "ready.json"
     if not ready_path.is_file():
         raise ValueError("Candidate not ready")
@@ -492,7 +501,8 @@ async def search(root, request, *, profile=None, workspace_sources=False):
     if not isinstance(query, str):
         raise ValueError("Invalid query")
     config = frozen_model(root, json.loads(ready_path.read_text()), profile)
-    corpus, rag = await context.open_index(root / "index", ConfiguredModels(config))
+    models = ConfiguredModels(config)
+    corpus, rag = await context.open_index(root / "index", models)
     try:
         principal = WORKSPACE_PRINCIPAL if workspace_sources else SLACK_PRINCIPAL
         if corpus.principal != principal:
@@ -500,9 +510,21 @@ async def search(root, request, *, profile=None, workspace_sources=False):
         result = await context.search(corpus, rag, query, "mix", 10)
         if result["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
-        return safe_results(result, corpus, workspace_sources=workspace_sources)
+        yield models, query, safe_results(result, corpus, workspace_sources=workspace_sources)
     finally:
         await context.close_engine(rag)
+
+
+async def search(root, request, *, profile=None, workspace_sources=False):
+    async with opened(root, request, profile=profile, workspace_sources=workspace_sources) as (_, _, found):
+        return found
+
+
+async def answer(root, request, *, profile=None, workspace_sources=False):
+    if profile is None or not profile[1]["answer_model"]:
+        raise ModelSettingsFailure("answer_model_unset")
+    async with opened(root, request, profile=profile, workspace_sources=workspace_sources) as (models, question, found):
+        return {**await context.write_answer(models, question, found["results"]), **found}
 
 
 def parse_args():
@@ -511,7 +533,7 @@ def parse_args():
     parser.add_argument("--model-settings-root")
     parser.add_argument("--parallelism", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--workspace-sources", action="store_true")
-    parser.add_argument("command", choices=("build", "build-batch", "search", "profile"))
+    parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "profile"))
     return parser.parse_args()
 
 
@@ -529,9 +551,10 @@ def main(args=None):
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
-    if args.command == "search":
-        return asyncio.run(search(root, request, profile=configured_profile(args.model_settings_root, SEARCH_ROLES),
-                                  workspace_sources=args.workspace_sources))
+    if args.command in ("search", "answer"):
+        roles = SEARCH_ROLES if args.command == "search" else ANSWER_ROLES
+        return asyncio.run((search if args.command == "search" else answer)(
+            root, request, profile=configured_profile(args.model_settings_root, roles), workspace_sources=args.workspace_sources))
     operation = build if args.command == "build" else build_batch
     profile = (configured_profile(args.model_settings_root)
                if args.model_settings_root is not None else None)
