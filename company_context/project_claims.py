@@ -15,7 +15,7 @@ from lightrag.utils import TruncatedResponse
 from company_context import context
 
 # A change to how a claim is checked, kept or grouped that the digest's constants do not show needs a new number.
-STAGE_NUMBER = 2
+STAGE_NUMBER = 3
 BATCH_CHUNKS = 3000
 WINDOW_CHARACTERS = 24_000
 MAX_NAMES = 50
@@ -24,15 +24,19 @@ ANNUAL = re.compile(r"[0-9]+\s*차\s*[연년]도|[0-9]+\s*년차|당해\s*[연�
 WHOLE = re.compile(r"(?:총|전체)\s*(?:사업|수행|연구|협약)?\s*기간")
 # A year, then a month after a date separator, or after 년 and before 월 so that "2026년 4개" holds no month.
 YEAR_MONTH = re.compile(r"(?<![0-9])([0-9]{4})\s*(?:[./-]\s*([0-9]{1,2})(?![0-9])|년\s*([0-9]{1,2})\s*월)")
-# A year of four digits, or of two for 2000 onwards as in 27.6.30, then its month and day.
-DATE = re.compile(r"(?<![0-9])([0-9]{4}|[0-9]{2})\s*(?:[./-]\s*([0-9]{1,2})\s*[./-]\s*([0-9]{1,2})|년\s*([0-9]{1,2})\s*월\s*([0-9]{1,2})\s*일)(?![0-9])")
+# A year of four digits, or of two for 2000 onwards as in 27.6.30, then its month and day, not inside a section number such
+# as 1.10.1.1.
+DATE = re.compile(r"(?<![0-9])(?<![0-9]\.)([0-9]{4}|[0-9]{2})\s*(?:[./-]\s*([0-9]{1,2})\s*[./-]\s*([0-9]{1,2})|년\s*([0-9]{1,2})\s*월\s*([0-9]{1,2})\s*일)(?![0-9]|\.[0-9])")
+SECTION = re.compile(r"\s*[절항조장]")  # What follows a section number, so that 10.1.1절 is no date of a two-digit year.
 YEARLESS = re.compile(r"(?<![0-9/])([0-9]{1,2})\s*(?:월\s*([0-9]{1,2})\s*일|/\s*([0-9]{1,2})(?![0-9/]))")
 # The 연차 a quote states: N차년도, N차연도 or N년차, or a calendar year followed by its 연차 in parentheses, as 2027(2차).
 ORDINAL = re.compile(r"(?<![0-9])([0-9]{1,2})\s*(?:차\s*[연년]도|년\s*차)|(?<![0-9])[0-9]{4}\s*년?\s*\(\s*([0-9]{1,2})\s*차")
 NUMERAL = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
 NUMBER = re.compile(rf"(?<![0-9.]){NUMERAL}(?![0-9])")
-# An amount written with its unit: numbers each with 십, 백 or 천 and then 만, 억 or 조, ending in 원, as 15억 3천만원.
-AMOUNT = re.compile(rf"(?<![0-9.,])((?:{NUMERAL}\s*[십백천]?\s*[만억조]\s*)*{NUMERAL}\s*[십백천]?\s*[만억조]?)\s*원")
+UNITED = rf"{NUMERAL}\s*(?:[십백천]\s*[만억조]?|[만억조])"  # A number followed by its units.
+# An amount written with its units: numbers each followed by 십, 백 or 천 and then 만, 억 or 조, or by either, and ending in 원,
+# as 15억 3천만원 or 3천 5백원, or ending in 만, 억 or 조 with no number after it, as 15억 or 5천만.
+AMOUNT = re.compile(rf"(?<![0-9.,])(?:{UNITED}\s*)*{NUMERAL}\s*(?:[십백천]?\s*[만억조]?\s*원|[십백천]?\s*[만억조](?!\s*[0-9]))")
 PART = re.compile(rf"({NUMERAL})\s*([십백천]?)\s*([만억조]?)")
 BARE = re.compile(rf"(?<![0-9.,]){NUMERAL}(?![0-9]|[.,][0-9]|\s*[십백천만억조])")  # A number written without a unit.
 UNIT = re.compile(r"(?<![0-9가-힣])([십백천]?)([만억조]?)\s*원")  # The unit a header such as (단위: 천원) states.
@@ -41,7 +45,8 @@ AMOUNTS = ("total_budget", "org_budget", "annual_budget")
 SECTORS, KINDS = ("public", "private"), ("rnd", "service", "sale")
 ORGANIZATION_ROLES, RESEARCHER_ROLES = ("주관", "공동", "위탁", "수요처"), ("책임", "참여")
 DOCUMENTS = ("change_approval", "agreement_plan", "proposal", "other")  # A later document of the same 사업 first.
-DOCUMENT_TYPES = ("docs", "upload", "notion")  # Sources whose records carry an edit time, not the date their text was written.
+DOCUMENT_TYPES = ("docs", "upload", "notion")  # The sources that have a document kind.
+MESSAGE_TYPES = ("slack", "user_update")  # The sources whose record or message holds when its text was written.
 FENCE = re.compile(r"```[A-Za-z]*")
 MARKS = re.compile(r"[「」『』《》]|\(주\)")  # NFKC has already folded ㈜ and （주） to (주).
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
@@ -61,7 +66,7 @@ Write an amount as a whole number of 원, converting 천원, 만원, 백만원 o
 - annual_budget: one year's budget, one per year (연차), as {"year": N, "start": date or null, "end": date or null, "amount": amount}, only when the quote states the year as N차년도 or N년차, or a calendar year with its 연차 as 2027(2차).
 - deadline: a stated due date, as {"date": date, "what": the report, evaluation or delivery due, as written without the verb}.
 - participant_org: an organization taking part, as {"name": name, "role": "주관", "공동", "위탁" or "수요처"}.
-- researcher: one row of a researcher table (참여연구원), as {"name": name, "org": the organization (소속기관), "role": "책임" for a 연구책임자, 공동연구책임자 or 위탁연구책임자 and "참여" for any other researcher, "rate": the participation rate in percent or null, "start": date or null, "end": date or null}.
+- researcher: one row of a researcher table (참여연구원), as {"name": name, "org": the organization (소속기관) or null, "role": "책임" for a 연구책임자, 공동연구책임자 or 위탁연구책임자 and "참여" for any other researcher, "rate": the participation rate in percent or null, "start": date or null, "end": date or null}.
 - document: what this source is, as {"kind": "proposal", "agreement_plan" (협약서 or 협약 사업계획서), "change_approval" (변경 승인) or "other", "date": the document's date or null}, quoting the sentence with the date, or with the kind when no date is stated.
 Write one JSON object per line and nothing else: {"chunk": N, "project": "<a name from the list, copied exactly>", "attribute": "<one of the above>", "value": <the value>, "quote": "<the sentence or table row that states it, copied exactly from chunk N>", "unit_quote": "<for an amount whose unit the quote does not write, the header or cell text that states it, copied exactly from chunk N, else null>"}.
 If the text states none of these, reply with exactly NONE.
@@ -109,10 +114,10 @@ UNASKED = object()
 
 
 def stage():
-    patterns = (ANNUAL, WHOLE, YEAR_MONTH, DATE, YEARLESS, ORDINAL, NUMBER, AMOUNT, PART, BARE, UNIT, FENCE, MARKS)
+    patterns = (ANNUAL, WHOLE, YEAR_MONTH, DATE, SECTION, YEARLESS, ORDINAL, NUMBER, AMOUNT, PART, BARE, UNIT, FENCE, MARKS)
     return context.digest({"number": STAGE_NUMBER, "prompt": PROMPT, "window": WINDOW_CHARACTERS, "names": MAX_NAMES,
                            "checks": [MIN_QUOTE, *(pattern.pattern for pattern in patterns), SCALES, AMOUNTS, SECTORS, KINDS,
-                                      ORGANIZATION_ROLES, RESEARCHER_ROLES, DOCUMENTS, DOCUMENT_TYPES]})
+                                      ORGANIZATION_ROLES, RESEARCHER_ROLES, DOCUMENTS, MESSAGE_TYPES]})
 
 
 def normal(text):
@@ -329,7 +334,7 @@ def checked(row, source, window, corpus, names) -> Claim | None:
     if (type(chunk) is not int or chunk not in window or project is None or check is None or not isinstance(quote, str)
             or not isinstance(unit_quote, str | None)):
         return None
-    held, quote, unit_quote = normal(corpus.chunks[window[chunk]]["text"]), normal(quote), unit_quote and normal(unit_quote)
+    held, quote, unit_quote = normal(corpus.chunks[window[chunk]]["text"]), normal(quote), normal(unit_quote or "") or None
     if len(quote) < MIN_QUOTE or quote not in held or unit_quote is not None and unit_quote not in held:
         return None
     try:
@@ -346,11 +351,11 @@ class Unstated(Exception):
 class Quote(NamedTuple):
     text: str
     unit: int  # What a number written without a unit is multiplied by: the unit its claim's unit_quote states, else 1.
-    written: date | None  # When the message holding the quote was written; None for a document.
+    written: date | None  # When the message holding the quote was written; None for any other source.
 
 
 def unit(unit_quote):
-    if unit_quote is None:
+    if not unit_quote:
         return 1
     units = {SCALES[small] * SCALES[big] for small, big in UNIT.findall(unit_quote)}
     if len(units) != 1:
@@ -360,7 +365,7 @@ def unit(unit_quote):
 
 def written_on(corpus, source, chunk_id, quote):
     row, chunk = corpus.records[source], corpus.chunks[chunk_id]
-    if row["source_type"] in DOCUMENT_TYPES:
+    if row["source_type"] not in MESSAGE_TYPES:
         return None
     if "messages" in chunk:  # A Slack capture's chunk holds its messages' spans, each with its time.
         held = [message["occurred_at"] for message in chunk["messages"]
@@ -399,11 +404,19 @@ def numbers(quote):
 
 
 def won(expression):
-    """The 원 an amount written in parts states, or None when its parts do not go from larger units to smaller."""
-    parts = [(Decimal(number.replace(",", "")) * SCALES[small], SCALES[big]) for number, small, big in PART.findall(expression)]
-    if [big for _, big in parts] != sorted({big for _, big in parts}, reverse=True):
+    """The 원 an amount states, each 만, 억 or 조 scaling the numbers since the one before, as 3천 5백만원 is 35,000,000;
+    None when the numbers' scales do not fall from left to right."""
+    parts, group = [], []
+    for number, small, big in PART.findall(expression):
+        group.append((Decimal(number.replace(",", "")), SCALES[small]))
+        if big:
+            parts += [(value, scale * SCALES[big]) for value, scale in group]
+            group = []
+    parts += group
+    scales = [scale for _, scale in parts]
+    if scales != sorted(set(scales), reverse=True):
         return None
-    return sum(number * big for number, big in parts)
+    return sum(value * scale for value, scale in parts)
 
 
 def amount(value, quote):
@@ -428,8 +441,9 @@ def ordinal(value, quote):
     return value
 
 
-def day(value, quote):
-    """A date the quote writes with its year, or that a message writes as a month and day, counted from the message's date."""
+def day(value, quote, due=False):
+    """A date the quote writes with its year, or that a message writes as a month and day: the first such day on or after the
+    message's date for a due date, and the last on or before it for any other."""
     try:
         stated = date.fromisoformat(value)
     except (TypeError, ValueError):
@@ -438,16 +452,23 @@ def day(value, quote):
         return stated.isoformat()
     if quote.written is None or (stated.month, stated.day) not in yearless(quote.text):
         raise Unstated
-    for year in range(quote.written.year, quote.written.year + 5):  # Five years hold every month and day, 2월 29일 too.
+    step = 1 if due else -1
+    for year in range(quote.written.year, quote.written.year + 5 * step, step):  # Five years hold every day, 2월 29일 too.
         with suppress(ValueError):
-            if (found := stated.replace(year=year)) >= quote.written:
+            found = stated.replace(year=year)
+            if (found >= quote.written) if due else (found <= quote.written):
                 return found.isoformat()
     raise Unstated
 
 
 def dates(text):
-    return {(int(year) + (2000 if len(year) == 2 else 0), int(month or korean_month), int(number or korean_day))
-            for year, month, number, korean_month, korean_day in DATE.findall(text)}
+    found = set()
+    for match in DATE.finditer(text):
+        year, month, number, korean_month, korean_day = match.groups()
+        if len(year) == 2 and SECTION.match(text, match.end()):
+            continue  # A section number such as 10.1.1절.
+        found.add((int(year) + (2000 if len(year) == 2 else 0), int(month or korean_month), int(number or korean_day)))
+    return found
 
 
 def yearless(text):
@@ -487,9 +508,9 @@ CHECKS = {
     "kind": one_of(*KINDS), "total_budget": amount,
     "org_budget": lambda value, quote: fields(value, quote, name=text, amount=amount),
     "annual_budget": lambda value, quote: fields(value, quote, year=ordinal, amount=amount) | span(value, quote),
-    "deadline": lambda value, quote: fields(value, quote, date=day, what=text),
+    "deadline": lambda value, quote: fields(value, quote, date=lambda value, quote: day(value, quote, due=True), what=text),
     "participant_org": lambda value, quote: fields(value, quote, name=text, role=one_of(*ORGANIZATION_ROLES)),
-    "researcher": lambda value, quote: fields(value, quote, name=text, org=text, role=one_of(*RESEARCHER_ROLES),
+    "researcher": lambda value, quote: fields(value, quote, name=text, org=optional(text), role=one_of(*RESEARCHER_ROLES),
                                               rate=optional(rate)) | span(value, quote),
     "document": lambda value, quote: fields(value, quote, kind=one_of(*DOCUMENTS), date=optional(day)),
 }
@@ -532,7 +553,7 @@ def groups(names, claims, named):
 
 
 # Each attribute's field in a 사업, and the key of its rows; None marks the one value a 사업 has. The first source that states
-# a key gives every row of it, so one document can list a person for several periods, and another source's rows are conflicts.
+# a key gives its rows of it, and another source's rows of it are conflicts.
 SHOWN = {
     "formal_name": ("formal_name", None), "total_period": ("period", None), "alias": ("aliases", key),
     "client": ("client", None), "sector": ("sector", None), "kind": ("kind", None), "total_budget": ("total_budget", None),
@@ -540,8 +561,11 @@ SHOWN = {
     "annual_budget": ("annual_budgets", lambda value: value["year"]),
     "deadline": ("deadlines", lambda value: key(value["what"])),
     "participant_org": ("participant_orgs", lambda value: key(value["name"])),
-    "researcher": ("researchers", lambda value: (key(value["name"]), key(value["org"]))),
+    "researcher": ("researchers", lambda value: (key(value["name"]), key(value["org"]) if value["org"] else None)),
 }
+# The attributes one source can give several rows of a key, as a person's periods or a report due every year; a second value
+# of an organization's budget or role, or of a year's budget, from the same source is a conflict.
+REPEATED = ("researcher", "deadline")
 
 
 def same(value):
@@ -565,9 +589,9 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
 
     found = sorted((Claim(**row) for entry in entries.values() for row in entry["claims"]
                     if row["project"] in held and approved(corpus.records[row["source_id"]])), key=updated, reverse=True)
-    documents = {}  # A source's first document claim, about any of its Projects, ranks its claims about all of them.
+    documents = {}  # A document's first document claim, about any of its Projects, ranks its claims about all of them.
     for claim in found:
-        if claim.attribute == "document":
+        if claim.attribute == "document" and corpus.records[claim.source_id]["source_type"] in DOCUMENT_TYPES:
             documents.setdefault(claim.source_id, claim)
 
     def document(claim, field):
@@ -596,7 +620,7 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
                     continue
                 kept = rows.setdefault(identity(claim.value) if identity else None, [claim])
                 if all(same(claim.value) != same(other.value) for other in kept):
-                    if identity and claim.source_id == kept[0].source_id:
+                    if attribute in REPEATED and claim.source_id == kept[0].source_id:
                         kept.append(claim)
                     else:
                         conflicts.append(shown(claim, attribute=attribute))
