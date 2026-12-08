@@ -248,6 +248,16 @@ def test_a_build_batch_that_does_not_read_claims_keeps_the_previous_generations_
     assert len(sent["claims"]) == 2 and listed(third, models, profile) == listed(first, models, profile)
 
 
+def test_a_build_batch_that_does_not_read_claims_shows_no_quote_from_text_an_edit_removed(tmp_path, profile):
+    models, _ = chat(JOINED)
+    first, _ = build(tmp_path, "generation-1", [DOCUMENT], models, profile)
+    assert listed(first, models, profile)["projects"][0]["period"]["quote"] == PERIOD
+    edited = DOCUMENT | {"text": f"{NAMED} 기간은 비공개로 바꾸었다."}
+    second, _ = build(tmp_path, "generation-2", [edited], models, profile, previous=first, read_claims=False)
+    assert listed(second, models, profile) == {"claim_stage": None, "stage_current": True, "pending_sources": 1,
+                                               "unreadable_sources": 0, "projects": [unstated([FORMAL], edited), unstated([SHORT], edited)]}
+
+
 @pytest.mark.parametrize("value", ("false", 0, None))
 def test_a_read_claims_that_is_not_true_or_false_is_refused_before_any_model_call(tmp_path, profile, value):
     models, sent = chat(JOINED)
