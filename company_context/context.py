@@ -739,8 +739,8 @@ def chat_identity(config):
 
 
 def examples_heading(template):
-    """The fixed text between the template's last other field and its closing examples, or RuntimeError when the examples do
-    not close it, since a key cut before them would then drop that field or keep the examples."""
+    """Examples that do not close the template after fixed text would make a key cut before them drop a later field or keep
+    the examples."""
     before, examples, after = template.partition("{examples}")
     heading = before.rpartition("}")[2]
     if not examples or after.strip() or not heading.strip():
@@ -748,9 +748,8 @@ def examples_heading(template):
     return heading
 
 
-# LightRAG keys a cached extraction by its whole prompt, and the extraction system prompt ends with the few-shot examples after
-# the template's fixed EXAMPLES_HEADING. Keying it by the prompt up to them keeps the stored responses when only the example
-# text changes; the model still reads them.
+# LightRAG keys a cached extraction by its whole prompt. Keying it by the system prompt up to the examples keeps the stored
+# responses when only the example text changes; the model still reads them.
 EXAMPLES_HEADING = examples_heading(PROMPTS["entity_extraction_system_prompt"])
 LIGHTRAG_CACHED_CALL = operate.use_llm_func_with_cache
 
