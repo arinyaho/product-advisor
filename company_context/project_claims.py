@@ -118,7 +118,7 @@ def save(store, read, failed, requested):
         os.replace(partial, store)
 
 
-async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> tuple[dict[str, Entry], dict]:
+async def extract(corpus, rag, models, nodes, store, requested, parallelism, report) -> tuple[dict[str, Entry], dict]:
     current = stage()
     named = await project_names(corpus, rag, nodes)
     basis = {source: {"documents": [corpus.document_ids[source]], "names": names} for source, names in named.items()}
@@ -153,17 +153,18 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> 
         # Extraction keeps the whole lines of a reply still cut off after its retry; here they could lack claims and parse.
         return FAILED if isinstance(reply, TruncatedResponse) else parse(reply)
 
-    asks = [(source, window) for source in chosen for window in windows(corpus, corpus.source_chunks[source])]
-    replies = {}
-    for (source, window), rows in zip(asks, await asyncio.gather(*(ask(*pair) for pair in asks))):
-        replies.setdefault(source, []).append((window, rows))
-    read, failed, dropped, now = {}, {}, 0, datetime.now(timezone.utc).isoformat()
-    for source, answered in replies.items():
+    asks = {source: list(windows(corpus, corpus.source_chunks[source])) for source in chosen}
+    replies, read, failed, dropped = {source: {} for source in chosen}, {}, {}, 0
+
+    def finish(source):
+        nonlocal dropped
+        answered = [(window, replies[source][number]) for number, window in enumerate(asks[source])]
         if any(rows is FAILED for _, rows in answered):
-            failed[source] = {"stage": current, **basis[source], "failed_at": now}
-            continue
+            failed[source] = {"stage": current, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat()}
+            save(store, {}, {source: failed[source]}, requested)
+            return
         if any(rows is UNASKED for _, rows in answered):
-            continue
+            return
         entry = {"stage": current, **basis[source], "status": "read", "claims": []}
         if any(rows is None for _, rows in answered):
             entry["status"] = "unreadable"
@@ -177,12 +178,22 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> 
                     else:
                         dropped += 1
         read[source] = entry
-    save(store, read, failed, requested)
+        save(store, {source: entry}, {}, requested)
+
+    async def answer(source, number):
+        replies[source][number] = await ask(source, asks[source][number])
+        # Nothing between the reply and here yields, so a batch stopped at any call has stored every source answered before it.
+        if len(replies[source]) == len(asks[source]):
+            finish(source)
+        report()
+
+    await asyncio.gather(*(answer(source, number) for source in chosen for number in range(len(asks[source]))))
+    save(store, {}, {}, requested)  # Drops the sources the request no longer holds, also when the stage read none.
     entries |= read
     return {source: entries[source] for source in named if source in entries}, {
         "claims_dropped": dropped,
         "claims_remaining": sum(entries.get(source, {}).get("stage") != current for source in named),
-        "claims_error": (models.failure_code or "local_extraction_failed") if len(read) < len(replies) else None}
+        "claims_error": (models.failure_code or "local_extraction_failed") if len(read) < len(chosen) else None}
 
 
 def windows(corpus, chunk_ids):

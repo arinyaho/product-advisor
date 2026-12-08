@@ -240,7 +240,7 @@ def test_the_claims_store_is_written_through_a_partial_file_the_caller_knows(tmp
                         or replace(source, target))
     models, _ = chat(JOINED)
     build(tmp_path, "generation", [DOCUMENT], models, profile)
-    assert [pair for pair in renamed if pair[1] == graph.CLAIM_STORE] == [(graph.CLAIM_STORE + ".partial", graph.CLAIM_STORE)]
+    assert {pair for pair in renamed if pair[1] == graph.CLAIM_STORE} == {(graph.CLAIM_STORE + ".partial", graph.CLAIM_STORE)}
 
 
 def test_a_source_the_request_no_longer_holds_leaves_the_claims_store(tmp_path, profile):
@@ -386,6 +386,47 @@ def test_a_claim_reply_still_cut_off_after_its_retry_leaves_the_source_unread(tm
     built = json.loads(run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")}))
     assert (built["claims_remaining"], built["claims_error"]) == (0, None)
     assert json.loads(run("projects", "generation-2", {}))["projects"][0]["period"] == shown(DOCUMENT, **WHOLE, quote=PERIOD)
+
+
+def model_calls(path):
+    return json.loads(path.read_text())["model_calls"]
+
+
+def test_progress_counts_claim_calls_after_ready_and_between_sources(tmp_path, monkeypatch, capsys):
+    index, between = tmp_path / "generations" / "generation-1" / "index", []
+
+    def claim(prompt, system):
+        if THREAD["text"] in prompt:
+            between.append((model_calls(index / "ready.json"), model_calls(index / "progress.json")))
+        return answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    run("build-batch", "generation-1", {"revision": "a" * 64, "records": [DOCUMENT, THREAD]})
+    [(ready, after_first)] = between
+    assert ready < after_first < model_calls(index / "progress.json")
+
+
+class Stopped(BaseException):
+    pass
+
+
+def test_a_stopped_build_batch_keeps_the_claims_of_each_source_it_finished(tmp_path, monkeypatch, capsys):
+    asked, stopping = [], [True]
+
+    def claim(prompt, system):
+        asked.append("thread" if THREAD["text"] in prompt else "document")
+        if stopping[0] and asked[-1] == "thread":
+            raise Stopped
+        return answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch, store = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}, tmp_path / "generations" / graph.CLAIM_STORE
+    with pytest.raises(Stopped):
+        run("build-batch", "generation-1", batch)
+    assert store.is_file() and DOCUMENT["source_id"] in json.loads(store.read_text())["entries"]
+    stopping[0] = False
+    reply = json.loads(run("build-batch", "generation-2", batch))
+    assert (reply["claims_remaining"], asked) == (0, ["document", "thread", "thread"])
 
 
 def test_an_unreadable_reply_is_recorded_and_not_asked_again(tmp_path, profile):
