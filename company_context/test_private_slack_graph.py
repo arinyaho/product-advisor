@@ -1457,6 +1457,21 @@ def test_a_batch_that_fails_after_its_extraction_stores_what_a_published_batch_w
     assert stored_responses(tmp_path) == stored and stored_keys(tmp_path) == generation_extractions(published)
 
 
+def test_a_batch_that_undoes_the_edit_of_a_failed_batch_stores_the_responses_of_the_text_it_publishes(tmp_path, profile):
+    MarkerModels.prompts = []
+    original = marker_record(1, "KEPTMARK")
+    first = generation(tmp_path, "generation-1", [original], profile)
+    with patch.object(graph.context, "open_index", side_effect=RuntimeError("synthetic failure")), \
+            pytest.raises(graph.BuildFailure):
+        generation(tmp_path, "generation-2", [original | {"text": "Vendor update EDITMARK"}], profile, previous=first)
+    third = generation(tmp_path, "generation-3", [original], profile, previous=first)
+    generation(tmp_path, "generation-4", [original], profile, previous=third)
+    assert "EDITMARK" not in (tmp_path / "extraction-responses.json").read_text()
+    MarkerModels.prompts.clear()
+    generation(tmp_path, "generation-5", [original], profile)
+    assert extractions() == []
+
+
 @pytest.mark.parametrize("failure", (OSError("synthetic disk full"), ValueError("synthetic disk full"), KeyError("synthetic disk full")))
 def test_a_published_generation_stays_built_when_its_responses_cannot_be_stored(tmp_path, profile, capsys, failure):
     MarkerModels.prompts = []
