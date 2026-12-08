@@ -111,21 +111,30 @@ def test_search_worker_times_out_and_discards_private_diagnostics(tmp_path, monk
         assert json.loads(ready['content'][0]['text'])['retrieval']['status'] == 'ready'
 
 
-def test_search_tool_reports_why_the_worker_refused(tmp_path, monkeypatch):
+@pytest.mark.parametrize('code, remedy', [
+    ('rebuild_required', 'build the textbooks again'),
+    ('key_missing', 'api key'),
+    ('not_ready', 'not been built'),
+    ('operation_failed', 'search failed'),
+])
+def test_search_tool_reports_why_the_worker_refused(tmp_path, monkeypatch, code, remedy):
     token = tmp_path / 'token'
     token.write_text('x' * 32)
     token.chmod(0o600)
     spawn = asyncio.create_subprocess_exec
 
     async def start(*args, **kwargs):
-        return await spawn(sys.executable, '-c', 'import sys; print(\'{"error": "not_ready"}\'); sys.exit(1)', **kwargs)
+        return await spawn(sys.executable, '-c',
+                           f'import sys; print(\'{{"error": "{code}"}}\'); sys.exit(1)', **kwargs)
 
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', start)
     with TestClient(server.create_app(tmp_path, token)) as client:
         refused = result(rpc(client, 'tools/call', {'name': 'search_book', 'arguments': {'query': 'pricing'}}))['result']
         assert refused['isError']
         reason = refused['content'][0]['text'].lower()
-        assert 'embedding settings' in reason and 'key' in reason and 'rebuild' in reason
+        assert remedy in reason
+        # One remedy per code: a refusal never offers the other two.
+        assert sum(other in reason for other in ('build the textbooks again', 'api key', 'not been built')) <= 1
 
 
 @pytest.mark.parametrize('cancel_during_startup', [False, True])

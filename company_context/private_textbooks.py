@@ -41,7 +41,7 @@ EPUB_EXTRACT_LIMIT = 80 * 1024 * 1024
 OPENROUTER = "https://openrouter.ai/api/v1"
 MODEL_ROLES = ("chat", "embedding", "embedding_backup")
 SEARCH_ROLES = ("embedding", "embedding_backup")
-SEARCH_FIELDS = ("embedding_url", "embedding_model", "dimensions", "embedding_backup_url")
+REBUILD_FIELDS = ("embedding_url", "embedding_model", "dimensions")
 COMMANDS = ("status", "settings", "upload", "edit-book", "build", "search", "test-connection")
 DEFAULT = {"chat_url": "", "embedding_url": "", "chat_model": "", "embedding_model": "", "dimensions": 0}
 MODEL_FIELDS = (*DEFAULT, "embedding_backup_url")
@@ -114,9 +114,65 @@ def active_membership(root, version):
         return None
 
 
-def rebuild_required(settings, built):
-    """Search sends the keys the settings hold now to the generation's own embedding endpoints, so a key fits only while those endpoints and their model stand."""
-    return any(settings.get(field, "") != built.get(field) for field in SEARCH_FIELDS)
+class RebuildRequired(ValueError):
+    """The published textbooks cannot serve the current settings or this engine, so the operator must build them again."""
+
+
+class SearchKeyMissing(ValueError):
+    """The primary embedding endpoint is an OpenRouter base and the settings hold no key for it."""
+
+
+def generation_fields(generation):
+    """The model fields a generation recorded, or None when its config.json is missing or damaged."""
+    try:
+        built = read(generation / "config.json", None)
+    except (OSError, ValueError):
+        return None
+    return built if isinstance(built, dict) else None
+
+
+def openable(generation, models):
+    """Whether this engine still writes the index configuration the generation published, so it can open that index."""
+    try:
+        ready = read(generation / "index" / "ready.json", None)
+    except (OSError, ValueError):
+        return False
+    return isinstance(ready, dict) and ready.get("config") == context.index_config(models)
+
+
+def rebuild_required(settings, generation):
+    """The next build changes what this generation answers, or this engine can no longer open it."""
+    built = generation_fields(generation)
+    if built is None or any(settings.get(field, "") != built.get(field) for field in REBUILD_FIELDS):
+        return True
+    try:
+        models = TextbookModels({field: built.get(field) for field in MODEL_FIELDS})
+    except ValueError:
+        return True
+    return not openable(generation, models)
+
+
+def search_config(settings, built):
+    """The generation's own model fields carrying only the keys the current settings hold for the same endpoints.
+
+    A role's key travels only while the settings still name that role's endpoint as the generation recorded it,
+    so a rotated key never reaches a host it was not issued for. A primary that moved needs a rebuild; a backup
+    the settings no longer name, or whose OpenRouter key is gone, is simply left out of the search.
+    """
+    if built is None or not built.get("embedding_url"):
+        raise RebuildRequired("The textbook generation records no embedding endpoint")
+    if settings.get("embedding_url", "") != built["embedding_url"]:
+        raise RebuildRequired("The embedding endpoint differs from the one the textbooks were built with")
+    config = {field: built.get(field) for field in MODEL_FIELDS}
+    config["embedding_key"] = (settings.get("embedding_key") or "").strip()
+    if context.is_openrouter(built["embedding_url"]) and not config["embedding_key"]:
+        raise SearchKeyMissing("The embedding endpoint needs an OpenRouter key the settings no longer hold")
+    backup, backup_key = config.get("embedding_backup_url") or "", (settings.get("embedding_backup_key") or "").strip()
+    if backup != (settings.get("embedding_backup_url") or "") or (context.is_openrouter(backup) and not backup_key):
+        config["embedding_backup_url"] = ""
+    else:
+        config["embedding_backup_key"] = backup_key
+    return model_config(config, ())
 
 
 def status(root):
@@ -127,7 +183,7 @@ def status(root):
     public.update({kind + "_key_set": bool(settings.get(kind + "_key")) for kind in MODEL_ROLES})
     version = read(root / "active.json", {}).get("version")
     membership = active_membership(root, version) if version is not None else set()
-    stale = bool(membership) and rebuild_required(settings, read(root / "generations" / version / "config.json", {}))
+    stale = bool(membership) and rebuild_required(settings, root / "generations" / version)
     internal = {"index_records", "index_characters", "epub_index_version", "epub_package_validated"}
     books = [{**{key: value for key, value in book.items() if key not in internal},
               "indexed": book.get("id") in membership if membership is not None else None,
@@ -639,16 +695,14 @@ async def search(root, request):
     if not isinstance(version, str) or len(version) != 32 or any(c not in '0123456789abcdef' for c in version):
         return {'retrieval': {'status': 'not_configured'}, 'results': []}
     generation = root / 'generations' / version
-    built = read(generation / 'config.json', {})
     settings = read(root / 'settings.json', defaults())
-    if rebuild_required(settings, built):
-        raise ValueError("The embedding settings differ from the textbook build")
-    # Search sends the generation's own model fields, and carries only the keys the settings hold now for the roles it sends,
-    # so a key copy left in a generation built before the no-key rule reaches nothing.
-    keys = {kind + "_key": settings[kind + "_key"] for kind in SEARCH_ROLES if kind + "_key" in settings}
-    config = model_config({field: built.get(field) for field in MODEL_FIELDS} | keys, SEARCH_ROLES)
+    # The generation's own model fields decide what is sent; only the current settings supply a key, so a key copy
+    # left in a generation built before the no-key rule reaches nothing.
+    models = TextbookModels(search_config(settings, generation_fields(generation)))
+    if not openable(generation, models):
+        raise RebuildRequired("This engine can no longer open the published textbook index")
     titles = {book['id']: book['title'] for book in read(root / 'books.json', [])}
-    corpus, rag = await context.open_index(generation / 'index', TextbookModels(config))
+    corpus, rag = await context.open_index(generation / 'index', models)
     try:
         result = await context.search(corpus, rag, request.get('query', ''), request.get('mode', 'mix'), request.get('k', 5))
         return {
@@ -847,7 +901,10 @@ if __name__ == '__main__':
             else:
                 code = "connection_failed"
         elif command in ('build', 'search') and isinstance(error, ValueError):
-            code = 'invalid_query' if isinstance(error, context.InvalidQuery) else 'not_ready'
+            code = ('invalid_query' if isinstance(error, context.InvalidQuery)
+                    else 'rebuild_required' if isinstance(error, RebuildRequired)
+                    else 'key_missing' if isinstance(error, SearchKeyMissing)
+                    else 'not_ready')
         elif command == 'build':
             code = 'model_or_index_failed'
         else:
