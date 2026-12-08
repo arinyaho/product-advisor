@@ -502,6 +502,24 @@ def test_a_stopped_build_batch_keeps_the_claims_of_each_source_it_finished(tmp_p
     assert (reply["claims_remaining"], asked) == (0, ["document", "thread", "thread"])
 
 
+def test_a_build_batch_stopped_during_its_claim_stage_keeps_its_extraction_replies(tmp_path, profile):
+    stopping = [True]
+
+    def reply(window, system_prompt):
+        if stopping[0]:
+            raise Stopped
+        return JOINED(window, system_prompt)
+
+    models, sent = chat(reply)
+    with pytest.raises(Stopped):
+        build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
+    assert sent["extraction"] and sent["claims"]
+    sent["extraction"].clear()
+    stopping[0] = False
+    build(tmp_path, "generation-2", [DOCUMENT, THREAD], models, profile)
+    assert sent["extraction"] == []
+
+
 def test_a_full_disk_while_the_stage_runs_fails_neither_the_batch_nor_its_claims(tmp_path, monkeypatch, capsys):
     opened, replace, full = os.open, os.replace, [True]
 
