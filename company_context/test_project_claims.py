@@ -121,11 +121,21 @@ def test_a_project_whose_sources_state_no_formal_name_or_period_has_them_null(tm
                                             "unreadable_sources": 0, "projects": [unstated([SHORT], THREAD)]}
 
 
+FIRST_YEAR = {"start": "2026-04-01", "end": "2026-12-31"}
+
+
 @pytest.mark.parametrize(("quote", "value", "kept"), (
-    ("1차년도: 2026.04.01 ~ 2026.12.31", {"start": "2026-04-01", "end": "2026-12-31"}, False),
+    ("1차년도: 2026.04.01 ~ 2026.12.31", FIRST_YEAR, False),
+    ("1차연도 사업기간: 2026.04.01 ~ 2026.12.31", FIRST_YEAR, False),
+    ("1차 년도 사업기간: 2026.04.01 ~ 2026.12.31", FIRST_YEAR, False),
+    ("당해 연도 연구기간: 2026.4.1.~2026.12.31.", FIRST_YEAR, False),
+    ("1차년도 사업기간: 2026.04.01 ~ 2026.12.31 (총괄책임자 김가온)", FIRST_YEAR, False),
+    ("1차년도: 2026.04.01 ~ 2026.12.31, 총사업비 5억원", FIRST_YEAR, False),
+    ("2년차 수행기간 2027.01.01 ~ 2027.12.31 전체회의는 분기마다 연다.", {"start": "2027-01-01", "end": "2027-12-31"}, False),
     ("총 사업기간: 2026.04.01 ~ 2028.12.31 (1차년도 2026.04.01 ~ 2026.12.31)", WHOLE, True),
+    ("전체 연구 기간은 2026.04.01 ~ 2028.12.31이며 2년차부터 확대한다.", WHOLE, True),
 ))
-def test_a_first_year_period_is_not_a_total_period(tmp_path, profile, quote, value, kept):
+def test_a_period_of_one_year_is_not_a_total_period(tmp_path, profile, quote, value, kept):
     document = DOCUMENT | {"text": f"{NAMED} {quote}"}
     models, _ = chat(stating((FORMAL, "total_period", value, quote)))
     root, built = build(tmp_path, "generation", [document], models, profile)
@@ -139,6 +149,7 @@ def test_a_first_year_period_is_not_a_total_period(tmp_path, profile, quote, val
     ("사업기간은 2026년 4월부터 2028년 12월까지이다.", True),
     ("사업기간：２０２６．４．１～２０２８．１２．３１", True),
     ("2026년 착수, 4개 기관이 2028년까지 12개 과제를 수행한다.", False),
+    ("2026년 4개 기관이 참여하여 2028년 12개 과제를 완료한다.", False),
 ))
 def test_a_total_period_needs_the_year_and_month_of_each_end_as_a_pair_in_its_quote(tmp_path, profile, quote, kept):
     document = DOCUMENT | {"text": f"{NAMED} {quote}"}

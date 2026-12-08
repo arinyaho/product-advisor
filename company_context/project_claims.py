@@ -15,10 +15,11 @@ BATCH_CHUNKS = 3000
 WINDOW_CHARACTERS = 24_000
 MAX_NAMES = 50
 MIN_QUOTE = 8
-ANNUAL = re.compile(r"[0-9]+\s*(?:차년도|년차)|연차")
-YEAR_MONTH = re.compile(r"(?<![0-9])([0-9]{4})\s*(?:[./-]|년)\s*([0-9]{1,2})(?![0-9])")
+ANNUAL = re.compile(r"[0-9]+\s*차\s*[연년]도|[0-9]+\s*년차|당해\s*[연년]도|연차")
+WHOLE = re.compile(r"(?:총|전체)\s*(?:사업|수행|연구|협약)?\s*기간")
+# A year, then a month after a date separator, or after 년 and before 월 so that "2026년 4개" holds no month.
+YEAR_MONTH = re.compile(r"(?<![0-9])([0-9]{4})\s*(?:[./-]\s*([0-9]{1,2})(?![0-9])|년\s*([0-9]{1,2})\s*월)")
 FENCE = re.compile(r"```[A-Za-z]*")
-WHOLE = ("총", "전체")
 MARKS = re.compile(r"[「」『』《》]|\(주\)")  # Brackets around a name and a company mark, after NFKC folds ㈜ and （주） to (주)
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 PROJECT = "project"  # LightRAG stores entity types in lower case.
@@ -62,7 +63,7 @@ FAILED = object()  # What a window whose model call failed answers.
 def stage():
     """The digest of the stage's rules: a new one reruns the stage over existing generations, never the graph."""
     return context.digest({"number": STAGE_NUMBER, "prompt": PROMPT, "window": WINDOW_CHARACTERS, "names": MAX_NAMES,
-                           "checks": [MIN_QUOTE, ANNUAL.pattern, WHOLE, YEAR_MONTH.pattern, FENCE.pattern]})
+                           "checks": [MIN_QUOTE, ANNUAL.pattern, WHOLE.pattern, YEAR_MONTH.pattern, FENCE.pattern]})
 
 
 def normal(text):
@@ -218,9 +219,9 @@ def period(value, quote):
         start, end = date.fromisoformat(value["start"]), date.fromisoformat(value["end"])
     except (TypeError, KeyError, ValueError):
         return None
-    pairs = {(int(year), int(month)) for year, month in YEAR_MONTH.findall(quote)}
+    pairs = {(int(year), int(dated or written)) for year, dated, written in YEAR_MONTH.findall(quote)}
     stated = {(start.year, start.month), (end.year, end.month)} <= pairs
-    annual = ANNUAL.search(quote) and not any(word in quote for word in WHOLE)
+    annual = ANNUAL.search(quote) and not WHOLE.search(quote)
     return {"start": start.isoformat(), "end": end.isoformat()} if stated and start <= end and not annual else None
 
 

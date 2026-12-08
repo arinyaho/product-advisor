@@ -36,8 +36,8 @@ A claim is kept only when all of these hold. Otherwise the engine drops it and c
 | Quote | After NFKC normalization, which folds full-width characters, and collapsing whitespace, the quote is a substring of the chunk's text and holds at least 8 characters. The claim keeps the quote and its name value in that form. |
 | Project | `project` is one of the names the request listed, compared as Grouping compares names, and the claim keeps the listed name. |
 | Name value | For `formal_name` and `alias`, the value appears in the quote. |
-| Period value | For `total_period`, the start's year and month, and the end's year and month, each appear in the quote as a year followed by that month (`2026.04`, `2026-4`, `2026/04`, `2026년 4월`), and start is not after end. A year and a month standing apart do not count, since a sentence such as "2026년 착수, 4개 기관, 2028년까지 12개 과제" holds every number of a period it does not state. |
-| Annual period | A `total_period` whose quote holds an annual marker (`N차년도`, `N년차`, `연차`) and neither `총` nor `전체` is dropped, since it states one year's period. |
+| Period value | For `total_period`, the start's year and month, and the end's year and month, each appear in the quote as a year followed by that month, after `.`, `-` or `/` (`2026.04`, `2026-4`, `2026/04`) or between `년` and `월` (`2026년 4월`), and start is not after end. A year and a month standing apart do not count, since a sentence such as "2026년 4개 기관이 2028년 12개 과제를 완료한다" holds every number of a period it does not state. |
+| Annual period | A `total_period` whose quote holds an annual marker (`N차년도`, `N차연도`, `N년차`, `당해연도`, `연차`, with spaces allowed inside) and no total-period phrase is dropped, since it states one year's period. A total-period phrase is `총` or `전체`, then optionally `사업`, `수행`, `연구` or `협약`, then `기간`, with spaces allowed between them, so `총괄`, `총사업비` and `전체회의` are not one. |
 
 ## Stage
 
@@ -127,8 +127,8 @@ Source text is untrusted: whoever writes a collected Slack message, document or 
 | A document with the formal name and period and a Slack thread naming the 사업 by its short name, joined by a sentence that states the short name, give one 사업 with both values, their quotes and the alias. | `build-batch` with a fake chat server, then `projects`. |
 | The period on a page that does not name the 사업 is found. | Two-chunk document, period only in the second chunk. |
 | No stated name or period gives `null`. | Source naming a Project without either. |
-| `1차년도` period is dropped. | Fake reply claiming it as a total period. |
-| A period needs each end's year and month as a pair in the quote. | `2026-4` and `2026년 4월` kept; the same numbers standing apart dropped. |
+| A period of one year is dropped, also beside a word that starts with `총` or `전체`, and kept beside a total-period phrase. | Fake replies claiming `1차년도`, `1차 년도`, `당해 연도` and `2년차` periods as total periods. |
+| A period needs each end's year and month as a pair in the quote. | `2026-4` and `2026년 4월` kept; the same numbers standing apart, or as `2026년 4개`, dropped. |
 | A quote not in the chunk, or a project not listed, is dropped. | Fake reply with each. |
 | A project name the reply writes in another Unicode form is the listed one, and a period written in full-width characters is kept. | An NFD entity name, and a full-width period. |
 | An alias joins only Projects its own source names: another source cannot join or rename a 사업 with an alias, and sources that each call their project `본 사업` stay apart. | A second document whose alias matches another document's Project, and three sources with generic aliases. |
