@@ -1513,7 +1513,7 @@ def test_a_build_stopped_mid_insert_leaves_the_store_readable_and_unchanged(tmp_
     assert (tmp_path / "extraction-responses.json").read_bytes() == before
     request = graph.snapshot({"revision": "a" * 64, "records": [kept]})
     with patch.object(graph.context.os, "replace", side_effect=OSError("synthetic stop")), pytest.raises(OSError):
-        graph.context.save_responses(tmp_path / "extraction-responses.json", first / "index", request, None)
+        graph.context.save_responses(tmp_path / "extraction-responses.json", first / "index", request)
     assert (tmp_path / "extraction-responses.json").read_bytes() == before
     assert json.loads(before)
 

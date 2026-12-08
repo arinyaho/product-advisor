@@ -937,11 +937,14 @@ def seed_responses(store, cache, sources):
     return seeded.keys()
 
 
-def save_responses(store, directory, requested_snapshot, previous):
-    """Replace the rows of each source `directory` extracted, or kept without stored rows, with the responses its chunks used; keep other requested sources' rows."""
+def save_responses(store, directory, requested_snapshot):
+    """Replace the rows of each source `directory` holds with the responses its chunks used; keep other requested sources' rows.
+
+    A source kept from the previous generation is refilled too: a batch stores its rows before it is published, so the
+    stored rows of a kept source may belong to text no published generation holds.
+    """
     ready = json.loads((directory / "ready.json").read_text())
     corpus = Corpus(json.loads((directory / "snapshot.json").read_text()), set(ready.get("pipeline_documents", [])))
-    kept = set(Corpus(json.loads((previous / "snapshot.json").read_text())).document_ids.values()) if previous else set()
     workspace = directory / "index" / ready["workspace"]
     cache = json.loads((workspace / "kv_store_llm_response_cache.json").read_text())
     chunks = json.loads((workspace / "kv_store_text_chunks.json").read_text())
@@ -950,10 +953,9 @@ def save_responses(store, directory, requested_snapshot, previous):
         fcntl.flock(lock, fcntl.LOCK_EX)
         rows = {source: row for source, row in read_store(store).items() if source in requested}
         for source, document in corpus.document_ids.items():
-            if document not in kept or not rows.get(source):
-                rows[source] = {key: {field: value for field, value in cache[key].items() if field != "original_prompt"}
-                                for native in corpus.native_document_chunks[document]
-                                for key in chunks[native].get("llm_cache_list", []) if key in cache}
+            rows[source] = {key: {field: value for field, value in cache[key].items() if field != "original_prompt"}
+                            for native in corpus.native_document_chunks[document]
+                            for key in chunks[native].get("llm_cache_list", []) if key in cache}
         partial = store.with_name(store.name + ".partial")
         with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
             json.dump(rows, stream, ensure_ascii=False)

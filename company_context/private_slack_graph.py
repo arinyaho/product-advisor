@@ -507,7 +507,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
                             response_store=root.parent / RESPONSE_STORE, requested_snapshot=request)
         # Stored before the claim stage, so a batch stopped while it reads claims keeps its extraction.
         try:
-            context.save_responses(root.parent / RESPONSE_STORE, index, request, previous)
+            context.save_responses(root.parent / RESPONSE_STORE, index, request)
         except Exception as failure:
             print(f"Extraction responses were not stored: {failure!r}", file=sys.stderr)
         corpus, rag = await context.open_index(index, ConfiguredModels(config))
