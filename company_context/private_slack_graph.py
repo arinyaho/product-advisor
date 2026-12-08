@@ -456,6 +456,8 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             "retained_count": len(retained), "total_count": len(source["records"])}))
         return {**source, "records": unchanged + batch + retained}, previous if reuse else None
 
+    store, requested = root.parent / CLAIM_STORE, {row["source_id"] for row in source["records"]}
+
     async def claim(corpus, rag, models, nodes):
         written = root / "index" / "progress.json"
         # A batch whose records are all unchanged inserts no source, so context.build wrote no progress.
@@ -465,9 +467,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             # models.calls counts a call when it starts; less the calls in flight, it rises as each call is answered.
             private_textbooks.write(written, progress | {"model_calls": models.calls - len(models.active_calls)})
 
-        sources, counts = await project_claims.extract(
-            corpus, rag, models, nodes, root.parent / CLAIM_STORE, {row["source_id"] for row in source["records"]},
-            parallelism, report)
+        sources, counts = await project_claims.extract(corpus, rag, models, nodes, store, requested, parallelism, report)
         private_textbooks.write(root / CLAIMS, {"stage": project_claims.stage(), "sources": sources})
         if counts["claims_error"]:
             record_failure(root, "build-batch",
@@ -475,7 +475,9 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         return {"claim_stage": project_claims.stage(), **counts}
 
     async def skip(*_):
-        """Read no claim, write no claims.json and leave the claims store alone, as `build` does."""
+        """Read no claim and write no claims.json, as `build` does; drop the sources the request no longer holds from the claims store."""
+        if store.exists() or project_claims.journal(store).exists():
+            project_claims.save(store, {}, {}, requested)
         return {"claim_stage": None, "claims_dropped": 0, "claims_remaining": None, "claims_error": None}
 
     try:
