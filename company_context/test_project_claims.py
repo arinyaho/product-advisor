@@ -190,19 +190,14 @@ def test_a_total_period_needs_the_year_and_month_of_each_end_as_a_pair_in_its_qu
     {"attribute": "participant_org", "value": "가온소프트"},
     {"attribute": "researcher",
      "value": {"name": "가온소프트", "org": "가온소프트", "role": "연구원", "rate": None, "start": None, "end": None}},
-    {"attribute": "researcher",
-     "value": {"name": "가온소프트", "org": "가온소프트", "role": "참여", "rate": None, "start": "2026-04-01", "end": None},
-     "quote": f"가온소프트 내부 단가는 공개하지 않는다. {PERIOD}"},
     {"attribute": "deadline", "value": {"date": "2028-12-30", "what": "사업기간"}, "quote": PERIOD},
     {"attribute": "deadline", "value": {"date": "2028-12-31", "what": "최종보고서"}, "quote": PERIOD},
     {"attribute": "document", "value": {"kind": "report", "date": None}},
-    {"attribute": "document", "value": {"kind": "proposal", "date": "2026-04-02"}, "quote": PERIOD},
 ), ids=("quote not in the chunk", "project not listed", "chunk not in the window", "quote under 8 characters",
         "name not in the quote", "period not in the quote", "start after end", "unknown attribute",
         "client not in the quote", "sector outside its values", "kind outside its values", "organization role outside its values",
-        "organization not an object", "researcher role outside its values", "researcher period with one end",
-        "deadline date not in the quote", "deadline subject not in the quote", "document kind outside its values",
-        "document date not in the quote"))
+        "organization not an object", "researcher role outside its values", "deadline date not in the quote",
+        "deadline subject not in the quote", "document kind outside its values"))
 def test_a_claim_that_fails_a_check_is_dropped(tmp_path, profile, claim):
     stated = {"chunk": 1, "project": FORMAL, "attribute": "formal_name", "value": FORMAL, "quote": NAMED} | claim
     models, _ = chat(lambda window, system_prompt: json.dumps(stated, ensure_ascii=False))
@@ -911,15 +906,15 @@ def test_a_plan_with_a_budget_table_in_천원_gives_its_total_each_organizations
 
 @pytest.mark.parametrize(("amount", "unit_quote", "kept"), (
     (900_000_000, THOUSANDS, True),
-    (900_000, None, True),
+    (900_000, None, False),
     (900_000_000, None, False),
     (900_000, THOUSANDS, False),
     (900_000_000, "(단위: 백만원)", False),
     (900_000_000, "기관명", False),
-    (900_000, "", True),
-), ids=("converted by the stated unit", "in 원 without a unit", "converted without a unit", "unconverted beside a unit",
-        "unit not in the chunk", "unit quote without a unit", "an empty unit quote is none"))
-def test_a_table_number_is_converted_only_by_a_unit_its_chunk_states(tmp_path, profile, amount, unit_quote, kept):
+    (900_000, "", False),
+), ids=("converted by the stated unit", "in 원 beside a unit the window states", "converted without a unit",
+        "unconverted beside a unit", "unit not in the window", "unit quote without a unit", "an empty unit quote is none"))
+def test_a_table_number_is_converted_only_by_a_unit_its_window_states(tmp_path, profile, amount, unit_quote, kept):
     models, _ = chat(stating((FORMAL, "org_budget", {"name": "가온소프트", "amount": amount}, GAON, unit_quote)))
     root, built = build(tmp_path, "generation", [PLAN], models, profile)
     assert about(root, models, profile)["org_budgets"] == (
@@ -1031,9 +1026,12 @@ def test_a_thread_states_a_deadline_and_a_document_stating_another_date_gives_th
     assert project["conflicts"] == [shown(thread, attribute="deadline", date="2027-07-15", what="중간보고서", quote=said)]
 
 
+SUBMITTED, WRITTEN = "제안서 제출일: 2026. 7. 15.", "협약 사업계획서 작성일: 2026년 6월 1일"
+
+
 def test_a_proposal_and_an_agreement_plan_giving_one_researcher_two_rates_are_told_apart_by_document_kind_and_date(
         tmp_path, profile):
-    submitted, written = "제출일: 2026. 7. 15.", "작성일: 2026년 6월 1일"
+    submitted, written = SUBMITTED, WRITTEN
     proposed, agreed = LEAD.replace("\t30", "\t40"), LEAD
     proposal = DOCUMENT | {"text": f"{FORMAL} 사업 제안서\n{submitted}\n{proposed}", "updated_at": "2026-12-05T00:00:00+00:00"}
     plan = other_document(f"{FORMAL} 협약 사업계획서\n{written}\n{agreed}")  # Dated and edited before the proposal, yet the later kind.
@@ -1051,7 +1049,7 @@ def test_a_proposal_and_an_agreement_plan_giving_one_researcher_two_rates_are_to
 
 
 def test_of_two_documents_of_one_kind_the_later_dated_gives_the_value(tmp_path, profile):
-    first, second, before, after = "승인일: 2027. 2. 1.", "승인일: 2027. 9. 1.", "총사업비: 1,400,000천원", "총사업비: 1,300,000천원"
+    first, second, before, after = "변경 승인일: 2027. 2. 1.", "변경 승인일: 2027. 9. 1.", "총사업비: 1,400,000천원", "총사업비: 1,300,000천원"
     earlier = DOCUMENT | {"text": f"{FORMAL} 변경 승인\n{first}\n{before}", "updated_at": "2026-12-05T00:00:00+00:00"}
     later = other_document(f"{FORMAL} 변경 승인\n{second}\n{after}")  # Edited before the earlier approval.
     models, _ = chat(stating((FORMAL, "document", {"kind": "change_approval", "date": "2027-02-01"}, first),
@@ -1064,7 +1062,7 @@ def test_of_two_documents_of_one_kind_the_later_dated_gives_the_value(tmp_path, 
 
 
 def test_a_documents_kind_outranks_a_more_formal_source_type(tmp_path, profile):
-    agreed, proposed, signed, submitted = "총사업비: 1,300,000천원", "총사업비: 1,500,000천원", "협약일: 2026. 6. 1.", "제출일: 2026. 7. 15."
+    agreed, proposed, signed, submitted = "총사업비: 1,300,000천원", "총사업비: 1,500,000천원", "협약일: 2026. 6. 1.", SUBMITTED
     agreement = workspace_document("notion") | {"title": "협약서", "text": f"{FORMAL} 협약서\n{signed}\n{agreed}"}
     proposal = DOCUMENT | {"text": f"{FORMAL} 사업 제안서\n{submitted}\n{proposed}"}  # A later Drive file outranks Notion by type.
     models, _ = chat(stating((FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, signed),
@@ -1077,7 +1075,7 @@ def test_a_documents_kind_outranks_a_more_formal_source_type(tmp_path, profile):
 
 
 def test_a_documents_kind_ranks_its_claims_about_every_project_it_names(tmp_path, profile):
-    beta, written, submitted = "베타 데이터 사업", "작성일: 2026년 6월 1일", "제출일: 2026. 7. 15."
+    beta, written, submitted = "베타 데이터 사업", WRITTEN, SUBMITTED
     agreed, proposed = "베타 데이터 사업 총사업비: 1,300,000천원", "베타 데이터 사업 총사업비: 1,500,000천원"
     plan = other_document(f"{FORMAL} 협약 사업계획서\n{written}\n{agreed}")
     proposal = DOCUMENT | {"text": f"{beta} 사업 제안서\n{submitted}\n{proposed}", "updated_at": "2026-12-05T00:00:00+00:00"}
@@ -1093,7 +1091,7 @@ def test_a_documents_kind_ranks_its_claims_about_every_project_it_names(tmp_path
 
 
 def test_the_highest_ranked_source_keeps_all_its_rows_of_a_key_and_lower_sources_rows_of_it_are_conflicts(tmp_path, profile):
-    submitted, written = "제출일: 2026. 7. 15.", "작성일: 2026년 6월 1일"
+    submitted, written = SUBMITTED, WRITTEN
     proposed = "1\t김가온\t가온소프트\t연구책임자\t2026-04-01~2028-12-31\t40"
     agreed = ("1\t김가온\t가온소프트\t연구책임자\t2026-04-01~2026-12-31\t30",
               "2\t김가온\t가온소프트\t연구책임자\t2027-01-01~2028-12-31\t20",
@@ -1153,7 +1151,7 @@ def test_a_researcher_table_without_an_organization_column_gives_one_researcher_
 
 
 def test_a_message_that_reads_as_a_change_approval_ranks_below_a_document(tmp_path, profile):
-    submitted, proposed = "제출일: 2026. 7. 15.", "총사업비: 1,500,000천원"
+    submitted, proposed = SUBMITTED, "총사업비: 1,500,000천원"
     approved, changed = "변경 승인이 2027년 2월 1일 났습니다.", "총사업비는 13억원으로 바뀝니다."
     proposal = DOCUMENT | {"text": f"{NAMED}\n{submitted}\n{proposed}"}
     thread = THREAD | {"text": f"{SHORT} {approved} {changed}"}
@@ -1301,3 +1299,216 @@ def test_a_chunk_whose_own_reply_passes_the_output_limit_leaves_its_source_unrea
     root, built = build(tmp_path, "generation", [document], models, profile)
     assert (built["claims_remaining"], built["claims_error"]) == (1, "local_extraction_failed")
     assert about(root, models, profile)["researchers"] == []
+
+
+def kept(attribute, value, quote, unit_quote=None, window=()):
+    """The value claims.checked keeps from a document's reply row whose quote, after its unit_quote, is in the window's
+    first chunk, beside the other chunks of window; None when it drops the row."""
+    texts = [" ".join(filter(None, (FORMAL, unit_quote, quote))), *window]
+    corpus = SimpleNamespace(chunks={f"chunk-{number}": {"text": text} for number, text in enumerate(texts, 1)},
+                             records={"source": {"source_type": "docs", "occurred_at": None, "updated_at": None}})
+    row = {"chunk": 1, "project": FORMAL, "attribute": attribute, "value": value, "quote": quote, "unit_quote": unit_quote}
+    claim = claims.checked(row, "source", {number: f"chunk-{number}" for number in range(1, len(texts) + 1)}, corpus,
+                           {claims.key(FORMAL): FORMAL})
+    return claim and claim.value
+
+
+@pytest.mark.parametrize(("quote", "value", "unit_quote", "stated"), (
+    ("총사업비(천원) 1,500,000", 1_500_000_000, None, 1_500_000_000),
+    ("총사업비(천원) 1,500,000", 1_500_000, None, None),
+    ("총 연구개발비 1,500,000(천원)", 1_500_000, None, None),
+    ("총사업비 1,500,000 (단위: 천원)", 1_500_000_000, None, 1_500_000_000),
+    ("총사업비 1,500 (백만원)", 1_500, None, None),
+    ("금액(천원) 1,500,000 금액(백만원) 1,500", 1_500_000_000, None, None),
+    ("가온소프트 900,000 조민서", 900_000_000, THOUSANDS, 900_000_000),
+    ("한빛대학교 300,000 천안캠퍼스", 300_000_000, THOUSANDS, 300_000_000),
+    ("가온소프트 900,000 백업센터 구축", 900_000_000, THOUSANDS, 900_000_000),
+    ("총 연구개발비 1,500,000 1,350,000 조정", 1_350_000_000, THOUSANDS, 1_350_000_000),
+    ("계약금액 USD 1,200,000", 1_200_000, None, None),
+    ("계약금액 $1,200,000", 1_200_000, None, None),
+    ("계약금액 1,200,000달러", 1_200_000, None, None),
+    ("계약금액 120만 엔", 1_200_000, None, None),
+    ("총사업비: 1,500,000", 1_500_000, "", 1_500_000),
+), ids=("a header in the quote converts", "a header in the quote is not 원", "a parenthesized unit is not 원",
+        "a 단위 note in the quote converts", "a unit of 백만원 is not 원", "two units", "a name starting with 조",
+        "a word starting with 천", "a word starting with 백", "a word starting with 조 after two numbers", "USD", "$", "달러",
+        "엔", "an empty unit quote is none"))
+def test_a_number_takes_the_one_unit_its_quote_writes_and_another_currency_is_no_amount(quote, value, unit_quote, stated):
+    assert kept("total_budget", value, quote, unit_quote) == stated
+
+
+THOUSANDS_HEADER, GAON_ROW = "기관명\t연구개발비", "가온소프트\t900,000"
+
+
+def crossing():
+    """A budget table whose unit header ends the first 1,600-character chunk and whose rows start the second."""
+    head = f"{NAMED}\n기관별 연구개발비 {THOUSANDS}\n{THOUSANDS_HEADER}\n"
+    lead = ("사업 개요를 적는다. " * 200)[:graph.context.CHUNK_CHARACTERS - len(head)]
+    document = DOCUMENT | {"text": f"{lead}{head}{GAON_ROW}\n나래랩\t600,000"}
+    assert document["text"].index(GAON_ROW) == graph.context.CHUNK_CHARACTERS
+    return document
+
+
+@pytest.mark.parametrize(("amount", "unit_quote", "amounts"), (
+    (900_000_000, THOUSANDS, [900_000_000]),
+    (900_000, None, []),
+), ids=("converted by a header in the chunk before", "not in 원 below a header in the chunk before"))
+def test_a_row_takes_the_unit_a_header_in_another_chunk_of_its_window_states(tmp_path, profile, amount, unit_quote, amounts):
+    models, _ = chat(stating((FORMAL, "org_budget", {"name": "가온소프트", "amount": amount}, GAON_ROW,
+                              *((unit_quote,) if unit_quote else ()))))
+    root, _ = build(tmp_path, "generation", [crossing()], models, profile)
+    assert [row["amount"] for row in about(root, models, profile)["org_budgets"]] == amounts
+
+
+@pytest.mark.parametrize(("quote", "year", "amount"), (
+    ("구분 1차년도 2차년도 3차년도 합계 연구개발비 500,000 600,000 700,000 1,800,000", 1, 700_000_000),
+    ("구분 1차년도 2차년도 3차년도 합계 연구개발비 500,000 600,000 700,000 1,800,000", 1, 500_000_000),
+    ("2027(2차) 600,000 (2026 대비 증액)", 2, 600_000_000),
+), ids=("another year's cell", "its own cell", "two calendar years"))
+def test_a_years_budget_whose_quote_holds_several_years_is_dropped(quote, year, amount):
+    assert kept("annual_budget", {"year": year, "start": None, "end": None, "amount": amount}, quote, THOUSANDS) is None
+
+
+PERSON = {"name": "김가온", "org": "가온소프트", "role": "책임", "rate": 30}
+
+
+@pytest.mark.parametrize(("attribute", "value", "quote"), (
+    ("researcher", PERSON | WHOLE, "1 김가온 가온소프트 연구책임자 26.04.01~28.12.31 30"),
+    ("researcher", PERSON | WHOLE, "1 김가온 가온소프트 연구책임자 '26.4.1~'28.12.31 30"),
+    ("researcher", PERSON | FIRST_YEAR, "1 김가온 가온소프트 연구책임자 2026.04.01~12.31 30"),
+    ("annual_budget", {"year": 1, **FIRST_YEAR, "amount": 500_000_000}, "1차년도 2026. 4. 1. ~ 12. 31. 500,000천원"),
+    ("total_period", WHOLE, "사업기간: '26.4.1 ~ '28.12.31"),
+), ids=("two digits of each year", "two digits after an apostrophe", "an end in the start's year",
+        "an end in the start's year with spaces", "a total period of two digits"))
+def test_a_period_may_write_two_digits_of_the_year_and_its_end_in_the_starts_year(attribute, value, quote):
+    assert kept(attribute, value, quote) == value
+
+
+@pytest.mark.parametrize(("attribute", "value", "quote", "stated"), (
+    ("researcher", {"name": "이나래", "org": "가온소프트", "role": "참여", "rate": 50, "start": None, "end": None},
+     "2 이나래 참여연구원 50", {"org": None}),
+    ("researcher", {"name": "이나래", "org": "", "role": "참여", "rate": 50, "start": None, "end": None},
+     "2 이나래 참여연구원 50", {"org": None}),
+    ("researcher", {"name": "이나래", "org": None, "role": "참여", "rate": 50, "start": "", "end": ""},
+     "2 이나래 참여연구원 50", {"start": None, "end": None}),
+    ("researcher", {"name": "이나래", "org": None, "role": "참여", "rate": 50, "start": "2026-04-01", "end": None},
+     "2 이나래 참여연구원 2026.04.01~ 50", {"start": None}),
+    ("researcher", {"name": "이나래", "org": None, "role": "참여", "rate": "", "start": None, "end": None},
+     "2 이나래 참여연구원 50", {"rate": None}),
+    ("annual_budget", {"year": 1, **FIRST_YEAR, "amount": 500_000}, "1차년도 사업비 500,000원", {"start": None, "end": None}),
+    ("document", {"kind": "agreement_plan", "date": "2026-09-01"}, "협약 사업계획서 2026. 9. 가온소프트", {"date": None}),
+    ("document", {"kind": "agreement_plan", "date": ""}, "협약 사업계획서 가온소프트", {"date": None}),
+    ("document", {"kind": "change_approval", "date": "2026-07-15"}, SUBMITTED, {"kind": "other"}),
+    ("document", {"kind": "proposal", "date": None}, "가온소프트 내부 단가는 공개하지 않는다.", {"kind": "other"}),
+), ids=("an organization the row does not write", "an empty organization", "an empty period", "a period with one end",
+        "an empty rate", "a year's period the row does not write", "a date without its day", "an empty date",
+        "a kind the quote does not name", "a kind without its word"))
+def test_an_optional_field_its_quote_does_not_state_is_dropped_and_the_claim_kept(attribute, value, quote, stated):
+    assert kept(attribute, value, quote) == value | stated
+
+
+@pytest.mark.parametrize("claimed", (30, 0.3))
+def test_a_rate_written_as_a_fraction_is_kept_as_its_percentage(claimed):
+    value = PERSON | {"rate": claimed, "start": None, "end": None}
+    assert kept("researcher", value, "1 김가온 가온소프트 연구책임자 0.30") == value | {"rate": 30}
+
+
+@pytest.mark.parametrize("quote", (
+    "총 연구개발기간: 2026.04.01 ~ 2028.12.31 (1차년도: 2026.04.01 ~ 2026.12.31)",
+    "총 과제기간: 2026.04.01 ~ 2028.12.31 (1차년도: 2026.04.01 ~ 2026.12.31)",
+    "총 사업 수행기간: 2026.04.01 ~ 2028.12.31 (1차년도: 2026.04.01 ~ 2026.12.31)",
+    "전체 연구개발기간은 2026.04.01 ~ 2028.12.31이며 2년차부터 확대한다.",
+    "연구개발기간: 2026.04.01 ~ 2028.12.31 (연차별 협약 체결)",
+))
+def test_a_total_period_is_kept_beside_a_years_after_any_total_period_phrase_or_beside_연차별(quote):
+    assert kept("total_period", WHOLE, quote) == WHOLE
+
+
+def test_a_line_separator_inside_a_quote_leaves_the_reply_readable(tmp_path, profile):
+    quote = f"{FORMAL} (이하 {SHORT})은 가온소프트가 주관한다."
+    document = DOCUMENT | {"text": quote}
+    models, _ = chat(stating((FORMAL, "formal_name", FORMAL, quote)))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    assert listed(root, models, profile)["unreadable_sources"] == 0
+    assert about(root, models, profile)["formal_name"] == shown(document, value=FORMAL, quote=flat(quote))
+
+
+def test_a_researcher_the_later_document_lists_otherwise_or_not_at_all_is_a_conflict(tmp_path, profile):
+    proposed, left, agreed = "1\t김가온\t가온소프트\t연구책임자\t40", "2\t이나래\t가온소프트\t참여연구원\t50", "1\t김가온\t연구책임자\t30"
+    proposal = DOCUMENT | {"text": f"{FORMAL} 사업 제안서\n{SUBMITTED}\n{proposed}\n{left}"}
+    plan = other_document(f"{FORMAL} 협약 사업계획서\n{WRITTEN}\n투입인력\n{agreed}")
+    lead = {"name": "김가온", "role": "책임", "start": None, "end": None}
+    member = {"name": "이나래", "org": "가온소프트", "role": "참여", "rate": 50, "start": None, "end": None}
+    models, _ = chat(stating((FORMAL, "document", {"kind": "proposal", "date": "2026-07-15"}, SUBMITTED),
+                             (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, WRITTEN),
+                             (FORMAL, "researcher", lead | {"org": "가온소프트", "rate": 40}, proposed),
+                             (FORMAL, "researcher", member, left), (FORMAL, "researcher", lead | {"org": None, "rate": 30}, agreed)))
+    root, built = build(tmp_path, "generation", [proposal, plan], models, profile)
+    project = about(root, models, profile)
+    assert built["claims_dropped"] == 0
+    assert project["researchers"] == [shown(plan, **lead, org=None, rate=30, quote=flat(agreed))]
+    assert project["conflicts"] == [shown(proposal, attribute="researcher", **lead, org="가온소프트", rate=40, quote=flat(proposed)),
+                                    shown(proposal, attribute="researcher", **member, quote=flat(left))]
+
+
+def test_a_deadline_a_thread_words_otherwise_is_a_conflict_with_the_documents(tmp_path, profile):
+    due, said = "최종보고서 제출 기한: 2027.07.15", "최종보고서는 2027년 6월 30일까지 내기로 했습니다."
+    document, thread = DOCUMENT | {"text": f"{NAMED} {due}"}, THREAD | {"text": f"{SHORT} {said}"}
+    models, _ = chat(stating(*JOINED_CLAIMS, (FORMAL, "deadline", {"date": "2027-07-15", "what": "최종보고서 제출"}, due),
+                             (SHORT, "deadline", {"date": "2027-06-30", "what": "최종보고서"}, said)))
+    root, _ = build(tmp_path, "generation", [thread, document], models, profile)
+    project = about(root, models, profile)
+    assert project["deadlines"] == [shown(document, date="2027-07-15", what="최종보고서 제출", quote=due)]
+    assert project["conflicts"] == [shown(thread, attribute="deadline", date="2027-06-30", what="최종보고서", quote=said)]
+
+
+@pytest.mark.parametrize(("proposed", "conflicts"), ((900_000, 1), (750_000, 0)), ids=("another amount", "the same amount"))
+def test_an_organization_written_주식회사_and_주_is_one_organization(tmp_path, profile, proposed, conflicts):
+    before, after = f"주식회사 가온소프트 연구개발비 {proposed:,}천원", "(주)가온소프트 연구개발비 750,000천원"
+    proposal = DOCUMENT | {"text": f"{FORMAL} 사업 제안서\n{SUBMITTED}\n{before}"}
+    plan = other_document(f"{FORMAL} 협약 사업계획서\n{WRITTEN}\n{after}")
+    models, _ = chat(stating((FORMAL, "document", {"kind": "proposal", "date": "2026-07-15"}, SUBMITTED),
+                             (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, WRITTEN),
+                             (FORMAL, "org_budget", {"name": "주식회사 가온소프트", "amount": proposed * 1000}, before),
+                             (FORMAL, "org_budget", {"name": "(주)가온소프트", "amount": 750_000_000}, after)))
+    root, _ = build(tmp_path, "generation", [proposal, plan], models, profile)
+    project = about(root, models, profile)
+    assert [row["amount"] for row in project["org_budgets"]] == [750_000_000]
+    assert [row["amount"] for row in project["conflicts"]] == [proposed * 1000] * conflicts
+
+
+def test_an_agreement_plan_whose_cover_writes_only_its_month_still_outranks_the_proposal(tmp_path, profile):
+    cover, proposed, agreed = "협약 사업계획서 2026. 9. 가온소프트", "총사업비: 1,500,000천원", "총사업비: 1,300,000천원"
+    proposal = DOCUMENT | {"text": f"{FORMAL} 사업 제안서\n{SUBMITTED}\n{proposed}"}
+    plan = other_document(f"{FORMAL}\n{cover}\n{agreed}")
+    models, _ = chat(stating((FORMAL, "document", {"kind": "proposal", "date": "2026-07-15"}, SUBMITTED),
+                             (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-09-01"}, cover),
+                             (FORMAL, "total_budget", 1_500_000_000, proposed), (FORMAL, "total_budget", 1_300_000_000, agreed)))
+    root, built = build(tmp_path, "generation", [proposal, plan], models, profile)
+    project = about(root, models, profile)
+    assert (project["total_budget"]["value"], built["claims_dropped"]) == (1_300_000_000, 0)
+    assert source(plan, {"kind": "agreement_plan", "date": None, "quote": cover}) in project["sources"]
+
+
+def test_one_sources_row_of_a_researcher_without_an_organization_joins_the_one_row_of_that_name_with_one(tmp_path, profile):
+    summary = ("연구책임자 홍가온 참여율 30", "참여연구원 정나래 참여율 40", "참여연구원 박다솜 참여율 20")
+    full = ("1\t홍가온\t한빛대학교 산학협력단\t교수\t연구책임자", "2\t정나래\t가온소프트\t선임연구원\t참여연구원\t50",
+            "3\t박다솜\t가온소프트\t연구원\t참여연구원\t10", "4\t박다솜\t나래랩\t연구원\t참여연구원\t10")
+    document = DOCUMENT | {"text": "\n".join([NAMED, "요약", *summary, "참여연구원", *full])}
+    unstated_period = {"start": None, "end": None}
+    briefly = [{"name": "홍가온", "org": None, "role": "책임", "rate": 30}, {"name": "정나래", "org": None, "role": "참여", "rate": 40},
+               {"name": "박다솜", "org": None, "role": "참여", "rate": 20}]
+    listed_people = [{"name": "홍가온", "org": "한빛대학교 산학협력단", "role": "책임", "rate": None},
+                     {"name": "정나래", "org": "가온소프트", "role": "참여", "rate": 50},
+                     {"name": "박다솜", "org": "가온소프트", "role": "참여", "rate": 10},
+                     {"name": "박다솜", "org": "나래랩", "role": "참여", "rate": 10}]
+    models, _ = chat(stating(*((FORMAL, "researcher", person | unstated_period, row)
+                               for person, row in zip(briefly + listed_people, summary + full))))
+    root, built = build(tmp_path, "generation", [document], models, profile)
+    project = about(root, models, profile)
+    assert built["claims_dropped"] == 0
+    assert project["researchers"] == [
+        shown(document, **listed_people[0], **unstated_period, quote=f"{flat(full[0])}\n{summary[0]}") | {"rate": 30},
+        *(shown(document, **person, **unstated_period, quote=flat(row)) for person, row in zip(listed_people[1:], full[1:]))]
+    assert project["conflicts"] == [shown(document, attribute="researcher", **person, **unstated_period, quote=row)
+                                    for person, row in zip(briefly[1:], summary[1:])]
