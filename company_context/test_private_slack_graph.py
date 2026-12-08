@@ -504,6 +504,34 @@ def test_cli_dispatches_build_batch(tmp_path, monkeypatch):
     batch.assert_awaited_once_with(tmp_path, payload, profile=None, parallelism=2, workspace_sources=False)
 
 
+def run_cli(root, monkeypatch, capsys, failure):
+    monkeypatch.setattr(sys, "stdin", StringIO(json.dumps({"records": [record()]})))
+    monkeypatch.setattr(graph.os, "umask", lambda _: None)
+    args = SimpleNamespace(root=str(root), model_settings_root=None, parallelism=1, workspace_sources=False,
+                           command="build")
+    with patch.object(graph, "build", new_callable=AsyncMock, side_effect=failure), pytest.raises(SystemExit) as end:
+        graph.cli(args)
+    assert end.value.code == 1
+    return capsys.readouterr().out
+
+
+def test_an_unexpected_failure_answers_its_exception_type_and_keeps_the_traceback_for_the_operator(
+        tmp_path, monkeypatch, capsys):
+    out = run_cli(tmp_path / "graph", monkeypatch, capsys, KeyError("synthetic private entity"))
+    assert out == json.dumps({"error": "slack_graph_failed", "exception": "KeyError"}) + "\n"
+    log = tmp_path / graph.FAILURE_LOG
+    assert "KeyError: 'synthetic private entity'" in log.read_text()
+    assert log.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("failure, answer", [
+    (graph.ModelSettingsFailure("graph_model_profile_changed"), {"error": "graph_model_profile_changed"}),
+    (graph.BuildFailure("graph_index_failed", Path("/nonexistent")), {"error": "graph_index_failed"}),
+])
+def test_a_classified_failure_answers_only_its_code(tmp_path, monkeypatch, capsys, failure, answer):
+    assert run_cli(tmp_path / "graph", monkeypatch, capsys, failure) == json.dumps(answer) + "\n"
+
+
 def test_cli_help_advertises_the_commands_to_callers():
     process = subprocess.run([sys.executable, "-B", graph.__file__, "--help"],
                              check=True, capture_output=True, text=True)

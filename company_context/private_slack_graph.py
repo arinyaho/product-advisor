@@ -15,6 +15,7 @@ import re
 import shutil
 import stat
 import sys
+from traceback import format_exception
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -36,6 +37,7 @@ BATCH_SIZE = 100
 BATCH_CHUNKS = 3000
 EXTRACTION_PROFILE = "business"
 RESPONSE_STORE = "extraction-responses.json"
+FAILURE_LOG = "graph-failures.log"
 
 
 class FailureDiagnostics:
@@ -611,8 +613,20 @@ def main(args=None):
                                  workspace_sources=args.workspace_sources))
 
 
-if __name__ == "__main__":
-    args = parse_args()
+def record_failure(folder, command, error):
+    """Append the traceback to an owner-only log beside the graph root, where only the operator reads it."""
+    entry = f"{datetime.now(timezone.utc).isoformat()} {command}\n{''.join(format_exception(error))}\n"
+    try:
+        # ponytail: the log never rotates; add rotation if repeated failures make it grow noticeably.
+        descriptor = os.open(folder / FAILURE_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with open(descriptor, "a", errors="backslashreplace") as log:
+            os.fchmod(descriptor, 0o600)
+            log.write(entry)
+    except OSError:
+        pass
+
+
+def cli(args):
     try:
         with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
             output = main(args)
@@ -626,6 +640,11 @@ if __name__ == "__main__":
     except context.InvalidQuery:
         print(json.dumps({"error": "invalid_query"}))
         sys.exit(1)
-    except Exception:
-        print(json.dumps({"error": "slack_graph_failed"}))
+    except Exception as error:
+        record_failure(Path(args.root).parent, args.command, error)
+        print(json.dumps({"error": "slack_graph_failed", "exception": type(error).__name__}))
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    cli(parse_args())
