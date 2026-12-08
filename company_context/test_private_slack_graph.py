@@ -1359,6 +1359,20 @@ def test_a_rebuild_under_another_business_profile_extracts_every_chunk(tmp_path,
     assert len(extractions()) == calls
 
 
+@pytest.mark.parametrize("template", [
+    "Extract {entity_types_guidance}.\n---Examples---\n{examples}\nIn {language}.\n",
+    "Extract {entity_types_guidance}\n{examples}\n",
+    "Extract {entity_types_guidance} with no examples.\n",
+])
+def test_an_extraction_template_the_store_key_cannot_split_refuses_to_load(template):
+    with pytest.raises(RuntimeError, match="examples"):
+        context.examples_heading(template)
+
+
+def test_the_store_key_splits_an_extraction_template_before_its_examples():
+    assert context.examples_heading("Extract {entity_types_guidance}.\n---Examples---\n{examples}\n") == ".\n---Examples---\n"
+
+
 def test_a_rebuild_after_a_change_to_the_examples_alone_reuses_every_extraction(tmp_path, profile, monkeypatch):
     class Reading(MarkerModels):
         system_prompts = []
