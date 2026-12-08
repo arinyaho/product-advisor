@@ -558,6 +558,10 @@ class Models:
                         body = None
                     error = body.get("error") if isinstance(body, dict) else None
                     metadata = error.get("metadata") if isinstance(error, dict) else None
+                    for field in ("type", "code") if isinstance(error, dict) else ():
+                        value = error.get(field)
+                        if type(value) is int or isinstance(value, str) and re.fullmatch(r"[a-z0-9_]{1,64}", value):
+                            diagnostics["provider_error_" + field] = value
                     if isinstance(metadata, dict):
                         # Provider messages and arbitrary metadata can echo private source text.
                         for field, allowed in {

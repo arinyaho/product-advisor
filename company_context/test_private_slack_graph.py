@@ -524,6 +524,38 @@ def test_an_unexpected_failure_answers_its_exception_type_and_keeps_the_tracebac
     assert log.stat().st_mode & 0o777 == 0o600
 
 
+def test_a_model_http_failure_answers_its_status_and_logs_the_provider_error_type_without_text(
+        tmp_path, monkeypatch, capsys):
+    settings = tmp_path / "settings"
+    settings.mkdir(mode=0o700)
+    graph.private_textbooks.write(settings / "settings.json", SETTINGS)
+
+    async def post(url, json, headers):
+        return httpx.Response(503, request=httpx.Request("POST", url), json={"error": {
+            "code": 503, "type": "server_error", "message": "synthetic private source text",
+            "metadata": {"error_type": "provider_unavailable", "raw": "synthetic private source text"}}})
+
+    async def extract_once(_source, index, models, **_kwargs):
+        index.mkdir()
+        await models.extract("Synthetic prompt")
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    monkeypatch.setattr(sys, "stdin", StringIO(json.dumps({"revision": "a" * 64, "records": [record()]})))
+    monkeypatch.setattr(graph.os, "umask", lambda _: None)
+    args = SimpleNamespace(root=str(tmp_path / "graph"), model_settings_root=str(settings), parallelism=1,
+                           workspace_sources=False, command="build")
+    with (patch.object(graph.context, "build", side_effect=extract_once),
+          patch.object(graph.context.httpx, "AsyncClient", return_value=client), pytest.raises(SystemExit)):
+        graph.cli(args)
+    assert json.loads(capsys.readouterr().out) == {"error": "local_model_http_error", "http_status": 503}
+    log = (tmp_path / graph.FAILURE_LOG).read_text()
+    assert "local_model_http_error" in log and '"http_status": 503' in log and '"endpoint": "/chat/completions"' in log
+    assert '"provider_error_type": "server_error"' in log and '"provider_error_code": 503' in log
+    assert '"error_type": "provider_unavailable"' in log
+    assert "synthetic private source text" not in log and "Synthetic prompt" not in log
+
+
 @pytest.mark.parametrize("failure, answer", [
     (graph.ModelSettingsFailure("graph_model_profile_changed"), {"error": "graph_model_profile_changed"}),
     (graph.BuildFailure("graph_index_failed", Path("/nonexistent")), {"error": "graph_index_failed"}),

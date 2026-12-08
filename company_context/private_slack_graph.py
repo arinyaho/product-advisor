@@ -42,6 +42,7 @@ FAILURE_LOG = "graph-failures.log"
 
 class FailureDiagnostics:
     failure_code = None
+    failure_detail = None
     cut_off_replies = 0
 
     def record_receipt(self, receipt):
@@ -51,6 +52,8 @@ class FailureDiagnostics:
                 or receipt.get("embedding_backup") == "completed" or self.failure_code):
             return
         status, error = receipt.get("http_status"), receipt.get("error_type")
+        self.failure_detail = {field: receipt[field] for field in (
+            "endpoint", "model", "http_status", "error_type", "failure_metadata") if field in receipt}
         if error in ("ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout"):
             self.failure_code = "local_model_timeout"
         elif status == 429:
@@ -120,9 +123,12 @@ class ModelSettingsFailure(ValueError):
 
 
 class BuildFailure(RuntimeError):
-    def __init__(self, code, index):
+    def __init__(self, code, index, detail=None):
         super().__init__(code)
         self.result = {"error": code}
+        self.detail = detail or {}
+        if type(self.detail.get("http_status")) is int:
+            self.result["http_status"] = self.detail["http_status"]
         try:
             progress = json.loads((index / "progress.json").read_text())
             processed, total = progress["completed_sources"], progress["total_sources"]
@@ -492,7 +498,8 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
     except ModelSettingsFailure:
         raise
     except Exception:
-        raise BuildFailure(getattr(models, "failure_code", None) or "graph_index_failed", index) from None
+        raise BuildFailure(getattr(models, "failure_code", None) or "graph_index_failed", index,
+                           getattr(models, "failure_detail", None)) from None
     finally:
         temporary.unlink(missing_ok=True)
         if not published:
@@ -613,9 +620,9 @@ def main(args=None):
                                  workspace_sources=args.workspace_sources))
 
 
-def record_failure(folder, command, error):
-    """Append the traceback to an owner-only log beside the graph root, where only the operator reads it."""
-    entry = f"{datetime.now(timezone.utc).isoformat()} {command}\n{''.join(format_exception(error))}\n"
+def record_failure(folder, command, report):
+    """Append a failure report to an owner-only log beside the graph root, where only the operator reads it."""
+    entry = f"{datetime.now(timezone.utc).isoformat()} {command}\n{report}\n"
     try:
         # ponytail: the log never rotates; add rotation if repeated failures make it grow noticeably.
         descriptor = os.open(folder / FAILURE_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -632,6 +639,7 @@ def cli(args):
             output = main(args)
         print(json.dumps(output, ensure_ascii=False))
     except BuildFailure as failure:
+        record_failure(Path(args.root).parent, args.command, json.dumps({**failure.result, **failure.detail}))
         print(json.dumps(failure.result))
         sys.exit(1)
     except ModelSettingsFailure as failure:
@@ -641,7 +649,7 @@ def cli(args):
         print(json.dumps({"error": "invalid_query"}))
         sys.exit(1)
     except Exception as error:
-        record_failure(Path(args.root).parent, args.command, error)
+        record_failure(Path(args.root).parent, args.command, "".join(format_exception(error)))
         print(json.dumps({"error": "slack_graph_failed", "exception": type(error).__name__}))
         sys.exit(1)
 
