@@ -670,7 +670,6 @@ class Models:
             self.record_receipt(receipt)
 
     async def extract(self, prompt, system_prompt=None, history_messages=None, *, retry_cut_off=True, **kwargs):
-        """With retry_cut_off false, a reply cut off at the output limit comes back at once instead of being asked again."""
         messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + (history_messages or []) + [{"role": "user", "content": prompt}]
         model = self.config["chat_model"]
         payload = {"model": model, "messages": messages, **extraction_options(self.config)}

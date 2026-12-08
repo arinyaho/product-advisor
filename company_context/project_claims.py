@@ -14,7 +14,6 @@ from lightrag.utils import TruncatedResponse
 
 from company_context import context
 
-# A change to how a claim is checked, kept or grouped that the digest's constants do not show needs a new number.
 STAGE_NUMBER = 3
 BATCH_CHUNKS = 3000
 WINDOW_CHARACTERS = 24_000
@@ -29,7 +28,7 @@ YEAR_MONTH = re.compile(r"(?<![0-9])([0-9]{4})\s*(?:[./-]\s*([0-9]{1,2})(?![0-9]
 DATE = re.compile(r"(?<![0-9])(?<![0-9]\.)([0-9]{4}|[0-9]{2})\s*(?:[./-]\s*([0-9]{1,2})\s*[./-]\s*([0-9]{1,2})|년\s*([0-9]{1,2})\s*월\s*([0-9]{1,2})\s*일)(?![0-9]|\.[0-9])")
 # The end of a word written as one token, with at most one particle after it: 절을, but not 조사 or 차기.
 WORD_END = r"(?:을|를|은|는|이|가|의|에서|에|으로|로|과|와|도|만|부터|까지)?(?!\w)"
-SECTION = re.compile(r"\s*[절항조장]" + WORD_END)  # A section number such as 10.1.1절 is no date; 27.6.30 조사 is one.
+SECTION = re.compile(r"\s*[절항조장]" + WORD_END)
 # The end of a period that leaves out the year of the date before it, as the 12.31 of 2026.04.01~12.31, but not the 28.12 of
 # 26.04.01~28.12.31.
 END = re.compile(r"\.?\s*[~∼-]\s*(?:([0-9]{1,2})\s*[./]\s*([0-9]{1,2})(?![0-9]|\s*[./]\s*[0-9]{1,2}(?![0-9,.]))|([0-9]{1,2})\s*월\s*([0-9]{1,2})\s*일)")
@@ -41,26 +40,25 @@ NUMBER = re.compile(rf"(?<![0-9.]){NUMERAL}(?![0-9])")
 # The space between a number or unit and a unit written as a word of its own, as in 1,500,000 천원 or 1.5억 원으로, which the
 # amount checks remove; 900,000 조민서 and 300,000 천안캠퍼스 keep theirs.
 SPACED = re.compile(rf"(?<=[0-9십백천만억조])\s+(?=(?:[십백천만억조]+원?|원){WORD_END})")
-UNITED = rf"{NUMERAL}(?:[십백천][만억조]?|[만억조])"  # A number followed by its units.
+UNITED = rf"{NUMERAL}(?:[십백천][만억조]?|[만억조])"
 # An amount written with its units: numbers each followed by 십, 백 or 천 and then 만, 억 or 조, or by either, and ending in 원,
 # as 15억 3천만원 or 3천 5백원, or ending in 만, 억 or 조 with no number after it, as 15억 or 5천만.
 AMOUNT = re.compile(rf"(?<![0-9.,])(?:{UNITED}\s*)*{NUMERAL}(?:[십백천]?[만억조]?원|[십백천]?[만억조](?!\s*[0-9]))")
 PART = re.compile(rf"({NUMERAL})([십백천]?)([만억조]?)")
-BARE = re.compile(rf"(?<![0-9.,]){NUMERAL}(?![0-9]|[.,][0-9]|[십백천만억조])")  # A number written without a unit.
+BARE = re.compile(rf"(?<![0-9.,]){NUMERAL}(?![0-9]|[.,][0-9]|[십백천만억조])")
 # A unit written apart from a number, as in (단위: 천원), 총사업비(천원) or 1,500,000 (천원), which numbers without a unit take.
 UNIT = re.compile(rf"(?<![0-9가-힣])([십백천]?)([만억조]?)\s*원{WORD_END}")
-CURRENCY = re.compile(rf"[$€¥]|(?<![A-Za-z])(?:USD|EUR)(?![A-Za-z])|(?<![가-힣])(?:달러|엔|위안){WORD_END}")  # Not KRW.
-YEAR = re.compile(r"(?<![0-9])20[0-9]{2}(?![0-9])")  # A calendar year outside a date, as the 2027 of 2027(2차).
+CURRENCY = re.compile(rf"[$€¥]|(?<![A-Za-z])(?:USD|EUR)(?![A-Za-z])|(?<![가-힣])(?:달러|엔|위안){WORD_END}")
+YEAR = re.compile(r"(?<![0-9])20[0-9]{2}(?![0-9])")
 SCALES = {"": 1, "십": 10, "백": 100, "천": 1_000, "만": 10_000, "억": 100_000_000, "조": 10**12}
 AMOUNTS = ("total_budget", "org_budget", "annual_budget")
 SECTORS, KINDS = ("public", "private"), ("rnd", "service", "sale")
 ORGANIZATION_ROLES, RESEARCHER_ROLES = ("주관", "공동", "위탁", "수요처"), ("책임", "참여")
-DOCUMENTS = ("change_approval", "agreement_plan", "proposal", "other")  # A later document of the same 사업 first.
-DOCUMENT_TYPES = ("docs", "upload", "notion")  # The sources that have a document kind.
-MESSAGE_TYPES = ("slack", "user_update")  # The sources whose record or message holds when its text was written.
+DOCUMENTS = ("change_approval", "agreement_plan", "proposal", "other")
+DOCUMENT_TYPES = ("docs", "upload", "notion")
+MESSAGE_TYPES = ("slack", "user_update")
 FENCE = re.compile(r"```[A-Za-z]*")
 MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has already folded ㈜ and （주） to (주).
-# The words that name each kind of document; a document claim whose quote names no word of its kind is other.
 NAMED_KIND = re.compile(r"(?P<change_approval>변경\s*(?:승인|협약))|(?P<agreement_plan>협약|계획서)|(?P<proposal>제안서|신청서)")
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 PROJECT = "project"  # LightRAG stores entity types in lower case.
@@ -94,7 +92,7 @@ class Claim(NamedTuple):
                        "annual_budget", "deadline", "participant_org", "researcher", "document"]
     value: str | int | dict
     quote: str
-    unit_quote: str | None = None  # The text that states an amount's unit, when the quote does not.
+    unit_quote: str | None = None
 
 
 class Entry(TypedDict):
@@ -245,17 +243,14 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
                 return UNASKED
             text = "\n\n".join(f"[chunk {number}]\n{corpus.chunks[chunk_ids[number - 1]]['text']}" for number in window)
             try:
-                # A reply cut off at the output limit comes back at once: the halves below read it, not the same call again.
                 reply = await models.extract(text, system_prompt=PROMPT + " " + json.dumps(named[source], ensure_ascii=False),
                                              retry_cut_off=False)
             except Exception:
                 return FAILED
             finally:
-                try_write(report)  # Each reply, a half's included, raises model_calls.
+                try_write(report)
         if not isinstance(reply, TruncatedResponse):
             return parse(reply)
-        # Extraction keeps the whole lines of a cut-off reply; here they could lack claims and parse.
-        # A table's rows can outgrow the output limit, so the halves are asked down to one chunk, whose reply fits.
         if len(window) == 1:
             return FAILED
         halves = await asyncio.gather(ask(source, window[:len(window) // 2]), ask(source, window[len(window) // 2:]))
@@ -354,7 +349,6 @@ def checked(row, source, window, corpus, names) -> Claim | None:
             or unit_quote is not None and all(unit_quote not in text for text in texts.values())):
         return None
     try:
-        # The text before the quote, nearest first: its own chunk's, then each earlier chunk of the window.
         before = [held[:held.index(quote)], *(texts[number] for number in sorted(texts, reverse=True) if number < chunk)]
         scale = unit(quote, unit_quote, before, texts.values()) if attribute in AMOUNTS else 1
         value = check(value, Quote(quote, scale, written_on(corpus, source, window[chunk], quote)))
@@ -369,8 +363,8 @@ class Unstated(Exception):
 
 class Quote(NamedTuple):
     text: str
-    unit: int | None  # What a number written without a unit is multiplied by, or None when its text leaves that unknown.
-    written: date | None  # When the message holding the quote was written; None for any other source.
+    unit: int | None
+    written: date | None
 
 
 def attached(text):
@@ -378,15 +372,10 @@ def attached(text):
 
 
 def units(text):
-    """The units the text writes apart from a number, each as the number of 원 it stands for."""
     return {SCALES[small] * SCALES[big] for small, big in UNIT.findall(attached(text))}
 
 
 def unit(quote, unit_quote, before, texts):
-    """What a number the quote writes without a unit is multiplied by: the one unit the quote writes apart from a number,
-    else the unit stated nearest before the quote, which governs its table and which its unit_quote must state. Without
-    either it is 1 unless a chunk of the window writes another unit that way, which leaves it unknown, as does a unit stated
-    before the quote that no unit_quote copies."""
     if unit_quote is not None and len(units(unit_quote)) != 1:
         raise Unstated
     stated = units(quote) | units(unit_quote or "")
@@ -402,7 +391,7 @@ def unit(quote, unit_quote, before, texts):
             break
     if unit_quote is not None:
         if stated != nearest:
-            raise Unstated  # Another table's unit, or one stated only after the quote.
+            raise Unstated
         return stated.pop()
     return 1 if nearest == {1} or not nearest and not any(units(text) - {1} for text in texts) else None
 
@@ -411,7 +400,7 @@ def written_on(corpus, source, chunk_id, quote):
     row, chunk = corpus.records[source], corpus.chunks[chunk_id]
     if row["source_type"] not in MESSAGE_TYPES:
         return None
-    if "messages" in chunk:  # A Slack capture's chunk holds its messages' spans, each with its time.
+    if "messages" in chunk:
         held = [message["occurred_at"] for message in chunk["messages"]
                 if quote in normal(row["text"][message["start"]:message["end"]])]
     else:
@@ -443,7 +432,6 @@ def nullable(check):
 
 
 def optional(check):
-    """A field the claim keeps without: null when the reply writes none or the quote does not state the one it writes."""
     def checked(value, quote):
         with suppress(Unstated):
             return nullable(check)(value, quote)
@@ -472,7 +460,6 @@ def won(expression):
 
 
 def amount(value, quote):
-    """An amount the quote writes with its unit, or a number it writes without one times the unit its text states."""
     said = attached(undated(quote.text))
     if CURRENCY.search(said):
         raise Unstated
@@ -524,11 +511,10 @@ def day(value, quote, due=False):
 
 
 def dated(text):
-    """Each date the text writes with its year, as its match and its year, month and day."""
     for match in DATE.finditer(text):
         year, month, number, korean_month, korean_day = match.groups()
         if len(year) == 2 and SECTION.match(text, match.end()):
-            continue  # A section number such as 10.1.1절.
+            continue
         yield match, int(year) + (2000 if len(year) == 2 else 0), int(month or korean_month), int(number or korean_day)
 
 
@@ -541,8 +527,6 @@ def yearless(text):
 
 
 def months(value, quote):
-    """A period whose start and end each appear in the quote as a year followed by its month, or in a date, whose year two
-    digits can write, and an end also as a month and day after a dated start, in the start's year (2026.04.01~12.31)."""
     try:
         start, end = date.fromisoformat(value["start"]), date.fromisoformat(value["end"])
     except (TypeError, KeyError, ValueError):
@@ -559,19 +543,17 @@ def months(value, quote):
 
 def total_period(value, quote):
     if ANNUAL.search(quote.text) and not WHOLE.search(quote.text):
-        raise Unstated  # The period of one year.
+        raise Unstated
     return months(value, quote)
 
 
 def span(value, quote):
-    """A row's own period, null when the quote does not state it."""
     with suppress(Unstated):
         return months(value, quote)
     return {"start": None, "end": None}
 
 
 def annual_budget(value, quote):
-    """A year's budget, dropped when its quote holds several years, as a table's header row and its data row do."""
     if (len({int(first or second) for first, second in ORDINAL.findall(quote.text)}) > 1
             or len(set(YEAR.findall(undated(quote.text)))) > 1):
         raise Unstated
@@ -640,7 +622,6 @@ def groups(names, claims, named):
 
 
 def same(value):
-    """The value as two claims are compared: names, as Grouping compares them, and the rest as stated."""
     if isinstance(value, dict):
         return {field: same(part) for field, part in value.items()}
     return key(value) if isinstance(value, str) else value
@@ -650,9 +631,6 @@ def whole(value):
     return tuple(sorted(same(value).items()))
 
 
-# Each attribute's field in a 사업, and the key one source gives one row of; None marks the one value a 사업 has. A
-# researcher's or a deadline's key is its whole row, so one source can list a person for several periods or a report due
-# every year, while a second budget or role of an organization, or budget of a year, is a conflict.
 SHOWN = {
     "formal_name": ("formal_name", None), "total_period": ("period", None), "alias": ("aliases", key),
     "client": ("client", None), "sector": ("sector", None), "kind": ("kind", None), "total_budget": ("total_budget", None),
@@ -663,11 +641,6 @@ SHOWN = {
 
 
 def joined(claims):
-    """One source's researcher rows, each row that names no organization joined to the one row of its name that names one.
-    Rows without a period fill that row's empty fields, quoted below it; each period that rows without an organization
-    state then gives its own row of the organization's row so filled, filled by them. A row is a conflict when the source
-    gives the name several rows with an organization, or when it states another value of a field than the row it joins.
-    Rows are joined in an order of their own, so the result does not depend on the order the reply gives them in."""
     named, unnamed = {}, {}
     for claim in claims:
         (named if claim.value["org"] else unnamed).setdefault(key(claim.value["name"]), []).append(claim)
@@ -721,8 +694,6 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
 
     found = sorted((Claim(**row) for entry in entries.values() for row in entry["claims"]
                     if row["project"] in held and approved(corpus.records[row["source_id"]])), key=updated, reverse=True)
-    # A document's kind and date, about any of its Projects, rank its claims about all of them: the kind of its first document
-    # claim whose quote names one, and the date of that claim or else of its first dated one, as a cover's next line gives.
     stating = {}
     for claim in found:
         if claim.attribute == "document" and corpus.records[claim.source_id]["source_type"] in DOCUMENT_TYPES:
@@ -737,7 +708,6 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
     def document(claim, field):
         return documents[claim.source_id].value[field] if claim.source_id in documents else None
 
-    # The latest kind of document first, then its latest date, the most formal source and the latest edit.
     found.sort(key=lambda claim: FORMALITY.get(corpus.records[claim.source_id]["source_type"], len(FORMALITY)))
     found.sort(key=lambda claim: document(claim, "date") or "", reverse=True)
     found.sort(key=lambda claim: DOCUMENTS.index(document(claim, "kind") or "other"))
@@ -754,8 +724,6 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
         stated = [claim for claim in found if claim.project in names]
         project, conflicts = {"names": names}, []
         for attribute, (field, identity) in SHOWN.items():
-            # The first-ranked source that states the attribute gives its rows, and any other source's row that states another
-            # value is a conflict: no key is matched across sources, whose wording of a name or a report differs.
             given = [claim for claim in stated if claim.attribute == attribute]
             first = [claim for claim in given if claim.source_id == given[0].source_id]
             disagreeing = []

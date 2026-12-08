@@ -61,7 +61,6 @@ def chat(reply, entities=PROJECTS):
 
 
 def stating(*stated):
-    """Replies with each (project, attribute, value, quote[, unit_quote]) whose quote is in a chunk of the window."""
     def reply(window, system_prompt):
         parts = re.split(r"^\[chunk ([0-9]+)\]$", window, flags=re.MULTILINE)
         lines = [json.dumps({"chunk": int(number), "project": project, "attribute": attribute, "value": value,
@@ -503,7 +502,6 @@ def model_calls(path):
 
 
 def split(tmp_path, monkeypatch, capsys):
-    """A two-chunk window whose reply is cut off, and per claim call its chunk count and `model_calls` in progress.json."""
     progress, asked = tmp_path / "generations" / "generation-1" / "index" / "progress.json", []
     document = DOCUMENT | {"text": NAMED.ljust(graph.context.CHUNK_CHARACTERS) + PERIOD}
 
@@ -1034,7 +1032,7 @@ def test_a_proposal_and_an_agreement_plan_giving_one_researcher_two_rates_are_to
     submitted, written = SUBMITTED, WRITTEN
     proposed, agreed = LEAD.replace("\t30", "\t40"), LEAD
     proposal = DOCUMENT | {"text": f"{FORMAL} 사업 제안서\n{submitted}\n{proposed}", "updated_at": "2026-12-05T00:00:00+00:00"}
-    plan = other_document(f"{FORMAL} 협약 사업계획서\n{written}\n{agreed}")  # Dated and edited before the proposal, yet the later kind.
+    plan = other_document(f"{FORMAL} 협약 사업계획서\n{written}\n{agreed}")
     person = {"name": "김가온", "org": "가온소프트", "role": "책임", "start": "2026-04-01", "end": "2028-12-31"}
     models, _ = chat(stating((FORMAL, "document", {"kind": "proposal", "date": "2026-07-15"}, submitted),
                              (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, written),
@@ -1051,7 +1049,7 @@ def test_a_proposal_and_an_agreement_plan_giving_one_researcher_two_rates_are_to
 def test_of_two_documents_of_one_kind_the_later_dated_gives_the_value(tmp_path, profile):
     first, second, before, after = "변경 승인일: 2027. 2. 1.", "변경 승인일: 2027. 9. 1.", "총사업비: 1,400,000천원", "총사업비: 1,300,000천원"
     earlier = DOCUMENT | {"text": f"{FORMAL} 변경 승인\n{first}\n{before}", "updated_at": "2026-12-05T00:00:00+00:00"}
-    later = other_document(f"{FORMAL} 변경 승인\n{second}\n{after}")  # Edited before the earlier approval.
+    later = other_document(f"{FORMAL} 변경 승인\n{second}\n{after}")
     models, _ = chat(stating((FORMAL, "document", {"kind": "change_approval", "date": "2027-02-01"}, first),
                              (FORMAL, "document", {"kind": "change_approval", "date": "2027-09-01"}, second),
                              (FORMAL, "total_budget", 1_400_000_000, before), (FORMAL, "total_budget", 1_300_000_000, after)))
@@ -1064,7 +1062,7 @@ def test_of_two_documents_of_one_kind_the_later_dated_gives_the_value(tmp_path, 
 def test_a_documents_kind_outranks_a_more_formal_source_type(tmp_path, profile):
     agreed, proposed, signed, submitted = "총사업비: 1,300,000천원", "총사업비: 1,500,000천원", "협약일: 2026. 6. 1.", SUBMITTED
     agreement = workspace_document("notion") | {"title": "협약서", "text": f"{FORMAL} 협약서\n{signed}\n{agreed}"}
-    proposal = DOCUMENT | {"text": f"{FORMAL} 사업 제안서\n{submitted}\n{proposed}"}  # A later Drive file outranks Notion by type.
+    proposal = DOCUMENT | {"text": f"{FORMAL} 사업 제안서\n{submitted}\n{proposed}"}
     models, _ = chat(stating((FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, signed),
                              (FORMAL, "document", {"kind": "proposal", "date": "2026-07-15"}, submitted),
                              (FORMAL, "total_budget", 1_300_000_000, agreed), (FORMAL, "total_budget", 1_500_000_000, proposed)))
@@ -1079,7 +1077,6 @@ def test_a_documents_kind_ranks_its_claims_about_every_project_it_names(tmp_path
     agreed, proposed = "베타 데이터 사업 총사업비: 1,300,000천원", "베타 데이터 사업 총사업비: 1,500,000천원"
     plan = other_document(f"{FORMAL} 협약 사업계획서\n{written}\n{agreed}")
     proposal = DOCUMENT | {"text": f"{beta} 사업 제안서\n{submitted}\n{proposed}", "updated_at": "2026-12-05T00:00:00+00:00"}
-    # The plan states its kind about the first project only; its budget of the second still ranks as an agreement plan's.
     models, _ = chat(stating((FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, written),
                              (beta, "document", {"kind": "proposal", "date": "2026-07-15"}, submitted),
                              (beta, "total_budget", 1_300_000_000, agreed), (beta, "total_budget", 1_500_000_000, proposed)),
@@ -1241,12 +1238,11 @@ def test_every_pattern_a_check_uses_is_in_the_stage_digest(monkeypatch, name):
     assert claims.stage() != before
 
 
-OUTPUT_LIMIT = 8192  # The chat model's max_tokens for extraction apart from the two models given 16,384.
-ENCODING = tiktoken.get_encoding("o200k_base")  # The tokenizer LightRAG already loads to count chunk tokens.
+OUTPUT_LIMIT = 8192
+ENCODING = tiktoken.get_encoding("o200k_base")
 
 
 def researcher_table(pages):
-    """A realistic 참여연구원 table, one row per researcher and year, with whole rows in each chunk, and its claims."""
     people, chunks = [], []
     for page in range(pages):
         rows = ["번호\t성명\t소속기관\t직위\t역할\t참여기간\t참여율(%)"] if page == 0 else []
@@ -1266,7 +1262,6 @@ def researcher_table(pages):
 
 
 def limited(people, limit):
-    """A model that replies with every row's claim and cuts a reply off at the limit, as the model client returns it."""
     replies, sizes = stating(*((FORMAL, "researcher", person, row) for person, row in people)), []
 
     def reply(window, system_prompt):
@@ -1302,8 +1297,6 @@ def test_a_chunk_whose_own_reply_passes_the_output_limit_leaves_its_source_unrea
 
 
 def kept_in(texts, attribute, value, quote, unit_quote=None, chunk=1):
-    """The value claims.checked keeps from a document's reply row about chunk of a window of texts; None when it drops the
-    row."""
     corpus = SimpleNamespace(chunks={f"chunk-{number}": {"text": text} for number, text in enumerate(texts, 1)},
                              records={"source": {"source_type": "docs", "occurred_at": None, "updated_at": None}})
     row = {"chunk": chunk, "project": FORMAL, "attribute": attribute, "value": value, "quote": quote, "unit_quote": unit_quote}
@@ -1313,8 +1306,6 @@ def kept_in(texts, attribute, value, quote, unit_quote=None, chunk=1):
 
 
 def kept(attribute, value, quote, unit_quote=None, window=()):
-    """The value claims.checked keeps from a document's reply row whose quote, after its unit_quote, is in the window's
-    first chunk, beside the other chunks of window; None when it drops the row."""
     return kept_in([" ".join(filter(None, (FORMAL, unit_quote, quote))), *window], attribute, value, quote, unit_quote)
 
 
@@ -1346,7 +1337,6 @@ THOUSANDS_HEADER, GAON_ROW = "기관명\t연구개발비", "가온소프트\t900
 
 
 def crossing():
-    """A budget table whose unit header ends the first 1,600-character chunk and whose rows start the second."""
     head = f"{NAMED}\n기관별 연구개발비 {THOUSANDS}\n{THOUSANDS_HEADER}\n"
     lead = ("사업 개요를 적는다. " * 200)[:graph.context.CHUNK_CHARACTERS - len(head)]
     document = DOCUMENT | {"text": f"{lead}{head}{GAON_ROW}\n나래랩\t600,000"}
@@ -1565,7 +1555,6 @@ def test_one_sources_yearly_rows_without_an_organization_give_one_row_each_with_
 
 
 def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date(tmp_path, profile):
-    # The later approval was edited first; each cover gives its title on one line and its date on the next.
     title = f"{FORMAL} 사업계획 변경 승인"
     later_title, later_date, earlier_title, earlier_date = f"{title} (2차)", "승인일: 2026년 11월 1일", f"{title} (1차)", "승인일: 2026년 9월 1일"
     later = DOCUMENT | {"text": f"{later_title}\n{later_date}\n총사업비: 1,300,000천원", "updated_at": "2026-11-02T00:00:00+00:00"}
