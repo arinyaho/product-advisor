@@ -103,7 +103,7 @@ def test_wrong_issue_id_cannot_pass_as_visible(monkeypatch):
 
 def test_single_mien_child_has_no_parent_jira_credentials_and_rejects_extra_ids(monkeypatch):
     monkeypatch.setenv("ATLASSIAN_API_TOKEN", "previous-profile-token")
-    config = {"mien_executable": "/fixed/mien", "mien_profile": "exampleco",
+    config = {"mien_executable": "/fixed/mien", "mien_profile": "example",
               "tenant": TENANT, "project": "EX2", "connection": CONNECTION}
     calls = []
     response = {"visible": ["12"], "denied": ["13"], "failure": None}
@@ -111,7 +111,7 @@ def test_single_mien_child_has_no_parent_jira_credentials_and_rejects_extra_ids(
 
     def run(argv, **kwargs):
         calls.append(argv)
-        assert argv[:4] == ["/fixed/mien", "exec", "exampleco", "--"]
+        assert argv[:4] == ["/fixed/mien", "exec", "example", "--"]
         assert "previous-profile-token" not in argv and "ATLASSIAN_API_TOKEN" not in kwargs["env"]
         assert json.loads(kwargs["input"]) == {"12": "EX2-12", "13": "EX2-13"}
         return SimpleNamespace(stdout="\n".join(events + [json.dumps(response)]) + "\n")
@@ -126,7 +126,7 @@ def test_single_mien_child_has_no_parent_jira_credentials_and_rejects_extra_ids(
 
 
 def test_mien_child_timeout_preserves_confirmed_denials_only(monkeypatch):
-    config = {"mien_executable": "/fixed/mien", "mien_profile": "exampleco",
+    config = {"mien_executable": "/fixed/mien", "mien_profile": "example",
               "tenant": TENANT, "project": "EX2", "connection": CONNECTION}
     def run(argv, **kwargs):
         raise subprocess.TimeoutExpired(
@@ -137,7 +137,7 @@ def test_mien_child_timeout_preserves_confirmed_denials_only(monkeypatch):
 
 
 def test_mien_missing_final_receipt_preserves_confirmed_denials(monkeypatch):
-    config = {"mien_executable": "/fixed/mien", "mien_profile": "exampleco",
+    config = {"mien_executable": "/fixed/mien", "mien_profile": "example",
               "tenant": TENANT, "project": "EX2", "connection": CONNECTION}
     monkeypatch.setattr(collect_jira.subprocess, "run", lambda *_, **kw: SimpleNamespace(stdout='{"denied":"12"}\n'))
     assert mien_access(config, {"12": "EX2-12", "13": "EX2-13"}) == ([], ["12"], "worker")

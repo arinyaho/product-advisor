@@ -14,7 +14,7 @@ The ontology lives in `company_context/ontology.py` as data: each entity type an
 | Requirement | A capability, condition or performance target imposed from outside by a customer, RFP, contract, program or regulation. Named as a short noun phrase without the project name or numbers; target values go in the description. Internal to-dos are not requirements |
 | Deliverable | Something built to meet a requirement: a system, module, tool, dataset or device (만드는 것). Written documents are not deliverables |
 | Product | A named product, solution or service that is sold, the company's own or a third party's |
-| Technology | A named algorithm, scheme or standard (CKKS, ML-KEM, RAG). A demanded capability phrase is a Requirement |
+| Technology | A named algorithm, scheme or standard (BM25, OAuth, RAG). A demanded capability phrase is a Requirement |
 | Event | A dated milestone of a project: a deadline, submission, evaluation or contract signing, named with the project and the date. Routine meetings are not entities |
 | Document | A named written document: proposal, plan, contract, report, specification or minutes, with its version when stated |
 
@@ -61,8 +61,8 @@ Each build writes `keywords.sqlite` beside the generation: an SQLite FTS5 index 
 | Step | Rule |
 |---|---|
 | Words | The query is NFC-normalized and split on whitespace into at most 32 distinct words without edge punctuation. |
-| Names | A run of up to four words names a directory person when, ignoring spacing and edge punctuation, it equals the person's name or alias followed by an optional 님 or 씨 and an optional particle (김민수님이, 민수씨). The longest name wins, so a directory 이가 does not take the query 홍길은. |
-| Other words | A word is searched as a prefix as written and as its stem without one trailing particle: 예산을 searches `"예산을"* OR "예산"*`, which finds 예산에서 and 예산안. A directory name is searched as a prefix of the whole name, so 김예은 does not match 김예훈. |
+| Names | A run of up to four words names a directory person when, ignoring spacing and edge punctuation, it equals the person's name or alias followed by an optional 님 or 씨 and an optional particle (김민수님이, 민수씨). The longest name wins, so a directory 홍길 does not take the query 홍길은. |
+| Other words | A word is searched as a prefix as written and as its stem without one trailing particle: 예산을 searches `"예산을"* OR "예산"*`, which finds 예산에서 and 예산안. A directory name is searched as a prefix of the whole name, so 홍길동 does not match 홍길순. |
 | Word list | Chunks holding every word, ordered by `bm25` with weights 1, 3 and 3 for text, title and people; when fewer than 20 match, chunks whose text or title holds any word are added. |
 | Person list | With a named person, that person's chunks from `chunk_people`: those whose text or title holds one of the other words, ordered by `bm25`, or newest first by message time when no other word remains. |
 | Fusion | The graph result's chunk order and these lists are fused by reciprocal rank fusion with offset 60, each list cut at 100, keeping the graph order among ties, in both `mix` and `naive`. Chunks only the keyword lists found are read from the corpus; entities and relations come from the graph result unchanged. |

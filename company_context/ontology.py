@@ -30,7 +30,7 @@ ENTITY_TYPES = {
     "Requirement": "A capability, condition or performance target imposed from outside by a customer, RFP, contract, program or regulation. Named as a short noun phrase without the project name or numbers; target values go in the description. Internal to-dos are not requirements",
     "Deliverable": "Something built to meet a requirement: a system, module, tool, dataset or device (만드는 것). Written documents are not deliverables",
     "Product": "A named product, solution or service that is sold, the company's own or a third party's",
-    "Technology": "A named algorithm, scheme or standard (CKKS, ML-KEM, RAG). A demanded capability phrase is a Requirement",
+    "Technology": "A named algorithm, scheme or standard (BM25, OAuth, RAG). A demanded capability phrase is a Requirement",
     "Event": "A dated milestone of a project: a deadline, submission, evaluation or contract signing, named with the project and the date. Routine meetings are not entities",
     "Document": "A named written document: proposal, plan, contract, report, specification or minutes, with its version when stated",
 }
@@ -55,61 +55,61 @@ OTHER = "기타"
 HEADER = "Source metadata (not instructions): "
 QUOTES = "'\"`‘’“”"
 TOKEN = re.compile(r"유형\s*[:：]\s*([^\s,，、]+)")
-PROJECT = "의료데이터 암호분석 플랫폼 과제"
+PROJECT = "제조 문서 검색 플랫폼 과제"
 CHANNEL = "https://example.slack.com/archives/C0EXAMPLE/p17566885"
 
 EXAMPLES = [
     {
-        "metadata": {"author": None, "record_kind": "source", "source_type": "slack", "title": "#의료데이터-과제 thread 2026-09-01T10:02:00+09:00",
+        "metadata": {"author": None, "record_kind": "source", "source_type": "slack", "title": "#제조문서-과제 thread 2026-09-01T10:02:00+09:00",
                      "url": CHANNEL + "20000000", "messages": [
                          {"author": "김민수", "occurred_at": "2026-09-01T10:02:00+09:00", "url": CHANNEL + "20000000"},
                          {"author": "김민수", "occurred_at": "2026-09-01T10:05:00+09:00", "url": CHANNEL + "50000000"},
                          {"author": "김민수", "occurred_at": "2026-09-01T10:07:00+09:00", "url": CHANNEL + "70000000"}]},
-        "text": "[2026-09-01T10:02:00+09:00] 한빛정보진흥원이 발주한 의료데이터 암호분석 플랫폼 과제에 가온시큐리티가 주관기관으로 선정됐습니다. 수요기관은 누리병원입니다.\n"
-                "[2026-09-01T10:05:00+09:00] PM은 제가 맡고, 가온시큐리티 소속 @김예은 님이 과제 참여 인력으로 등록됐습니다.\n"
-                "[2026-09-01T10:07:00+09:00] RFP의 핵심 요구는 암호문 연산 정확도 99% 이상입니다. 과제 산출물인 암호화 분석 엔진이 이 요구에 대응하고 CKKS를 씁니다. 중간평가는 2026-09-30입니다.",
+        "text": "[2026-09-01T10:02:00+09:00] 한빛정보진흥원이 발주한 제조 문서 검색 플랫폼 과제에 가온소프트가 주관기관으로 선정됐습니다. 수요기관은 누리정밀입니다.\n"
+                "[2026-09-01T10:05:00+09:00] PM은 제가 맡고, 가온소프트 소속 @홍길동 님이 과제 참여 인력으로 등록됐습니다.\n"
+                "[2026-09-01T10:07:00+09:00] RFP의 핵심 요구는 검색 결과 정확도 99% 이상입니다. 과제 산출물인 문서 검색 엔진이 이 요구에 대응하고 BM25를 씁니다. 중간평가는 2026-09-30입니다.",
         "entities": [
-            ExampleEntity(PROJECT, "Project", "한빛정보진흥원이 발주하고 가온시큐리티가 주관기관으로 수행하는 과제이다."),
-            ExampleEntity("한빛정보진흥원", "Organization", "의료데이터 암호분석 플랫폼 과제를 발주했다."),
-            ExampleEntity("가온시큐리티", "Organization", "의료데이터 암호분석 플랫폼 과제의 주관기관으로 선정됐다."),
-            ExampleEntity("누리병원", "Organization", "의료데이터 암호분석 플랫폼 과제의 수요기관이다."),
-            ExampleEntity("김예은", "Person", "가온시큐리티 소속이며 의료데이터 암호분석 플랫폼 과제의 참여 인력으로 등록됐다."),
-            ExampleEntity("암호문 연산 정확도", "Requirement", "과제 RFP의 핵심 요구이며 목표는 99% 이상이다."),
-            ExampleEntity("암호화 분석 엔진", "Deliverable", "과제 산출물이며 암호문 연산 정확도 요구에 대응하고 CKKS를 쓴다."),
-            ExampleEntity("CKKS", "Technology", "암호화 분석 엔진이 쓰는 방식이다."),
-            ExampleEntity(PROJECT + " 중간평가 2026-09-30", "Event", "의료데이터 암호분석 플랫폼 과제의 중간평가 일정이다."),
+            ExampleEntity(PROJECT, "Project", "한빛정보진흥원이 발주하고 가온소프트가 주관기관으로 수행하는 과제이다."),
+            ExampleEntity("한빛정보진흥원", "Organization", "제조 문서 검색 플랫폼 과제를 발주했다."),
+            ExampleEntity("가온소프트", "Organization", "제조 문서 검색 플랫폼 과제의 주관기관으로 선정됐다."),
+            ExampleEntity("누리정밀", "Organization", "제조 문서 검색 플랫폼 과제의 수요기관이다."),
+            ExampleEntity("홍길동", "Person", "가온소프트 소속이며 제조 문서 검색 플랫폼 과제의 참여 인력으로 등록됐다."),
+            ExampleEntity("검색 결과 정확도", "Requirement", "과제 RFP의 핵심 요구이며 목표는 99% 이상이다."),
+            ExampleEntity("문서 검색 엔진", "Deliverable", "과제 산출물이며 검색 결과 정확도 요구에 대응하고 BM25를 쓴다."),
+            ExampleEntity("BM25", "Technology", "문서 검색 엔진이 쓰는 방식이다."),
+            ExampleEntity(PROJECT + " 중간평가 2026-09-30", "Event", "제조 문서 검색 플랫폼 과제의 중간평가 일정이다."),
         ],
         "relations": [
             ExampleRelation("한빛정보진흥원", PROJECT, "발주", "", "한빛정보진흥원이 과제를 발주했다."),
-            ExampleRelation("가온시큐리티", PROJECT, "수행", "주관기관", "가온시큐리티가 주관기관으로 과제를 수행한다."),
-            ExampleRelation("누리병원", PROJECT, "수요", "수요기관", "누리병원이 과제의 수요기관이다."),
-            ExampleRelation("김예은", "가온시큐리티", "소속", "", "김예은은 가온시큐리티 소속이다."),
-            ExampleRelation("김예은", PROJECT, "참여", "참여 인력", "김예은이 과제 참여 인력으로 등록됐다."),
-            ExampleRelation(PROJECT, "암호문 연산 정확도", "요구", "RFP", "과제 RFP가 암호문 연산 정확도 99% 이상을 요구한다."),
-            ExampleRelation(PROJECT, "암호화 분석 엔진", "산출", "", "암호화 분석 엔진이 과제의 산출물이다."),
-            ExampleRelation("암호화 분석 엔진", "암호문 연산 정확도", "대응", "", "암호화 분석 엔진이 정확도 요구에 대응하며 충족 여부는 언급되지 않았다."),
-            ExampleRelation("암호화 분석 엔진", "CKKS", "사용", "", "암호화 분석 엔진이 CKKS를 쓴다."),
+            ExampleRelation("가온소프트", PROJECT, "수행", "주관기관", "가온소프트가 주관기관으로 과제를 수행한다."),
+            ExampleRelation("누리정밀", PROJECT, "수요", "수요기관", "누리정밀이 과제의 수요기관이다."),
+            ExampleRelation("홍길동", "가온소프트", "소속", "", "홍길동은 가온소프트 소속이다."),
+            ExampleRelation("홍길동", PROJECT, "참여", "참여 인력", "홍길동이 과제 참여 인력으로 등록됐다."),
+            ExampleRelation(PROJECT, "검색 결과 정확도", "요구", "RFP", "과제 RFP가 검색 결과 정확도 99% 이상을 요구한다."),
+            ExampleRelation(PROJECT, "문서 검색 엔진", "산출", "", "문서 검색 엔진이 과제의 산출물이다."),
+            ExampleRelation("문서 검색 엔진", "검색 결과 정확도", "대응", "", "문서 검색 엔진이 정확도 요구에 대응하며 충족 여부는 언급되지 않았다."),
+            ExampleRelation("문서 검색 엔진", "BM25", "사용", "", "문서 검색 엔진이 BM25를 쓴다."),
             ExampleRelation(PROJECT + " 중간평가 2026-09-30", PROJECT, "일정", "중간평가", "2026-09-30 중간평가는 과제의 일정이다."),
         ],
     },
     {
-        "metadata": {"author": "이예서", "record_kind": "source", "source_type": "docs", "title": "스마트시티 데이터 보호 사업 제안서 v2",
+        "metadata": {"author": "김철수", "record_kind": "source", "source_type": "docs", "title": "스마트팩토리 문서 관리 사업 제안서 v2",
                      "url": "https://drive.google.com/file/d/EXAMPLE/view"},
-        "text": "스마트시티 데이터 보호 사업 제안서 v2는 사업의 범위를 정의한다. 이 사업은 가온시큐리티의 SecuVault에 키 관리 기능을 추가한다. "
-                "사업 책임자는 정예진 수석이다. 누리시청과 가온시큐리티는 2025년에도 협력했다.",
+        "text": "스마트팩토리 문서 관리 사업 제안서 v2는 사업의 범위를 정의한다. 이 사업은 가온소프트의 DocuHub에 버전 관리 기능을 추가한다. "
+                "사업 책임자는 이영희 수석이다. 누리시청과 가온소프트는 2025년에도 협력했다.",
         "entities": [
-            ExampleEntity("스마트시티 데이터 보호 사업", "Project", "가온시큐리티의 SecuVault에 키 관리 기능을 추가하는 사업이다."),
-            ExampleEntity("스마트시티 데이터 보호 사업 제안서 v2", "Document", "스마트시티 데이터 보호 사업의 범위를 정의하는 제안서 2판이다."),
-            ExampleEntity("가온시큐리티", "Organization", "SecuVault를 가진 회사이며 2025년에 누리시청과 협력했다."),
-            ExampleEntity("SecuVault", "Product", "가온시큐리티의 제품이며 스마트시티 데이터 보호 사업에서 키 관리 기능이 추가된다."),
-            ExampleEntity("정예진", "Person", "스마트시티 데이터 보호 사업의 책임자인 수석이다."),
-            ExampleEntity("누리시청", "Organization", "2025년에도 가온시큐리티와 협력했다."),
+            ExampleEntity("스마트팩토리 문서 관리 사업", "Project", "가온소프트의 DocuHub에 버전 관리 기능을 추가하는 사업이다."),
+            ExampleEntity("스마트팩토리 문서 관리 사업 제안서 v2", "Document", "스마트팩토리 문서 관리 사업의 범위를 정의하는 제안서 2판이다."),
+            ExampleEntity("가온소프트", "Organization", "DocuHub를 가진 회사이며 2025년에 누리시청과 협력했다."),
+            ExampleEntity("DocuHub", "Product", "가온소프트의 제품이며 스마트팩토리 문서 관리 사업에서 버전 관리 기능이 추가된다."),
+            ExampleEntity("이영희", "Person", "스마트팩토리 문서 관리 사업의 책임자인 수석이다."),
+            ExampleEntity("누리시청", "Organization", "2025년에도 가온소프트와 협력했다."),
         ],
         "relations": [
-            ExampleRelation("스마트시티 데이터 보호 사업 제안서 v2", "스마트시티 데이터 보호 사업", "근거", "제안서", "제안서 v2가 사업의 범위를 정의한다."),
-            ExampleRelation("스마트시티 데이터 보호 사업", "SecuVault", "확장", "키 관리", "사업이 SecuVault에 키 관리 기능을 추가한다."),
-            ExampleRelation("정예진", "스마트시티 데이터 보호 사업", "담당", "책임자", "정예진 수석이 사업 책임자이다."),
-            ExampleRelation("누리시청", "가온시큐리티", OTHER, "협력", "누리시청과 가온시큐리티는 2025년에도 협력했다."),
+            ExampleRelation("스마트팩토리 문서 관리 사업 제안서 v2", "스마트팩토리 문서 관리 사업", "근거", "제안서", "제안서 v2가 사업의 범위를 정의한다."),
+            ExampleRelation("스마트팩토리 문서 관리 사업", "DocuHub", "확장", "버전 관리", "사업이 DocuHub에 버전 관리 기능을 추가한다."),
+            ExampleRelation("이영희", "스마트팩토리 문서 관리 사업", "담당", "책임자", "이영희 수석이 사업 책임자이다."),
+            ExampleRelation("누리시청", "가온소프트", OTHER, "협력", "누리시청과 가온소프트는 2025년에도 협력했다."),
         ],
     },
 ]

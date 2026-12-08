@@ -534,7 +534,7 @@ def test_incomplete_slack_capture_allows_document_publication(tmp_path, monkeypa
 def test_a_two_character_korean_query_is_searched():
     from types import SimpleNamespace
     from company_context.context import search
-    result = asyncio.run(search(SimpleNamespace(version="v", records=[], keyword_index=None), None, "과제"))
+    result = asyncio.run(search(SimpleNamespace(version="v", records=[], keyword_index=None), None, "노바"))
     assert result["results"] == []
     for short in (" 코 ", "AI"):
         with pytest.raises(ValueError):

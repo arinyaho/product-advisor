@@ -45,9 +45,9 @@ def test_every_example_relation_reads_back_as_its_directed_type():
 
 def test_reader_recovers_direction_and_discards_tokens_that_do_not_fit():
     read = ontology.read_relation
-    assert read("유형:담당, PM", "SecuVault", "product", "김민수", "person") == (["담당"], "김민수", "SecuVault", True)
+    assert read("유형:담당, PM", "DocuHub", "product", "김민수", "person") == (["담당"], "김민수", "DocuHub", True)
     assert read("PM,유형：담당", "김민수", "PERSON", "과제", "Project") == (["담당"], "김민수", "과제", True)
-    assert read("유형:담당", "가온시큐리티", "organization", "과제", "project") == ([], "가온시큐리티", "과제", False)
+    assert read("유형:담당", "가온소프트", "organization", "과제", "project") == ([], "가온소프트", "과제", False)
     assert read("유형:사용", "A", "product", "B", "product") == (["사용"], "A", "B", False)
     assert read("유형:기타,유형:소속", "김민수", "person", "가온", "organization") == (["소속"], "김민수", "가온", True)
     assert read("유형:기타", "김민수", "person", "가온", "organization") == (["기타"], "김민수", "가온", False)
