@@ -99,7 +99,7 @@ def source(row, document=None):
 def unstated(names, *sources):
     return {"names": names, "formal_name": None, "period": None, "aliases": [], "client": None, "sector": None, "kind": None,
             "total_budget": None, "org_budgets": [], "annual_budgets": [], "deadlines": [], "participant_orgs": [],
-            "researchers": [], "conflicts": [], "sources": [source(row) for row in sources]}
+            "researchers": [], "manager": None, "conflicts": [], "sources": [source(row) for row in sources]}
 
 
 def about(root, models, profile, name=FORMAL):
@@ -1751,3 +1751,57 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
     project = about(root, models, profile)
     assert project["total_budget"]["value"] == 1_300_000_000
     assert source(later, {"kind": "change_approval", "date": "2026-11-01", "quote": f"{later_title}\n{later_date}"}) in project["sources"]
+
+
+@pytest.mark.parametrize(("quote", "name", "stated"), (
+    ("본 사업 PM: 홍가온", "홍가온", "홍가온"),
+    ("사업 담당: 홍가온 매니저", "홍가온", "홍가온"),
+    ("담당자 홍가온(가온소프트)", "홍가온", "홍가온"),
+    ("이번 달부터 홍가온 님이 PM을 맡습니다.", "홍가온", "홍가온"),
+    ("홍가온 프로젝트 매니저가 착수 회의를 엽니다.", "홍가온", "홍가온"),
+    ("본 사업 PM: 홍가온", "이나래", None),
+    ("본 사업 PM: 홍가온", "홍가", None),
+    ("3 김가온 나래랩 참여연구원 20", "김가온", None),
+    ("본 사업 PM: 홍가온, 나래랩 연구책임자 김가온", "김가온", None),
+    ("홍가온 매니저가 회의록을 공유했습니다.", "홍가온", None),
+    ("홍가온이 담당하는 업무를 정리했습니다.", "홍가온", None),
+), ids=("PM before the name", "담당 before the name and a title after it", "담당자 before the name", "PM after the name",
+        "프로젝트 매니저 after the name", "a name the quote does not write", "part of the name", "a researcher row",
+        "a role that names another person", "a title, not a role", "a verb, not a role"))
+def test_a_manager_is_kept_only_when_the_quote_names_the_role_next_to_the_name(quote, name, stated):
+    assert kept("manager", name, quote) == stated
+
+
+ASSIGNED, HANDED = "사업 담당: 홍가온 매니저", "3월부터 PM은 이나래 매니저가 맡습니다."
+
+
+@pytest.mark.parametrize(("written", "current", "earlier"), (
+    ("2027-03-02T09:00:00+09:00", "이나래", "홍가온"),
+    ("2026-05-01T09:00:00+09:00", "홍가온", "이나래"),
+), ids=("a later message hands it over", "an earlier message is replaced by the plan"))
+def test_the_latest_statement_of_a_manager_gives_the_value_whatever_the_kind_of_its_source(
+        tmp_path, profile, written, current, earlier):
+    plan = DOCUMENT | {"text": f"{NAMED}\n{WRITTEN}\n{ASSIGNED}"}
+    thread = THREAD | {"text": f"{SHORT} {HANDED}", "occurred_at": written}
+    models, _ = chat(stating(*JOINED_CLAIMS, (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, WRITTEN),
+                             (FORMAL, "manager", "홍가온", ASSIGNED), (SHORT, "manager", "이나래", HANDED)))
+    root, _ = build(tmp_path, "generation", [plan, thread], models, profile)
+    project = about(root, models, profile)
+    quoted = {"홍가온": (plan, ASSIGNED), "이나래": (thread, HANDED)}
+    assert project["manager"] == shown(quoted[current][0], value=current, quote=quoted[current][1])
+    assert project["conflicts"] == [shown(quoted[earlier][0], attribute="manager", value=earlier, quote=quoted[earlier][1])]
+
+
+def test_a_later_message_of_one_thread_hands_the_manager_over(tmp_path, profile):
+    first, second = f"[2027-05-10T00:00:00+00:00]\n{SHORT} PM: 홍가온\n\n", f"[2027-07-02T00:00:00+00:00]\n{HANDED}\n\n"
+    spans = [{"ts": ts, "author": "가온", "person_id": None, "url": f"{THREAD['url']}{number}", "occurred_at": at, "updated_at": None,
+              "start": start, "end": start + len(text)}
+             for number, (ts, at, start, text) in enumerate((("1.0", "2027-05-10T00:00:00+00:00", 0, first),
+                                                              ("2.0", "2027-07-02T00:00:00+00:00", len(first), second)))]
+    thread = THREAD | {"text": first + second, "occurred_at": spans[0]["occurred_at"], "message_spans": spans,
+                       "chunking": "slack-messages-v1"}
+    models, _ = chat(stating((SHORT, "manager", "홍가온", f"{SHORT} PM: 홍가온"), (SHORT, "manager", "이나래", HANDED)))
+    root, _ = build(tmp_path, "generation", [thread], models, profile)
+    project = about(root, models, profile, SHORT)
+    assert project["manager"] == shown(thread, value="이나래", quote=HANDED)
+    assert project["conflicts"] == [shown(thread, attribute="manager", value="홍가온", quote=f"{SHORT} PM: 홍가온")]

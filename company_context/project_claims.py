@@ -59,6 +59,11 @@ DOCUMENT_TYPES = ("docs", "upload", "notion")
 MESSAGE_TYPES = ("slack", "user_update")
 FENCE = re.compile(r"```[A-Za-z]*")
 MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has already folded ㈜ and （주） to (주).
+# A word that names the person who runs a 사업, and its end, so that 담당하는 names no role.
+ROLE = re.compile(r"(?:(?<![A-Za-z])PM(?![A-Za-z])|담당자?|(?:프로젝트|사업|과제)\s*(?:매니저|관리자))(?:\s*매니저)?" + WORD_END)
+# What may stand between that word and a name: spaces and punctuation, and after a name its title (님, 씨, 매니저) and a particle.
+GAP = r"[\s:=()·,/-]*"
+TITLE = r"(?:\s*(?:님|씨|매니저))?" + WORD_END
 NAMED_KIND = re.compile(r"(?P<change_approval>변경\s*(?:승인|협약))|(?P<agreement_plan>협약|계획서)|(?P<proposal>제안서|신청서)")
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 PROJECT = "project"  # LightRAG stores entity types in lower case.
@@ -78,6 +83,7 @@ Write an amount as a whole number of 원, converting 천원, 만원, 백만원 o
 - deadline: a stated due date, as {"date": date, "what": the report, evaluation or delivery due, as written without the verb}.
 - participant_org: an organization taking part, as {"name": name, "role": "주관", "공동", "위탁" or "수요처"}.
 - researcher: one row of a researcher table (참여연구원), as {"name": name, "org": the organization (소속기관) or null, "role": "책임" for a 연구책임자, 공동연구책임자 or 위탁연구책임자 and "참여" for any other researcher, "rate": the participation rate in percent (30 for 0.30 where no % is written) or null, "start": date or null, "end": date or null}.
+- manager: the person of the organization that keeps this source who runs the project (PM, 사업 담당), as their name alone without a title, only from a sentence or row that writes the role next to the name (PM: 홍가온, 사업 담당: 홍가온 매니저, 홍가온 님이 PM을 맡습니다); never a researcher or a participating organization's person.
 - document: what this source is, as {"kind": "proposal", "agreement_plan" (협약서 or 협약 사업계획서), "change_approval" (변경 승인) or "other", "date": the document's date or null}, quoting the sentence that names the kind (제안서, 신청서, 협약, 사업계획서, 변경 승인, 변경 협약), with the date when it states one; when the date stands on another line, as on a cover page, add a second document claim with the same kind that quotes the date's line.
 Write one JSON object per line and nothing else: {"chunk": N, "project": "<a name from the list, copied exactly>", "attribute": "<one of the above>", "value": <the value>, "quote": "<the sentence or table row that states it, copied exactly from chunk N>", "unit_quote": "<for an amount whose unit the quote does not write, the header or cell text that states it, copied exactly from any chunk, else null>"}.
 If the text states none of these, reply with exactly NONE.
@@ -89,7 +95,7 @@ class Claim(NamedTuple):
     chunk_id: str
     project: str
     attribute: Literal["formal_name", "total_period", "alias", "client", "sector", "kind", "total_budget", "org_budget",
-                       "annual_budget", "deadline", "participant_org", "researcher", "document"]
+                       "annual_budget", "deadline", "participant_org", "researcher", "manager", "document"]
     value: str | int | dict
     quote: str
     unit_quote: str | None = None
@@ -132,10 +138,10 @@ NAMED_FAILURES = 2
 
 def stage():
     patterns = (ANNUAL, WHOLE, YEAR_MONTH, DATE, SECTION, END, YEARLESS, ORDINAL, NUMBER, SPACED, AMOUNT, PART, BARE, UNIT,
-                CURRENCY, YEAR, FENCE, MARKS, NAMED_KIND)
+                CURRENCY, YEAR, FENCE, MARKS, ROLE, NAMED_KIND)
     return context.digest({"number": STAGE_NUMBER, "prompt": PROMPT, "window": WINDOW_CHARACTERS, "names": MAX_NAMES,
                            "checks": [MIN_QUOTE, *(pattern.pattern for pattern in patterns), SCALES, AMOUNTS, SECTORS, KINDS,
-                                      ORGANIZATION_ROLES, RESEARCHER_ROLES, DOCUMENTS, MESSAGE_TYPES]})
+                                      ORGANIZATION_ROLES, RESEARCHER_ROLES, DOCUMENTS, MESSAGE_TYPES, GAP, TITLE]})
 
 
 def normal(text):
@@ -416,16 +422,22 @@ def unit(quote, unit_quote, before, texts):
     return 1 if nearest == {1} or not nearest and not any(units(text) - {1} for text in texts) else None
 
 
-def written_on(corpus, source, chunk_id, quote):
+def written_at(corpus, source, chunk_id, quote):
+    """When the quote was written: the time of the message span that holds it, or else the record's."""
     row, chunk = corpus.records[source], corpus.chunks[chunk_id]
-    if row["source_type"] not in MESSAGE_TYPES:
-        return None
     if "messages" in chunk:
         held = [message["occurred_at"] for message in chunk["messages"]
                 if quote in normal(row["text"][message["start"]:message["end"]])]
     else:
         held = [row["occurred_at"] or row["updated_at"]]
-    return context.timestamp(held[0]).date() if held and held[0] else None
+    return context.timestamp(held[0]) if held and held[0] else None
+
+
+def written_on(corpus, source, chunk_id, quote):
+    if corpus.records[source]["source_type"] not in MESSAGE_TYPES:
+        return None
+    written = written_at(corpus, source, chunk_id, quote)
+    return written and written.date()
 
 
 def text(value, quote):
@@ -433,6 +445,14 @@ def text(value, quote):
     if not value or value not in quote.text:
         raise Unstated
     return value
+
+
+def manager(value, quote):
+    name = text(value, quote)
+    written = re.escape(name)
+    if not re.search(rf"(?:{ROLE.pattern}){GAP}{written}{TITLE}|(?<!\w){written}{TITLE}{GAP}(?:{ROLE.pattern})", quote.text):
+        raise Unstated
+    return name
 
 
 def one_of(*allowed):
@@ -601,6 +621,7 @@ CHECKS = {
     "participant_org": lambda value, quote: fields(value, quote, name=text, role=one_of(*ORGANIZATION_ROLES)),
     "researcher": lambda value, quote: fields(value, quote, name=text, org=optional(text), role=one_of(*RESEARCHER_ROLES),
                                               rate=nullable(rate)) | span(value, quote),
+    "manager": manager,
     "document": lambda value, quote: fields(value, quote, kind=document_kind, date=optional(day)),
 }
 
@@ -657,6 +678,7 @@ SHOWN = {
     "org_budget": ("org_budgets", lambda value: key(value["name"])),
     "annual_budget": ("annual_budgets", lambda value: value["year"]), "deadline": ("deadlines", whole),
     "participant_org": ("participant_orgs", lambda value: key(value["name"])), "researcher": ("researchers", whole),
+    "manager": ("manager", None),
 }
 
 
@@ -732,6 +754,12 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
     found.sort(key=lambda claim: document(claim, "date") or "", reverse=True)
     found.sort(key=lambda claim: DOCUMENTS.index(document(claim, "kind") or "other"))
 
+    def stated_at(claim):
+        """When a claim was stated: its source's document date, or else when its quote was written."""
+        if stated := document(claim, "date"):
+            return datetime.fromisoformat(stated).replace(tzinfo=timezone.utc)
+        return written_at(corpus, claim.source_id, claim.chunk_id, claim.quote) or datetime.min.replace(tzinfo=timezone.utc)
+
     def shown(claim, **label):
         row = corpus.records[claim.source_id]
         return {**label, **(claim.value if isinstance(claim.value, dict) else {"value": claim.value}), "quote": claim.quote,
@@ -745,6 +773,8 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
         project, conflicts = {"names": names}, []
         for attribute, (field, identity) in SHOWN.items():
             given = [claim for claim in stated if claim.attribute == attribute]
+            if attribute == "manager":  # A handover is stated later, in whatever kind of source.
+                given.sort(key=stated_at, reverse=True)
             first = [claim for claim in given if claim.source_id == given[0].source_id]
             disagreeing = []
             if attribute == "researcher":
