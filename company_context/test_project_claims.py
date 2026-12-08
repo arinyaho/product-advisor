@@ -1301,16 +1301,21 @@ def test_a_chunk_whose_own_reply_passes_the_output_limit_leaves_its_source_unrea
     assert about(root, models, profile)["researchers"] == []
 
 
-def kept(attribute, value, quote, unit_quote=None, window=()):
-    """The value claims.checked keeps from a document's reply row whose quote, after its unit_quote, is in the window's
-    first chunk, beside the other chunks of window; None when it drops the row."""
-    texts = [" ".join(filter(None, (FORMAL, unit_quote, quote))), *window]
+def kept_in(texts, attribute, value, quote, unit_quote=None, chunk=1):
+    """The value claims.checked keeps from a document's reply row about chunk of a window of texts; None when it drops the
+    row."""
     corpus = SimpleNamespace(chunks={f"chunk-{number}": {"text": text} for number, text in enumerate(texts, 1)},
                              records={"source": {"source_type": "docs", "occurred_at": None, "updated_at": None}})
-    row = {"chunk": 1, "project": FORMAL, "attribute": attribute, "value": value, "quote": quote, "unit_quote": unit_quote}
+    row = {"chunk": chunk, "project": FORMAL, "attribute": attribute, "value": value, "quote": quote, "unit_quote": unit_quote}
     claim = claims.checked(row, "source", {number: f"chunk-{number}" for number in range(1, len(texts) + 1)}, corpus,
                            {claims.key(FORMAL): FORMAL})
     return claim and claim.value
+
+
+def kept(attribute, value, quote, unit_quote=None, window=()):
+    """The value claims.checked keeps from a document's reply row whose quote, after its unit_quote, is in the window's
+    first chunk, beside the other chunks of window; None when it drops the row."""
+    return kept_in([" ".join(filter(None, (FORMAL, unit_quote, quote))), *window], attribute, value, quote, unit_quote)
 
 
 @pytest.mark.parametrize(("quote", "value", "unit_quote", "stated"), (
@@ -1512,3 +1517,67 @@ def test_one_sources_row_of_a_researcher_without_an_organization_joins_the_one_r
         *(shown(document, **person, **unstated_period, quote=flat(row)) for person, row in zip(listed_people[1:], full[1:]))]
     assert project["conflicts"] == [shown(document, attribute="researcher", **person, **unstated_period, quote=row)
                                     for person, row in zip(briefly[1:], summary[1:])]
+
+
+GROSS, EQUIPMENT, ROW = "총괄 예산표 (단위: 천원)\n기관 정부출연금\n누리랩 300,000", "기관별 장비 예산 (단위: 백만원)\n기관 장비비", "가온소프트 900 900"
+
+
+@pytest.mark.parametrize(("texts", "chunk", "amount", "unit_quote", "stated"), (
+    ([f"{FORMAL} {GROSS}", f"{EQUIPMENT}\n{ROW}"], 2, 900_000_000, "(단위: 백만원)", 900_000_000),
+    ([f"{FORMAL} {GROSS}", f"{EQUIPMENT}\n{ROW}"], 2, 900_000, "(단위: 천원)", None),
+    ([f"{FORMAL} {GROSS}\n{EQUIPMENT}\n{ROW}"], 1, 900_000, "(단위: 천원)", None),
+    ([f"{FORMAL} {EQUIPMENT}\n{ROW}", "기타 경비 금액(원) 내역"], 1, 900, "금액(원)", None),
+    ([f"{FORMAL} {ROW}", f"{GROSS}"], 1, 900_000, "(단위: 천원)", None),
+), ids=("its own table's header", "another table's header in an earlier chunk", "another table's header earlier in its chunk",
+        "a 원 header later in the window", "a header only after it"))
+def test_a_number_takes_the_unit_stated_nearest_before_it_and_a_unit_quote_stating_another_is_dropped(
+        texts, chunk, amount, unit_quote, stated):
+    value = {"name": "가온소프트", "amount": amount}
+    assert kept_in(texts, "org_budget", value, ROW, unit_quote, chunk) == (stated and value)
+
+
+@pytest.mark.parametrize(("quote", "claimed", "stored"), (
+    ("1 김가온 가온소프트 연구책임자 0.30", 0.3, 30),
+    ("김가온 가온소프트 연구책임자 참여율(%) 1.0", 1, 1),
+    ("김가온 가온소프트 연구책임자 참여율(%) 0.5", 0.5, 0.5),
+    ("김가온 가온소프트 연구책임자 참여율(%) 0.5", 50, None),
+), ids=("a fraction", "1.0 in a % column", "0.5 in a % column", "a % column's 0.5 is not 50"))
+def test_a_decimal_is_a_fraction_only_when_its_quote_writes_no_percent_sign(quote, claimed, stored):
+    value = PERSON | {"rate": claimed, "start": None, "end": None}
+    assert kept("researcher", value, quote) == (stored and value | {"rate": stored})
+
+
+@pytest.mark.parametrize("reverse", (False, True), ids=("in order", "reversed"))
+def test_one_sources_yearly_rows_without_an_organization_give_one_row_each_with_the_organization(tmp_path, profile, reverse):
+    listed_row = "김가온 가온소프트 참여연구원 30"
+    yearly = ("1차년도 김가온 참여연구원 30 2026.04.01~2026.12.31", "2차년도 김가온 참여연구원 30 2027.01.01~2027.12.31")
+    periods = (FIRST_YEAR, {"start": "2027-01-01", "end": "2027-12-31"})
+    person = {"name": "김가온", "role": "참여", "rate": 30}
+    document = DOCUMENT | {"text": "\n".join([NAMED, listed_row, *yearly])}
+    stated = [(FORMAL, "researcher", person | {"org": None} | period, row) for period, row in zip(periods, yearly)]
+    models, _ = chat(stating((FORMAL, "researcher", person | {"org": "가온소프트", "start": None, "end": None}, listed_row),
+                             *(stated[::-1] if reverse else stated)))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    project = about(root, models, profile)
+    assert project["researchers"] == [shown(document, **person, org="가온소프트", **period, quote=f"{listed_row}\n{row}")
+                                      for period, row in zip(periods, yearly)]
+    assert project["conflicts"] == []
+
+
+def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date(tmp_path, profile):
+    # The later approval was edited first; each cover gives its title on one line and its date on the next.
+    title = f"{FORMAL} 사업계획 변경 승인"
+    later_title, later_date, earlier_title, earlier_date = f"{title} (2차)", "승인일: 2026년 11월 1일", f"{title} (1차)", "승인일: 2026년 9월 1일"
+    later = DOCUMENT | {"text": f"{later_title}\n{later_date}\n총사업비: 1,300,000천원", "updated_at": "2026-11-02T00:00:00+00:00"}
+    earlier = other_document(f"{earlier_title}\n{earlier_date}\n총사업비: 1,400,000천원") | {"updated_at": "2026-12-05T00:00:00+00:00"}
+    models, _ = chat(stating(
+        (FORMAL, "document", {"kind": "change_approval", "date": "2026-11-01"}, later_date),
+        (FORMAL, "document", {"kind": "change_approval", "date": None}, later_title),
+        (FORMAL, "document", {"kind": "change_approval", "date": None}, earlier_title),
+        (FORMAL, "document", {"kind": "change_approval", "date": "2026-09-01"}, earlier_date),
+        (FORMAL, "total_budget", 1_300_000_000, "총사업비: 1,300,000천원"),
+        (FORMAL, "total_budget", 1_400_000_000, "총사업비: 1,400,000천원")))
+    root, _ = build(tmp_path, "generation", [later, earlier], models, profile)
+    project = about(root, models, profile)
+    assert project["total_budget"]["value"] == 1_300_000_000
+    assert source(later, {"kind": "change_approval", "date": "2026-11-01", "quote": f"{later_title}\n{later_date}"}) in project["sources"]
