@@ -1,4 +1,3 @@
-"""The claim stage of `build-batch` and the `projects` command, over a fake chat model."""
 import asyncio
 from io import StringIO
 import json
@@ -30,9 +29,6 @@ PROJECTS = ((FORMAL, FORMAL, "Project"), (SHORT, SHORT, "Project"))
 
 
 def chat(reply, entities=PROJECTS):
-    """A fake chat model whose extraction finds each `(needle, name, type)` entity whose needle the text holds, and
-    whose claim stage answers `reply(window, system_prompt)`; `sent` keeps the prompts of each and the most claim calls
-    that were in flight at once."""
     sent = {"extraction": [], "claims": [], "most": 0}
     active = 0
 
@@ -58,8 +54,6 @@ def chat(reply, entities=PROJECTS):
 
 
 def stating(*stated):
-    """Reply as a model that states each (project, attribute, value, quote) whose quote a chunk of the window
-    holds and whose project the request lists."""
     def reply(window, system_prompt):
         parts = re.split(r"^\[chunk ([0-9]+)\]$", window, flags=re.MULTILINE)
         lines = [json.dumps({"chunk": int(number), "project": project, "attribute": attribute, "value": value,
@@ -158,7 +152,6 @@ def test_a_total_period_needs_the_year_and_month_of_each_end_as_a_pair_in_its_qu
     models, _ = chat(stating((FORMAL, "total_period", WHOLE, quote)))
     root, built = build(tmp_path, "generation", [document], models, profile)
     periods = [project["period"] for project in listed(root, models, profile)["projects"] if FORMAL in project["names"]]
-    # The quote is shown as the checks compare it, with full-width characters folded.
     assert periods == [shown(document, **WHOLE, quote=unicodedata.normalize("NFKC", quote)) if kept else None]
     assert built["claims_dropped"] == (0 if kept else 1)
 
@@ -208,7 +201,6 @@ def test_sources_over_the_chunk_budget_wait_for_the_next_batch_apart_from_the_re
     monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)
     models, sent = chat(JOINED)
     first, built = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
-    # A caller checks that the records indexed and the records left add up to the records it sent.
     assert len(built["indexed"]) + built["remaining"] == 2
     assert (built["remaining"], built["claims_remaining"]) == (0, 1)
     assert (len(sent["claims"]), listed(first, models, profile)["pending_sources"]) == (1, 1)
@@ -279,7 +271,7 @@ def test_a_reply_inside_a_code_fence_is_read(tmp_path, profile):
 
 
 KEY = "synthetic-api-key"
-UNQUOTED = ("내부 단가", "회의 자료")  # DOCUMENT's text outside its quotes, and THREAD's text
+UNQUOTED = ("내부 단가", "회의 자료")
 
 
 def answered(content, finish="stop"):
@@ -287,8 +279,6 @@ def answered(content, finish="stop"):
 
 
 def served(tmp_path, monkeypatch, capsys, claim):
-    """A runner of the command line over a fake HTTP model whose extraction finds FORMAL and SHORT as the text holds
-    them and whose claim calls get `claim(prompt, system)`."""
     settings = tmp_path / "settings"
     settings.mkdir(mode=0o700)
     graph.private_textbooks.write(settings / "settings.json", {**SETTINGS, "chat_key": KEY, "embedding_key": KEY})
@@ -364,7 +354,6 @@ def test_a_source_whose_read_keeps_failing_leaves_the_other_sources_read(tmp_pat
 
     def claim(prompt, system):
         reads.append("thread" if THREAD["text"] in prompt else "document")
-        # THREAD's read always fails and DOCUMENT's fails the first time, after the model client has refused it once.
         return unavailable() if reads[-1] == "thread" or reads.count("document") == 1 else answered(JOINED(prompt, system))
 
     run = served(tmp_path, monkeypatch, capsys, claim)
@@ -380,12 +369,11 @@ def test_a_source_whose_read_keeps_failing_leaves_the_other_sources_read(tmp_pat
 
 def test_a_claim_reply_still_cut_off_after_its_retry_leaves_the_source_unread(tmp_path, monkeypatch, capsys):
     sleep = asyncio.sleep
-    monkeypatch.setattr(asyncio, "sleep", lambda delay, *args: sleep(min(delay, .01), *args))  # The retry waits 5 seconds.
+    monkeypatch.setattr(asyncio, "sleep", lambda delay, *args: sleep(min(delay, .01), *args))
     cut = [True]
 
     def claim(prompt, system):
         full = JOINED(prompt, system)
-        # Two whole lines and the start of a third, as a reply that reached its token limit.
         return answered(full.rpartition("\n")[0] + '\n{"chunk": 1, "pro', "length") if cut[0] else answered(full)
 
     run = served(tmp_path, monkeypatch, capsys, claim)
@@ -415,7 +403,6 @@ def test_two_projects_whose_claims_state_the_same_formal_name_are_one_project(tm
 
 
 def other_document(text):
-    """A second Drive document, edited after DOCUMENT."""
     identity = "Other_File-34"
     return DOCUMENT | {"source_id": f"drive:{identity}", "url": f"https://drive.google.com/file/d/{identity}/view",
                        "title": "다른 문서", "text": text, "updated_at": "2026-12-01T00:00:00+00:00",

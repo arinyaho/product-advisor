@@ -1,4 +1,3 @@
-"""Claims about the graph's Project entities, each quoted from a source, and the 사업 they group into (docs/project-claims.md)."""
 import asyncio
 from datetime import date, datetime, timezone
 import fcntl
@@ -22,7 +21,7 @@ WHOLE = re.compile(r"(?:총|전체)\s*(?:사업|수행|연구|협약)?\s*기간"
 # A year, then a month after a date separator, or after 년 and before 월 so that "2026년 4개" holds no month.
 YEAR_MONTH = re.compile(r"(?<![0-9])([0-9]{4})\s*(?:[./-]\s*([0-9]{1,2})(?![0-9])|년\s*([0-9]{1,2})\s*월)")
 FENCE = re.compile(r"```[A-Za-z]*")
-MARKS = re.compile(r"[「」『』《》]|\(주\)")  # Brackets around a name and a company mark, after NFKC folds ㈜ and （주） to (주)
+MARKS = re.compile(r"[「」『』《》]|\(주\)")  # NFKC has already folded ㈜ and （주） to (주).
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 PROJECT = "project"  # LightRAG stores entity types in lower case.
 PROMPT = """You read one company source and report what it states about the projects (사업, 과제, 과업) it names.
@@ -46,7 +45,6 @@ class Claim(NamedTuple):
 
 
 class Entry(TypedDict):
-    """A source's claims, made under `stage` from the source's `documents` about its Project `names`."""
     stage: str
     documents: list[str]
     names: list[str]
@@ -55,7 +53,6 @@ class Entry(TypedDict):
 
 
 class Failure(TypedDict):
-    """A source's read that failed, under `stage` from the source's `documents` about its Project `names`, at `failed_at`."""
     stage: str
     documents: list[str]
     names: list[str]
@@ -63,39 +60,33 @@ class Failure(TypedDict):
 
 
 class Store(TypedDict):
-    """`claim-responses.json`: each source's latest entry, and its latest read that failed since."""
     entries: dict[str, Entry]
     failures: dict[str, Failure]
 
 
 class Claims(TypedDict):
-    """`claims.json` of a generation: the stage its build ran and each source's entry."""
     stage: str | None
     sources: dict[str, Entry]
 
 
-FAILED = object()  # What a window whose model call failed, or whose reply was still cut off after its retry, answers.
-UNASKED = object()  # What a window answers when the model client already refuses calls after another's failure.
+FAILED = object()
+UNASKED = object()
 
 
 def stage():
-    """The digest of the stage's rules: a new one reruns the stage over existing generations, never the graph."""
     return context.digest({"number": STAGE_NUMBER, "prompt": PROMPT, "window": WINDOW_CHARACTERS, "names": MAX_NAMES,
                            "checks": [MIN_QUOTE, ANNUAL.pattern, WHOLE.pattern, YEAR_MONTH.pattern, FENCE.pattern]})
 
 
 def normal(text):
-    """Text as the checks compare it: NFKC, which folds full-width characters, with whitespace collapsed."""
     return " ".join(unicodedata.normalize("NFKC", text).split())
 
 
 def key(name):
-    """A name as joins and conflicts compare it: NFKC, without brackets, company marks or whitespace."""
     return "".join(MARKS.sub("", unicodedata.normalize("NFKC", name)).split())
 
 
 async def project_names(corpus, rag, nodes):
-    """The Project entities each source's document names, at most MAX_NAMES, for the sources that name one, in corpus order."""
     projects = {node["id"] for node in nodes if node.get("entity_type") == PROJECT}
     if not projects:
         return {}
@@ -106,7 +97,6 @@ async def project_names(corpus, rag, nodes):
 
 
 def load(store) -> Store:
-    """The claims store; a store that cannot be read counts as empty."""
     try:
         held = json.loads(store.read_text())
         return {"entries": dict(held["entries"]), "failures": dict(held["failures"])}
@@ -115,13 +105,10 @@ def load(store) -> Store:
 
 
 def save(store, read, failed, requested):
-    """Add the entries just read and the reads that failed to the store, and drop the sources the request no longer holds.
-
-    The store is written through `<store>.partial`, a name the caller knows to delete if a crash leaves it."""
     with os.fdopen(os.open(store.with_name(store.name + ".lock"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         held = load(store)
-        partial = store.with_name(store.name + ".partial")
+        partial = store.with_name(store.name + ".partial")  # The caller deletes this name if a crash leaves it.
         with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
             json.dump({"entries": {source: entry for source, entry in held["entries"].items() if source in requested} | read,
                        "failures": {source: failure for source, failure in held["failures"].items()
@@ -132,19 +119,11 @@ def save(store, read, failed, requested):
 
 
 async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> tuple[dict[str, Entry], dict]:
-    """Each source's entry for the generation, and the reply's counts (docs/project-claims.md, Stage).
-
-    A stored entry counts while the source's documents and Project names are unchanged, and one from another stage stays
-    until the source is read under this one. Sources without an entry of this stage are read up to BATCH_CHUNKS chunks,
-    every window of every source sharing the `parallelism` pool: first those not tried under this stage, in corpus order,
-    then those whose read failed, the longest-failed first, so a source that keeps failing neither keeps the others
-    unread nor goes ahead of a source that failed before it."""
     current = stage()
     named = await project_names(corpus, rag, nodes)
     basis = {source: {"documents": [corpus.document_ids[source]], "names": names} for source, names in named.items()}
 
     def made_now(record, source):
-        """Whether a stored record was made from the source's documents about its Project names as they are now."""
         return source in basis and all(record.get(field) == value for field, value in basis[source].items())
 
     held = load(store)
@@ -152,6 +131,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> 
     failed_at = {source: failure["failed_at"] for source, failure in held["failures"].items()
                  if made_now(failure, source) and failure.get("stage") == current}
     chosen, chunks = [], 0
+    # Untried sources first, then the longest-failed, so one that keeps failing neither starves the others nor jumps the queue.
     for source in sorted((source for source in named if entries.get(source, {}).get("stage") != current),
                          key=lambda source: failed_at.get(source, "")):
         chunks += len(corpus.source_chunks[source])
@@ -168,7 +148,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> 
             text = "\n\n".join(f"[chunk {number}]\n{corpus.chunks[chunk_ids[number - 1]]['text']}" for number in window)
             try:
                 reply = await models.extract(text, system_prompt=PROMPT + " " + json.dumps(named[source], ensure_ascii=False))
-            except Exception:  # A failed model call leaves the source for a later batch; `claims_error` reports it.
+            except Exception:
                 return FAILED
         # Extraction keeps the whole lines of a reply still cut off after its retry; here they could lack claims and parse.
         return FAILED if isinstance(reply, TruncatedResponse) else parse(reply)
@@ -206,7 +186,6 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> 
 
 
 def windows(corpus, chunk_ids):
-    """Chunk numbers, from 1, in groups of whole chunks of up to WINDOW_CHARACTERS characters."""
     window, size = [], 0
     for number, chunk_id in enumerate(chunk_ids, 1):
         length = len(corpus.chunks[chunk_id]["text"])
@@ -219,7 +198,6 @@ def windows(corpus, chunk_ids):
 
 
 def parse(reply):
-    """The reply's JSON objects, or None when a line is neither one, NONE nor a Markdown code fence."""
     rows = []
     for line in filter(None, map(str.strip, reply.splitlines())):
         if line == "NONE" or FENCE.fullmatch(line):
@@ -235,8 +213,6 @@ def parse(reply):
 
 
 def checked(row, source, window, corpus, names) -> Claim | None:
-    """The claim the row states about one of `names`, the source's Project names by `key`, or None when it fails a check
-    of docs/project-claims.md."""
     chunk, project, attribute, value, quote = (row.get(field) for field in ("chunk", "project", "attribute", "value", "quote"))
     project = names.get(key(project)) if isinstance(project, str) else None
     if type(chunk) is not int or chunk not in window or project is None or not isinstance(quote, str):
@@ -269,7 +245,7 @@ def period(value, quote):
 
 
 async def entity_sources(corpus, rag, nodes):
-    """Each Project entity's sources: those of every chunk LightRAG tracks for it, not only the ones its node keeps."""
+    # A node keeps at most max_source_ids_per_entity chunk IDs; entity_chunks tracks all of them.
     held = {node["id"]: node for node in nodes if node.get("entity_type") == PROJECT}
     tracked = await rag.entity_chunks.get_by_ids(list(held))
     return {name: {corpus.native_chunks[chunk]["source_id"]
@@ -279,8 +255,6 @@ async def entity_sources(corpus, rag, nodes):
 
 
 def groups(names, claims, named):
-    """Union-find over the Project entity names: two join only when a claim states it, and an alias only with a Project
-    `named[source]` holds for the claim's source (docs/project-claims.md, Grouping)."""
     parent = {name: name for name in names}
 
     def find(name):
@@ -307,7 +281,6 @@ def groups(names, claims, named):
 
 
 async def projects(corpus, rag, claimed: Claims, exclude, approved):
-    """The `projects` reply: the 사업 the Project entities group into, each value with its quote and source."""
     nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
     excluded = set(exclude)
     held = {name: sources - excluded for name, sources in (await entity_sources(corpus, rag, nodes)).items()
@@ -319,7 +292,6 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
         value = corpus.records[claim.source_id]["updated_at"]
         return context.timestamp(value) if value else datetime.min.replace(tzinfo=timezone.utc)
 
-    # The most formal source first, and the latest edit first within it.
     found = sorted(sorted((Claim(**row) for entry in entries.values() for row in entry["claims"]
                            if row["project"] in held and approved(corpus.records[row["source_id"]])),
                           key=updated, reverse=True),

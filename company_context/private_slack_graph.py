@@ -454,8 +454,6 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         return {**source, "records": unchanged + batch + retained}, previous if reuse else None
 
     async def claim(corpus, rag, models, nodes):
-        """Run the claim stage over the built generation and write its claims before it is published. A failed model
-        call leaves its sources for a later batch and is logged, and the generation is still published."""
         sources, counts = await project_claims.extract(corpus, rag, models, nodes, root.parent / CLAIM_STORE,
                                                        {row["source_id"] for row in source["records"]}, parallelism)
         private_textbooks.write(root / CLAIMS, {"stage": project_claims.stage(), "sources": sources})
