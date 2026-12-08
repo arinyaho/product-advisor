@@ -126,9 +126,11 @@ class BuildFailure(RuntimeError):
     def __init__(self, code, index, detail=None):
         super().__init__(code)
         self.result = {"error": code}
-        self.detail = detail or {}
-        if type(self.detail.get("http_status")) is int:
-            self.result["http_status"] = self.detail["http_status"]
+        self.detail = dict(detail or {})
+        # Only a 4xx or 5xx is a failure status; a call that failed after a 2xx reply has none to report.
+        status = self.detail.pop("http_status", None)
+        if type(status) is int and status >= 400:
+            self.result["http_status"] = self.detail["http_status"] = status
         try:
             progress = json.loads((index / "progress.json").read_text())
             processed, total = progress["completed_sources"], progress["total_sources"]

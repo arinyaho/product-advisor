@@ -567,6 +567,34 @@ def test_a_model_http_failure_answers_its_status_and_logs_the_provider_error_typ
     assert "synthetic private source text" not in log and "Synthetic prompt" not in log
 
 
+def test_a_build_that_fails_after_an_ok_reply_answers_no_http_status(tmp_path, monkeypatch, capsys):
+    settings = tmp_path / "settings"
+    settings.mkdir(mode=0o700)
+    graph.private_textbooks.write(settings / "settings.json", SETTINGS)
+
+    async def post(url, json, headers):
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [{"finish_reason": "stop", "message": {"content": ""}}]})
+
+    async def extract_once(_source, index, models, **_kwargs):
+        index.mkdir()
+        await models.extract("Synthetic prompt")
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    monkeypatch.setattr(sys, "stdin", StringIO(json.dumps({"revision": "a" * 64, "records": [record()]})))
+    monkeypatch.setattr(graph.os, "umask", lambda _: None)
+    args = SimpleNamespace(root=str(tmp_path / "graph"), model_settings_root=str(settings), parallelism=1,
+                           workspace_sources=False, command="build")
+    with (patch.object(graph.context, "build", side_effect=extract_once),
+          patch.object(graph.context.httpx, "AsyncClient", return_value=client),
+          patch.object(graph.context.asyncio, "sleep", AsyncMock()), pytest.raises(SystemExit)):
+        graph.cli(args)
+    assert json.loads(capsys.readouterr().out) == {"error": "local_extraction_failed"}
+    log = (tmp_path / graph.FAILURE_LOG).read_text()
+    assert "local_extraction_failed" in log and "http_status" not in log
+
+
 @pytest.mark.parametrize("failure, answer", [
     (graph.ModelSettingsFailure("graph_model_profile_changed"), {"error": "graph_model_profile_changed"}),
     (graph.BuildFailure("graph_index_failed", Path("/nonexistent")), {"error": "graph_index_failed"}),
