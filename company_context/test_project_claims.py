@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import inspect
 from io import StringIO
 import json
@@ -480,6 +481,29 @@ def test_a_stopped_build_batch_keeps_the_claims_of_each_source_it_finished(tmp_p
     stopping[0] = False
     reply = json.loads(run("build-batch", "generation-2", batch))
     assert (reply["claims_remaining"], asked) == (0, ["document", "thread", "thread"])
+
+
+def test_a_full_disk_while_the_stage_runs_fails_neither_the_batch_nor_its_claims(tmp_path, monkeypatch, capsys):
+    opened, replace, full = os.open, os.replace, [True]
+
+    def open_store(path, *args, **kwargs):
+        name = Path(path).name
+        if full[0] and name.startswith(graph.CLAIM_STORE) and not name.endswith(".lock"):
+            full[0] = False  # The first source's write finds the disk full; space is back for the later ones.
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(path))
+        return opened(path, *args, **kwargs)
+
+    def replace_progress(source, target):
+        if Path(target).name == "progress.json":
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(target))
+        return replace(source, target)
+
+    run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(JOINED(prompt, system)))
+    monkeypatch.setattr(os, "open", open_store)
+    monkeypatch.setattr(os, "replace", replace_progress)
+    reply = json.loads(run("build-batch", "generation-1", {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}))
+    assert (reply["claims_remaining"], reply["claims_error"], full[0]) == (0, None, False)
+    assert set(claims.load(tmp_path / "generations" / graph.CLAIM_STORE)["entries"]) == {DOCUMENT["source_id"], THREAD["source_id"]}
 
 
 def test_a_line_a_crash_cut_off_in_the_journal_loses_no_later_source(tmp_path, profile):

@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import re
+import sys
 from typing import Literal, NamedTuple, TypedDict
 import unicodedata
 
@@ -200,12 +201,18 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     asks = {source: list(windows(corpus, corpus.source_chunks[source])) for source in chosen}
     replies, read, failed, dropped = {source: {} for source in chosen}, {}, {}, 0
 
+    def try_write(write, *args):
+        try:
+            write(*args)
+        except OSError as error:  # Failing the batch would discard its entity extraction; the stage's last save stores its reads.
+            print(f"The claim stage goes on without a write: {error}", file=sys.stderr)
+
     def finish(source):
         nonlocal dropped
         answered = [(window, replies[source][number]) for number, window in enumerate(asks[source])]
         if any(rows is FAILED for _, rows in answered):
             failed[source] = {"stage": current, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat()}
-            record(store, {}, {source: failed[source]})
+            try_write(record, store, {}, {source: failed[source]})
             return
         if any(rows is UNASKED for _, rows in answered):
             return
@@ -222,14 +229,14 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
                     else:
                         dropped += 1
         read[source] = entry
-        record(store, {source: entry}, {})
+        try_write(record, store, {source: entry}, {})
 
     async def answer(source, number):
         replies[source][number] = await ask(source, asks[source][number])
         # Nothing between the reply and here yields, so a batch stopped at any call has stored every source answered before it.
         if len(replies[source]) == len(asks[source]):
             finish(source)
-        report()
+        try_write(report)
 
     await asyncio.gather(*(answer(source, number) for source in chosen for number in range(len(asks[source]))))
     save(store, read, failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
