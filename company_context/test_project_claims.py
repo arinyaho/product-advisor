@@ -244,16 +244,17 @@ def test_the_claims_store_is_written_through_a_partial_file_the_caller_knows(tmp
     assert {pair for pair in renamed if pair[1] == graph.CLAIM_STORE} == {(graph.CLAIM_STORE + ".partial", graph.CLAIM_STORE)}
 
 
-@pytest.mark.parametrize("leftover", (".partial",))
+@pytest.mark.parametrize("leftover", (".partial", ".journal"))
 def test_store_files_a_crash_left_with_a_loose_mode_are_0600_once_written(tmp_path, profile, leftover):
-    store, stopping = tmp_path / graph.CLAIM_STORE, [True]
+    store, answers = tmp_path / graph.CLAIM_STORE, [1]
     left = store.with_name(store.name + leftover)
     left.write_text("")
     left.chmod(0o644)
 
     def reply(window, system_prompt):
-        if stopping[0] and THREAD["text"] in window:
-            raise Stopped
+        if answers[0] == 0:
+            raise Stopped  # As a stopped process answers no later call.
+        answers[0] -= 1
         return JOINED(window, system_prompt)
 
     def loose():
@@ -264,7 +265,7 @@ def test_store_files_a_crash_left_with_a_loose_mode_are_0600_once_written(tmp_pa
     with pytest.raises(Stopped):
         build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
     assert loose() == []
-    stopping[0] = False
+    answers[0] = 2
     build(tmp_path, "generation-2", [DOCUMENT, THREAD], models, profile)
     assert store.exists() and loose() == []
 
@@ -475,10 +476,66 @@ def test_a_stopped_build_batch_keeps_the_claims_of_each_source_it_finished(tmp_p
     batch, store = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}, tmp_path / "generations" / graph.CLAIM_STORE
     with pytest.raises(Stopped):
         run("build-batch", "generation-1", batch)
-    assert store.is_file() and DOCUMENT["source_id"] in json.loads(store.read_text())["entries"]
+    assert DOCUMENT["source_id"] in claims.load(store)["entries"]
     stopping[0] = False
     reply = json.loads(run("build-batch", "generation-2", batch))
     assert (reply["claims_remaining"], asked) == (0, ["document", "thread", "thread"])
+
+
+def test_a_line_a_crash_cut_off_in_the_journal_loses_no_later_source(tmp_path, profile):
+    records, store, calls, answers = [DOCUMENT, THREAD, other_document(f"{FORMAL} 착수 보고서")], tmp_path / graph.CLAIM_STORE, [], [1]
+
+    def reply(window, system_prompt):
+        calls.append(window)
+        if answers[0] == 0:
+            raise Stopped  # As a stopped process answers no later call.
+        answers[0] -= 1
+        return JOINED(window, system_prompt)
+
+    models, _ = chat(reply)
+    with pytest.raises(Stopped):
+        build(tmp_path, "generation-1", records, models, profile)
+    journal = store.with_name(store.name + ".journal")
+    with journal.open("ab") as stream:
+        stream.write(b'{"entries": {"slack:')  # An append that a crash or a full disk cut off.
+    answers[0] = 1
+    with pytest.raises(Stopped):
+        build(tmp_path, "generation-2", records, models, profile)
+    assert len(claims.load(store)["entries"]) == 2
+    calls.clear()
+    answers[0] = 3
+    build(tmp_path, "generation-3", records, models, profile)
+    assert len(calls) == 1 and not journal.exists()
+
+
+def test_storing_each_finished_source_writes_about_its_entry_not_the_whole_store(tmp_path):
+    held = {"stage": "earlier", "documents": ["doc-held"], "names": ["P"], "status": "read",
+            "claims": [{"source_id": "held", "chunk_id": "c", "project": "P", "attribute": "alias", "value": "가" * 20,
+                        "quote": "가" * 200}] * 3}
+    store, names = tmp_path / graph.CLAIM_STORE, [f"source-{number}" for number in range(50)]
+    store.write_text(json.dumps({"entries": {f"held-{number}": held for number in range(500)}, "failures": {}}, ensure_ascii=False))
+    corpus = SimpleNamespace(document_ids={name: "doc-" + name for name in names}, source_chunks={name: ["c-" + name] for name in names},
+                             chunks={"c-" + name: {"text": "본문"} for name in names}, records={name: {} for name in names})
+
+    async def get_by_ids(ids):
+        return [{"entity_names": ["P"]} for _ in ids]
+
+    class Models:
+        failed, failure_code = False, None
+
+        async def extract(self, text, system_prompt=None):
+            return "NONE"
+
+    def written():
+        return int(re.search(r"^wchar: ([0-9]+)$", Path("/proc/self/io").read_text(), re.MULTILINE)[1])
+
+    before = written()
+    asyncio.run(claims.extract(corpus, SimpleNamespace(full_entities=SimpleNamespace(get_by_ids=get_by_ids)), Models(),
+                               [{"id": "P", "entity_type": claims.PROJECT}], store, set(names) | set(json.loads(store.read_text())["entries"]),
+                               8, lambda: None))
+    entry = len(json.dumps(claims.load(store)["entries"][names[0]], ensure_ascii=False).encode())
+    # The stage's last write rewrites the store once; each source on its own adds about its entry.
+    assert written() - before <= store.stat().st_size + len(names) * 2 * entry
 
 
 def test_an_unreadable_reply_is_recorded_and_not_asked_again(tmp_path, profile):
