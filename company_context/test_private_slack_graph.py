@@ -1,8 +1,12 @@
 import asyncio
+from contextlib import contextmanager
 import json
+import os
 import re
 from pathlib import Path
 from io import StringIO
+import signal
+import stat
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -502,6 +506,218 @@ def test_cli_dispatches_build_batch(tmp_path, monkeypatch):
     with patch.object(graph, "build_batch", new_callable=AsyncMock, return_value={"source_count": 1}) as batch:
         assert graph.main() == {"source_count": 1}
     batch.assert_awaited_once_with(tmp_path, payload, profile=None, parallelism=2, workspace_sources=False)
+
+
+def run_cli(root, monkeypatch, capsys, failure):
+    monkeypatch.setattr(sys, "stdin", StringIO(json.dumps({"records": [record()]})))
+    monkeypatch.setattr(graph.os, "umask", lambda _: None)
+    args = SimpleNamespace(root=str(root), model_settings_root=None, parallelism=1, workspace_sources=False,
+                           command="build")
+    with patch.object(graph, "build", new_callable=AsyncMock, side_effect=failure), pytest.raises(SystemExit) as end:
+        graph.cli(args)
+    assert end.value.code == 1
+    return capsys.readouterr().out
+
+
+def chained_failure(*_args, **_kwargs):
+    try:
+        raise KeyError("synthetic private entity")
+    except KeyError as cause:
+        raise RuntimeError("synthetic private channel") from cause
+
+
+def test_an_unexpected_failure_answers_its_exception_type_and_logs_frames_without_source_text(
+        tmp_path, monkeypatch, capsys):
+    out = run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure)
+    assert out == json.dumps({"error": "slack_graph_failed", "exception": "RuntimeError"}) + "\n"
+    log = tmp_path / graph.FAILURE_LOG
+    report = log.read_text()
+    assert "synthetic private entity" not in report and "synthetic private channel" not in report
+    assert report.count("RuntimeError") == 1 and report.count("KeyError") == 1
+    assert re.search(r"^ +\S*private_slack_graph\.py:\d+ in cli$", report, re.MULTILINE)
+    assert re.search(r"^ +\S*test_private_slack_graph\.py:\d+ in chained_failure$", report, re.MULTILINE)
+    assert log.stat().st_mode & 0o777 == 0o600
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+\+00:00 build", report.splitlines()[0])
+
+
+UNEXPECTED_ANSWER = json.dumps({"error": "slack_graph_failed", "exception": "RuntimeError"}) + "\n"
+
+
+def test_the_failure_log_goes_beside_the_root_the_command_resolves_and_never_beside_a_relative_one(
+        tmp_path, monkeypatch, capsys):
+    (tmp_path / "graph").mkdir(mode=0o700)
+    (tmp_path / "graph" / "sub").mkdir()
+    assert run_cli(tmp_path / "graph" / "sub" / "..", monkeypatch, capsys, chained_failure) == UNEXPECTED_ANSWER
+    assert (tmp_path / graph.FAILURE_LOG).exists() and not (tmp_path / "graph" / "sub" / graph.FAILURE_LOG).exists()
+    work = tmp_path / "work"
+    (work / "graph").mkdir(parents=True)
+    monkeypatch.chdir(work / "graph")
+    for root in ("graph", "", "."):
+        run_cli(root, monkeypatch, capsys, chained_failure)
+    assert list(work.rglob(graph.FAILURE_LOG)) == []
+
+
+class Blocked(Exception):
+    pass
+
+
+@contextmanager
+def deadline(seconds=2):
+    def expire(*_args):
+        raise Blocked
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_a_fifo_in_place_of_the_failure_log_neither_blocks_the_reply_nor_takes_the_report(
+        tmp_path, monkeypatch, capsys):
+    os.mkfifo(tmp_path / graph.FAILURE_LOG)
+    with deadline():
+        assert run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure) == UNEXPECTED_ANSWER
+    assert stat.S_ISFIFO((tmp_path / graph.FAILURE_LOG).stat().st_mode)
+    reader = os.open(tmp_path / graph.FAILURE_LOG, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with deadline():
+            assert run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure) == UNEXPECTED_ANSWER
+        assert os.read(reader, 4096) == b""
+    finally:
+        os.close(reader)
+
+
+def test_a_hard_linked_failure_log_is_skipped_and_its_other_name_keeps_its_text(tmp_path, monkeypatch, capsys):
+    other = tmp_path / "other.log"
+    other.write_text("synthetic operator note\n")
+    os.link(other, tmp_path / graph.FAILURE_LOG)
+    assert run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure) == UNEXPECTED_ANSWER
+    assert other.read_text() == "synthetic operator note\n"
+
+
+def test_a_symlinked_failure_log_is_skipped_and_its_target_keeps_its_text(tmp_path, monkeypatch, capsys):
+    target = tmp_path / "target.log"
+    target.write_text("synthetic operator note\n")
+    (tmp_path / graph.FAILURE_LOG).symlink_to(target)
+    assert run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure) == UNEXPECTED_ANSWER
+    assert target.read_text() == "synthetic operator note\n"
+
+
+def test_a_readable_failure_log_becomes_owner_only_and_keeps_its_earlier_entries(tmp_path, monkeypatch, capsys):
+    log = tmp_path / graph.FAILURE_LOG
+    log.write_text("synthetic earlier entry\n")
+    log.chmod(0o644)
+    assert run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure) == UNEXPECTED_ANSWER
+    assert log.read_text().startswith("synthetic earlier entry\n") and "RuntimeError" in log.read_text()
+    assert log.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_failure_log_the_command_cannot_write_still_leaves_the_reply_on_one_line(tmp_path, monkeypatch, capsys):
+    (tmp_path / "graph").mkdir(mode=0o700)
+    tmp_path.chmod(0o500)
+    try:
+        out = run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure)
+    finally:
+        tmp_path.chmod(0o700)
+    assert out == UNEXPECTED_ANSWER
+    assert not (tmp_path / graph.FAILURE_LOG).exists()
+
+
+SOURCE_TEXT_CODE = int.from_bytes(b"synthetic private source text", "big")
+
+
+@pytest.mark.parametrize("provider_error, logged", [
+    ({"code": 503, "type": "server_error"}, ['"provider_error_type": "server_error"', '"provider_error_code": 503']),
+    ({"code": SOURCE_TEXT_CODE, "type": "Synthetic private source text"}, []),
+])
+def test_a_model_http_failure_answers_its_status_and_logs_the_provider_error_type_without_text(
+        tmp_path, monkeypatch, capsys, provider_error, logged):
+    settings = tmp_path / "settings"
+    settings.mkdir(mode=0o700)
+    graph.private_textbooks.write(settings / "settings.json", SETTINGS)
+
+    async def post(url, json, headers):
+        return httpx.Response(503, request=httpx.Request("POST", url), json={"error": {
+            **provider_error, "message": "synthetic private source text",
+            "metadata": {"error_type": "provider_unavailable", "raw": "synthetic private source text"}}})
+
+    async def extract_once(_source, index, models, **_kwargs):
+        index.mkdir()
+        await models.extract("Synthetic prompt")
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    monkeypatch.setattr(sys, "stdin", StringIO(json.dumps({"revision": "a" * 64, "records": [record()]})))
+    monkeypatch.setattr(graph.os, "umask", lambda _: None)
+    args = SimpleNamespace(root=str(tmp_path / "graph"), model_settings_root=str(settings), parallelism=1,
+                           workspace_sources=False, command="build")
+    with (patch.object(graph.context, "build", side_effect=extract_once),
+          patch.object(graph.context.httpx, "AsyncClient", return_value=client), pytest.raises(SystemExit)):
+        graph.cli(args)
+    assert json.loads(capsys.readouterr().out) == {"error": "local_model_http_error", "http_status": 503}
+    log = (tmp_path / graph.FAILURE_LOG).read_text()
+    assert "local_model_http_error" in log and '"http_status": 503' in log and '"endpoint": "/chat/completions"' in log
+    assert all(entry in log for entry in logged) and log.count("provider_error_") == len(logged)
+    assert '"error_type": "provider_unavailable"' in log
+    assert "synthetic private source text" not in log.lower() and "Synthetic prompt" not in log
+    assert str(SOURCE_TEXT_CODE) not in log
+
+
+def test_a_build_that_fails_inside_the_engine_logs_the_frames_of_its_exception_without_text(
+        tmp_path, monkeypatch, capsys):
+    settings = tmp_path / "settings"
+    settings.mkdir(mode=0o700)
+    graph.private_textbooks.write(settings / "settings.json", SETTINGS)
+    monkeypatch.setattr(sys, "stdin", StringIO(json.dumps({"revision": "a" * 64, "records": [record()]})))
+    monkeypatch.setattr(graph.os, "umask", lambda _: None)
+    args = SimpleNamespace(root=str(tmp_path / "graph"), model_settings_root=str(settings), parallelism=1,
+                           workspace_sources=False, command="build")
+    with patch.object(graph.context, "build", side_effect=chained_failure), pytest.raises(SystemExit):
+        graph.cli(args)
+    assert json.loads(capsys.readouterr().out) == {"error": "graph_index_failed"}
+    log = (tmp_path / graph.FAILURE_LOG).read_text()
+    assert "RuntimeError" in log and "KeyError" in log
+    assert re.search(r"^ +\S*test_private_slack_graph\.py:\d+ in chained_failure$", log, re.MULTILINE)
+    assert "synthetic private" not in log
+
+
+def test_a_build_that_fails_after_an_ok_reply_answers_no_http_status_and_logs_it(tmp_path, monkeypatch, capsys):
+    settings = tmp_path / "settings"
+    settings.mkdir(mode=0o700)
+    graph.private_textbooks.write(settings / "settings.json", SETTINGS)
+
+    async def post(url, json, headers):
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [{"finish_reason": "stop", "message": {"content": ""}}]})
+
+    async def extract_once(_source, index, models, **_kwargs):
+        index.mkdir()
+        await models.extract("Synthetic prompt")
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    monkeypatch.setattr(sys, "stdin", StringIO(json.dumps({"revision": "a" * 64, "records": [record()]})))
+    monkeypatch.setattr(graph.os, "umask", lambda _: None)
+    args = SimpleNamespace(root=str(tmp_path / "graph"), model_settings_root=str(settings), parallelism=1,
+                           workspace_sources=False, command="build")
+    with (patch.object(graph.context, "build", side_effect=extract_once),
+          patch.object(graph.context.httpx, "AsyncClient", return_value=client),
+          patch.object(graph.context.asyncio, "sleep", AsyncMock()), pytest.raises(SystemExit)):
+        graph.cli(args)
+    assert json.loads(capsys.readouterr().out) == {"error": "local_extraction_failed"}
+    log = (tmp_path / graph.FAILURE_LOG).read_text()
+    assert "local_extraction_failed" in log and '"http_status": 200' in log
+
+
+@pytest.mark.parametrize("failure, answer", [
+    (graph.ModelSettingsFailure("graph_model_profile_changed"), {"error": "graph_model_profile_changed"}),
+    (graph.BuildFailure("graph_index_failed", Path("/nonexistent")), {"error": "graph_index_failed"}),
+])
+def test_a_classified_failure_answers_only_its_code(tmp_path, monkeypatch, capsys, failure, answer):
+    assert run_cli(tmp_path / "graph", monkeypatch, capsys, failure) == json.dumps(answer) + "\n"
 
 
 def test_cli_help_advertises_the_commands_to_callers():

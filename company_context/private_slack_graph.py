@@ -15,6 +15,7 @@ import re
 import shutil
 import stat
 import sys
+from traceback import extract_tb
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -36,10 +37,12 @@ BATCH_SIZE = 100
 BATCH_CHUNKS = 3000
 EXTRACTION_PROFILE = "business"
 RESPONSE_STORE = "extraction-responses.json"
+FAILURE_LOG = "graph-failures.log"
 
 
 class FailureDiagnostics:
     failure_code = None
+    failure_detail = None
     cut_off_replies = 0
 
     def record_receipt(self, receipt):
@@ -49,6 +52,8 @@ class FailureDiagnostics:
                 or receipt.get("embedding_backup") == "completed" or self.failure_code):
             return
         status, error = receipt.get("http_status"), receipt.get("error_type")
+        self.failure_detail = {field: receipt[field] for field in (
+            "endpoint", "model", "http_status", "error_type", "failure_metadata") if field in receipt}
         if error in ("ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout"):
             self.failure_code = "local_model_timeout"
         elif status == 429:
@@ -118,9 +123,14 @@ class ModelSettingsFailure(ValueError):
 
 
 class BuildFailure(RuntimeError):
-    def __init__(self, code, index):
+    def __init__(self, code, index, detail=None, frames=""):
         super().__init__(code)
         self.result = {"error": code}
+        self.detail = dict(detail or {})
+        self.frames = frames
+        status = self.detail.get("http_status")
+        if type(status) is int and status >= 400:
+            self.result["http_status"] = status
         try:
             progress = json.loads((index / "progress.json").read_text())
             processed, total = progress["completed_sources"], progress["total_sources"]
@@ -489,8 +499,10 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         return counts
     except ModelSettingsFailure:
         raise
-    except Exception:
-        raise BuildFailure(getattr(models, "failure_code", None) or "graph_index_failed", index) from None
+    except Exception as error:
+        detail = getattr(models, "failure_detail", None)
+        raise BuildFailure(getattr(models, "failure_code", None) or "graph_index_failed", index, detail,
+                           "" if detail else failure_frames(error)) from None
     finally:
         temporary.unlink(missing_ok=True)
         if not published:
@@ -611,13 +623,46 @@ def main(args=None):
                                  workspace_sources=args.workspace_sources))
 
 
-if __name__ == "__main__":
-    args = parse_args()
+def failure_frames(error):
+    """Name every exception in the chain and its frames, and no message or argument, so the log holds no source text."""
+    report, seen = [], set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        report.append(type(error).__name__)
+        report += [f"  {frame.filename}:{frame.lineno} in {frame.name}" for frame in extract_tb(error.__traceback__)]
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    return "\n".join(report)
+
+
+def record_failure(root, command, report):
+    root = os.path.normpath(root)
+    if not os.path.isabs(root):
+        return
+    folder = Path(root).parent
+    entry = f"{datetime.now(timezone.utc).isoformat()} {command}\n{report}\n"
+    try:
+        # ponytail: the log never rotates; add rotation if repeated failures make it grow noticeably.
+        descriptor = os.open(folder / FAILURE_LOG,
+                             os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with open(descriptor, "a", errors="backslashreplace") as log:
+            opened = os.fstat(descriptor)
+            # A FIFO would block the reply and a hard link would carry the report to a name the operator did not open.
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                return
+            os.fchmod(descriptor, 0o600)
+            log.write(entry)
+    except OSError:
+        pass
+
+
+def cli(args):
     try:
         with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
             output = main(args)
         print(json.dumps(output, ensure_ascii=False))
     except BuildFailure as failure:
+        record_failure(args.root, args.command,
+                       "\n".join(filter(None, (json.dumps({**failure.result, **failure.detail}), failure.frames))))
         print(json.dumps(failure.result))
         sys.exit(1)
     except ModelSettingsFailure as failure:
@@ -626,6 +671,11 @@ if __name__ == "__main__":
     except context.InvalidQuery:
         print(json.dumps({"error": "invalid_query"}))
         sys.exit(1)
-    except Exception:
-        print(json.dumps({"error": "slack_graph_failed"}))
+    except Exception as error:
+        record_failure(args.root, args.command, failure_frames(error))
+        print(json.dumps({"error": "slack_graph_failed", "exception": type(error).__name__}))
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    cli(parse_args())
