@@ -498,6 +498,11 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
             source, previous = plan(models)
         await context.build(source, index, models, previous=previous, parallelism=parallelism,
                             response_store=root.parent / RESPONSE_STORE, requested_snapshot=request)
+        # Stored before the claim stage, so a batch stopped while it reads claims keeps its extraction.
+        try:
+            context.save_responses(root.parent / RESPONSE_STORE, index, request, previous)
+        except Exception as failure:
+            print(f"Extraction responses were not stored: {failure!r}", file=sys.stderr)
         corpus, rag = await context.open_index(index, ConfiguredModels(config))
         try:
             nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
@@ -515,10 +520,6 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
             json.dump(counts, stream)
         temporary.replace(root / "ready.json")
         published = True
-        try:
-            context.save_responses(root.parent / RESPONSE_STORE, index, request, previous)
-        except Exception as failure:
-            print(f"Extraction responses were not stored: {failure!r}", file=sys.stderr)
         return counts
     except ModelSettingsFailure:
         raise

@@ -1444,12 +1444,17 @@ def test_a_batch_over_a_generation_restores_the_rows_of_records_it_kept(tmp_path
     assert generation_extractions(first) <= stored_keys(tmp_path)
 
 
-def test_a_batch_that_fails_after_its_build_writes_no_responses(tmp_path, profile):
+def test_a_batch_that_fails_after_its_extraction_stores_what_a_published_batch_would(tmp_path, profile):
     MarkerModels.prompts = []
+    records = [marker_record(1, "KEPTMARK")]
     with patch.object(graph.context, "open_index", side_effect=RuntimeError("synthetic failure")), \
             pytest.raises(graph.BuildFailure):
-        generation(tmp_path, "generation-1", [marker_record(1, "KEPTMARK")], profile)
-    assert not (tmp_path / "extraction-responses.json").exists()
+        generation(tmp_path, "generation-1", records, profile)
+    stored = stored_responses(tmp_path)
+    MarkerModels.prompts.clear()
+    published = generation(tmp_path, "generation-2", records, profile)
+    assert extractions() == []
+    assert stored_responses(tmp_path) == stored and stored_keys(tmp_path) == generation_extractions(published)
 
 
 @pytest.mark.parametrize("failure", (OSError("synthetic disk full"), ValueError("synthetic disk full"), KeyError("synthetic disk full")))
