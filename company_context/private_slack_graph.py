@@ -128,7 +128,6 @@ class BuildFailure(RuntimeError):
         self.result = {"error": code}
         self.detail = dict(detail or {})
         self.frames = frames
-        # Only a 4xx or 5xx is a failure status to answer; the log keeps any status, such as a redirect.
         status = self.detail.get("http_status")
         if type(status) is int and status >= 400:
             self.result["http_status"] = status
@@ -636,7 +635,6 @@ def failure_frames(error):
 
 
 def record_failure(root, command, report):
-    """Append a failure report to an owner-only log beside the graph root, where only the operator reads it."""
     root = os.path.normpath(root)
     if not os.path.isabs(root):
         return

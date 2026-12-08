@@ -558,7 +558,7 @@ def test_the_failure_log_goes_beside_the_root_the_command_resolves_and_never_bes
 
 
 class Blocked(Exception):
-    """A call did not return within its deadline."""
+    pass
 
 
 @contextmanager
