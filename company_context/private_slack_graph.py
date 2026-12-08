@@ -428,6 +428,9 @@ def plan_batch(records, old_records, people, old_people):
 
 async def build_batch(root, request, *, profile=None, parallelism=1, workspace_sources=False):
     require_profile(request, profile)
+    read_claims = request.get("read_claims", True)
+    if type(read_claims) is not bool:
+        raise ValueError("read_claims must be true or false")
     source = snapshot(request, workspace_sources=workspace_sources)
     previous = prior = None
     if "previous" in request:
@@ -453,6 +456,8 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             "retained_count": len(retained), "total_count": len(source["records"])}))
         return {**source, "records": unchanged + batch + retained}, previous if reuse else None
 
+    store, requested = root.parent / CLAIM_STORE, {row["source_id"] for row in source["records"]}
+
     async def claim(corpus, rag, models, nodes):
         written = root / "index" / "progress.json"
         # A batch whose records are all unchanged inserts no source, so context.build wrote no progress.
@@ -462,18 +467,21 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             # models.calls counts a call when it starts; less the calls in flight, it rises as each call is answered.
             private_textbooks.write(written, progress | {"model_calls": models.calls - len(models.active_calls)})
 
-        sources, counts = await project_claims.extract(
-            corpus, rag, models, nodes, root.parent / CLAIM_STORE, {row["source_id"] for row in source["records"]},
-            parallelism, report)
+        sources, counts = await project_claims.extract(corpus, rag, models, nodes, store, requested, parallelism, report)
         private_textbooks.write(root / CLAIMS, {"stage": project_claims.stage(), "sources": sources})
         if counts["claims_error"]:
             record_failure(root, "build-batch",
                            json.dumps({"claims_error": counts["claims_error"], **(models.failure_detail or {})}))
         return {"claim_stage": project_claims.stage(), **counts}
 
+    async def skip(*_):
+        if store.exists() or project_claims.journal(store).exists():
+            project_claims.save(store, {}, {}, requested)
+        return {"claim_stage": None, "claims_dropped": 0, "claims_remaining": None, "claims_error": None}
+
     try:
         summary = await build_generation(root, request["revision"], source, profile=profile,
-                                         parallelism=parallelism, plan=choose, claim=claim)
+                                         parallelism=parallelism, plan=choose, claim=claim if read_claims else skip)
     finally:
         progress.unlink(missing_ok=True)
     return {**summary, "indexed": [row["source_id"] for row in plan["indexed"]],
@@ -498,6 +506,11 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
             source, previous = plan(models)
         await context.build(source, index, models, previous=previous, parallelism=parallelism,
                             response_store=root.parent / RESPONSE_STORE, requested_snapshot=request)
+        # Stored before the claim stage, so a batch stopped while it reads claims keeps its extraction.
+        try:
+            context.save_responses(root.parent / RESPONSE_STORE, index, request)
+        except Exception as failure:
+            print(f"Extraction responses were not stored: {failure!r}", file=sys.stderr)
         corpus, rag = await context.open_index(index, ConfiguredModels(config))
         try:
             nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
@@ -515,10 +528,6 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
             json.dump(counts, stream)
         temporary.replace(root / "ready.json")
         published = True
-        try:
-            context.save_responses(root.parent / RESPONSE_STORE, index, request, previous)
-        except Exception as failure:
-            print(f"Extraction responses were not stored: {failure!r}", file=sys.stderr)
         return counts
     except ModelSettingsFailure:
         raise

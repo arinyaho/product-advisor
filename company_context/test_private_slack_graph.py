@@ -1444,12 +1444,32 @@ def test_a_batch_over_a_generation_restores_the_rows_of_records_it_kept(tmp_path
     assert generation_extractions(first) <= stored_keys(tmp_path)
 
 
-def test_a_batch_that_fails_after_its_build_writes_no_responses(tmp_path, profile):
+def test_a_batch_that_fails_after_its_extraction_stores_what_a_published_batch_would(tmp_path, profile):
     MarkerModels.prompts = []
+    records = [marker_record(1, "KEPTMARK")]
     with patch.object(graph.context, "open_index", side_effect=RuntimeError("synthetic failure")), \
             pytest.raises(graph.BuildFailure):
-        generation(tmp_path, "generation-1", [marker_record(1, "KEPTMARK")], profile)
-    assert not (tmp_path / "extraction-responses.json").exists()
+        generation(tmp_path, "generation-1", records, profile)
+    stored = stored_responses(tmp_path)
+    MarkerModels.prompts.clear()
+    published = generation(tmp_path, "generation-2", records, profile)
+    assert extractions() == []
+    assert stored_responses(tmp_path) == stored and stored_keys(tmp_path) == generation_extractions(published)
+
+
+def test_a_batch_that_undoes_the_edit_of_a_failed_batch_stores_the_responses_of_the_text_it_publishes(tmp_path, profile):
+    MarkerModels.prompts = []
+    original = marker_record(1, "KEPTMARK")
+    first = generation(tmp_path, "generation-1", [original], profile)
+    with patch.object(graph.context, "open_index", side_effect=RuntimeError("synthetic failure")), \
+            pytest.raises(graph.BuildFailure):
+        generation(tmp_path, "generation-2", [original | {"text": "Vendor update EDITMARK"}], profile, previous=first)
+    third = generation(tmp_path, "generation-3", [original], profile, previous=first)
+    generation(tmp_path, "generation-4", [original], profile, previous=third)
+    assert "EDITMARK" not in (tmp_path / "extraction-responses.json").read_text()
+    MarkerModels.prompts.clear()
+    generation(tmp_path, "generation-5", [original], profile)
+    assert extractions() == []
 
 
 @pytest.mark.parametrize("failure", (OSError("synthetic disk full"), ValueError("synthetic disk full"), KeyError("synthetic disk full")))
@@ -1493,7 +1513,7 @@ def test_a_build_stopped_mid_insert_leaves_the_store_readable_and_unchanged(tmp_
     assert (tmp_path / "extraction-responses.json").read_bytes() == before
     request = graph.snapshot({"revision": "a" * 64, "records": [kept]})
     with patch.object(graph.context.os, "replace", side_effect=OSError("synthetic stop")), pytest.raises(OSError):
-        graph.context.save_responses(tmp_path / "extraction-responses.json", first / "index", request, None)
+        graph.context.save_responses(tmp_path / "extraction-responses.json", first / "index", request)
     assert (tmp_path / "extraction-responses.json").read_bytes() == before
     assert json.loads(before)
 

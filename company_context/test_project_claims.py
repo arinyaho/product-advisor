@@ -71,10 +71,10 @@ JOINED_CLAIMS = ((FORMAL, "formal_name", FORMAL, NAMED), (FORMAL, "total_period"
 JOINED = stating(*JOINED_CLAIMS)
 
 
-def build(tmp_path, name, records, models, profile, previous=None, parallelism=1):
+def build(tmp_path, name, records, models, profile, previous=None, parallelism=1, **fields):
     root = tmp_path / name
     root.mkdir(mode=0o700)
-    request = {"revision": "a" * 64, "records": records, **({"previous": str(previous)} if previous else {})}
+    request = {"revision": "a" * 64, "records": records, **({"previous": str(previous)} if previous else {}), **fields}
     with patch.object(graph, "ConfiguredModels", models):
         return root, asyncio.run(graph.build_batch(root, request, profile=profile, workspace_sources=True, parallelism=parallelism))
 
@@ -237,6 +237,38 @@ def test_a_rebuild_from_scratch_reuses_the_stored_claims(tmp_path, profile):
     assert (tmp_path / graph.CLAIM_STORE).stat().st_mode & 0o777 == 0o600
 
 
+def test_a_build_batch_that_does_not_read_claims_writes_no_claims_and_only_drops_the_sources_it_no_longer_holds(tmp_path, profile):
+    models, sent = chat(JOINED)
+    first, _ = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
+    store = tmp_path / graph.CLAIM_STORE
+    held = json.loads(store.read_text())
+    second, _ = build(tmp_path, "generation-2", [THREAD], models, profile, previous=first, read_claims=False)
+    assert not (second / graph.CLAIMS).exists() and len(sent["claims"]) == 2
+    assert json.loads(store.read_text()) == {"entries": {THREAD["source_id"]: held["entries"][THREAD["source_id"]]}, "failures": {}}
+    assert PERIOD not in store.read_text()
+    third, _ = build(tmp_path, "generation-3", [DOCUMENT, THREAD], models, profile, previous=second)
+    assert len(sent["claims"]) == 3
+    assert listed(third, models, profile)["projects"][0]["period"] == listed(first, models, profile)["projects"][0]["period"]
+
+
+def test_a_build_batch_that_does_not_read_claims_shows_no_quote_from_text_an_edit_removed(tmp_path, profile):
+    models, _ = chat(JOINED)
+    first, _ = build(tmp_path, "generation-1", [DOCUMENT], models, profile)
+    assert listed(first, models, profile)["projects"][0]["period"]["quote"] == PERIOD
+    edited = DOCUMENT | {"text": f"{NAMED} 기간은 비공개로 바꾸었다."}
+    second, _ = build(tmp_path, "generation-2", [edited], models, profile, previous=first, read_claims=False)
+    assert listed(second, models, profile) == {"claim_stage": None, "stage_current": True, "pending_sources": 1,
+                                               "unreadable_sources": 0, "projects": [unstated([FORMAL], edited), unstated([SHORT], edited)]}
+
+
+@pytest.mark.parametrize("value", ("false", 0, None))
+def test_a_read_claims_that_is_not_true_or_false_is_refused_before_any_model_call(tmp_path, profile, value):
+    models, sent = chat(JOINED)
+    with pytest.raises(ValueError, match="read_claims"):
+        build(tmp_path, "generation-1", [DOCUMENT], models, profile, read_claims=value)
+    assert sent["extraction"] == []
+
+
 def test_the_claims_store_is_written_through_a_partial_file_the_caller_knows(tmp_path, profile, monkeypatch):
     renamed, replace = [], os.replace
     monkeypatch.setattr(os, "replace", lambda source, target: renamed.append((Path(source).name, Path(target).name))
@@ -376,6 +408,24 @@ def test_a_failed_claim_call_publishes_the_batch_and_neither_replies_nor_the_log
     assert json.loads(run("projects", "generation-2", {}))["pending_sources"] == 0
 
 
+def test_a_build_batch_that_does_not_read_claims_asks_no_claim_and_writes_no_claims_store(tmp_path, monkeypatch, capsys):
+    asked = []
+
+    def claim(prompt, system):
+        asked.append("thread" if THREAD["text"] in prompt else "document")
+        return answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    generations, batch = tmp_path / "generations", {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}
+    reply = json.loads(run("build-batch", "generation-1", batch | {"read_claims": False}))
+    assert {key: reply[key] for key in ("remaining", "claim_stage", "claims_dropped", "claims_remaining", "claims_error")} == {
+        "remaining": 0, "claim_stage": None, "claims_dropped": 0, "claims_remaining": None, "claims_error": None}
+    assert asked == [] and not list(generations.glob(graph.CLAIM_STORE + "*"))
+    assert json.loads(run("projects", "generation-1", {}))["pending_sources"] == 2
+    reply = json.loads(run("build-batch", "generation-2", batch | {"previous": str(generations / "generation-1")}))
+    assert (sorted(asked), reply["claims_remaining"], reply["claims_error"]) == (["document", "thread"], 0, None)
+
+
 def unavailable():
     return httpx.Response(503, json={"error": {"message": "unavailable"}})
 
@@ -500,6 +550,24 @@ def test_a_stopped_build_batch_keeps_the_claims_of_each_source_it_finished(tmp_p
     stopping[0] = False
     reply = json.loads(run("build-batch", "generation-2", batch))
     assert (reply["claims_remaining"], asked) == (0, ["document", "thread", "thread"])
+
+
+def test_a_build_batch_stopped_during_its_claim_stage_keeps_its_extraction_replies(tmp_path, profile):
+    stopping = [True]
+
+    def reply(window, system_prompt):
+        if stopping[0]:
+            raise Stopped
+        return JOINED(window, system_prompt)
+
+    models, sent = chat(reply)
+    with pytest.raises(Stopped):
+        build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
+    assert sent["extraction"] and sent["claims"]
+    sent["extraction"].clear()
+    stopping[0] = False
+    build(tmp_path, "generation-2", [DOCUMENT, THREAD], models, profile)
+    assert sent["extraction"] == []
 
 
 def test_a_full_disk_while_the_stage_runs_fails_neither_the_batch_nor_its_claims(tmp_path, monkeypatch, capsys):
