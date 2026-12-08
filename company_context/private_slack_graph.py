@@ -625,8 +625,8 @@ async def answer(root, request, *, profile=None, workspace_sources=False):
 async def projects(root, request, *, profile=None, workspace_sources=False):
     async with opened(root, request, profile=profile) as (_, exclude, corpus, rag):
         check_principal(corpus, workspace_sources)
-        claimed = NO_CLAIMS | private_textbooks.read(root / CLAIMS, NO_CLAIMS)  # A claims.json without failures names none.
-        return await project_claims.projects(corpus, rag, claimed, exclude, lambda row: source_is_approved(row, workspace_sources))
+        return await project_claims.projects(corpus, rag, private_textbooks.read(root / CLAIMS, NO_CLAIMS), exclude,
+                                             lambda row: source_is_approved(row, workspace_sources))
 
 
 def parse_args():

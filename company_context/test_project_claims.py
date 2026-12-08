@@ -527,26 +527,28 @@ def test_a_claim_reply_of_one_chunk_cut_off_leaves_the_source_unread_without_ask
     assert (reply["projects"][0]["period"], reply["failed_sources"]) == (shown(DOCUMENT, **WHOLE, quote=PERIOD), [])
 
 
-def test_a_generation_and_a_failed_read_stored_before_failures_were_counted_still_name_a_source_failing_again(
+def test_a_generation_and_failed_reads_of_an_earlier_stage_name_no_source_and_the_count_starts_again(
         tmp_path, monkeypatch, capsys):
     def claim(prompt, system):
         return answered(JOINED(prompt, system).rpartition("\n")[0] + '\n{"chunk": 1, "pro', "length")
 
     run = served(tmp_path, monkeypatch, capsys, claim)
-    generations, batch = tmp_path / "generations", {"revision": "a" * 64, "records": [DOCUMENT]}
+    generations, batch, earlier = tmp_path / "generations", {"revision": "a" * 64, "records": [DOCUMENT]}, "0" * 64
     run("build-batch", "generation-1", batch)
-    written = generations / "generation-1" / graph.CLAIMS
-    graph.private_textbooks.write(written, {key: value for key, value in json.loads(written.read_text()).items() if key != "failures"})
+    run("build-batch", "generation-2", batch | {"previous": str(generations / "generation-1")})
+    written = generations / "generation-2" / graph.CLAIMS
+    graph.private_textbooks.write(written, {"stage": earlier, "sources": json.loads(written.read_text())["sources"]})
     store = generations / graph.CLAIM_STORE
     held = json.loads(store.read_text())
     for failure in held["failures"].values():
-        del failure["error"], failure["failed_reads"]
+        failure["stage"] = earlier
     store.write_text(json.dumps(held, ensure_ascii=False))
-    assert json.loads(run("projects", "generation-1", {}))["failed_sources"] == []
-    run("build-batch", "generation-2", batch | {"previous": str(generations / "generation-1")})
-    assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == [
+    assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == []
+    run("build-batch", "generation-3", batch | {"previous": str(generations / "generation-2")})
+    assert json.loads(run("projects", "generation-3", {}))["failed_sources"] == []
+    run("build-batch", "generation-4", batch | {"previous": str(generations / "generation-3")})
+    assert json.loads(run("projects", "generation-4", {}))["failed_sources"] == [
         {"url": DOCUMENT["url"], "title": DOCUMENT["title"], "error": "claim_reply_cut_off", "failed_reads": 2}]
-
 
 def model_calls(path):
     return json.loads(path.read_text())["model_calls"]

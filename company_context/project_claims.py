@@ -14,7 +14,7 @@ from lightrag.utils import TruncatedResponse
 
 from company_context import context
 
-STAGE_NUMBER = 3
+STAGE_NUMBER = 4
 BATCH_CHUNKS = 3000
 WINDOW_CHARACTERS = 24_000
 MAX_NAMES = 50
@@ -280,8 +280,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         if any(rows is FAILED or rows is CUT_OFF for _, rows in answered):
             error = ((models.failure_code or "local_extraction_failed") if any(rows is FAILED for _, rows in answered)
                      else CUT_OFF_ERROR)
-            # A stored failure without a count is one failed read.
-            reads = failures[source].get("failed_reads", 1) + 1 if source in failures else 1
+            reads = failures[source]["failed_reads"] + 1 if source in failures else 1
             failed[source] = {"stage": current, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat(),
                               "error": error, "failed_reads": reads}
             try_write(record, store, {}, {source: failed[source]})
@@ -763,8 +762,8 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
              "document": {**documents[source].value, "quote": documents[source].quote} if source in documents else None}
             for source, row in corpus.records.items() if source in within and approved(row)]})
     current = stage()
-    failing = {source: failure for source, failure in claimed["failures"].items()
-               if failure["stage"] == current and failure.get("failed_reads", 0) >= NAMED_FAILURES}
+    failing = {source: failure for source, failure in (claimed["failures"] if claimed["stage"] == current else {}).items()
+               if failure["failed_reads"] >= NAMED_FAILURES}
     failed = [{"url": row["url"], "title": row["title"], "error": failing[source]["error"],
                "failed_reads": failing[source]["failed_reads"]}
               for source, row in corpus.records.items() if source in failing and source not in excluded and approved(row)]
