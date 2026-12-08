@@ -2,7 +2,7 @@
 
 ## Summary
 
-A graph build adds a claim stage after entity extraction. For every source that names a Project entity, the chat model reads that source's chunks and states the Project's formal name, total period and other names, each with the sentence it comes from. The engine keeps a claim only when that sentence appears in the chunk, and stores the claims in the generation. The `projects` command groups Project entities into 사업 using the claims, and returns each 사업 with its formal name, period and other names, and a quote and source for each value. The claim stage has its own version. A change to it reruns the stage over existing generations without changing the graph's profile, so the graph is not rebuilt.
+A graph build adds a claim stage after entity extraction. For every source that names a Project entity, the chat model reads that source's chunks and states the Project's formal name, total period and other names, each with the sentence it comes from. The engine keeps a claim only when that sentence appears in the chunk, records with each source's claims the digest of the stage that made them, and stores them beside the generations so that any later build reuses them. The `projects` command groups Project entities into 사업 using the claims, and returns each 사업 with its formal name, period and other names, and a quote and source for each value. The claim stage has its own version: a change to it reruns the stage without changing the graph's profile, so the graph is not rebuilt, and each source keeps its earlier claims until it is read again. A failed claim call does not fail the batch; the generation is published with its entity extraction, and the sources left unread wait for a later batch.
 
 | Decision | Reason |
 |---|---|
@@ -11,6 +11,10 @@ A graph build adds a claim stage after entity extraction. For every source that 
 | Only sources that name a Project | Claims are about Projects, so other sources cost nothing. |
 | Grouping happens in `projects`, from stored claims | Grouping is a deterministic function of the graph and the claims, so it needs no storage and changes with no rebuild. |
 | Two names join only on a quote | A person checks each 사업 in Bizmap, so every join must point at a sentence that states it. |
+| A failed claim call publishes the batch and reports `claims_error` | Claims are a layer derived from the published graph and can be read again over it. Failing the batch would discard up to 3,000 chunks of paid entity extraction for them. |
+| Each source's claims carry the stage that made them | A stage change would otherwise blank every 사업 for as many batches as the claim budget needs to read its sources again. |
+| Claims are stored beside the generations, as entity extraction responses are | A rebuild from scratch and a batch retried after a failure reuse the claims already paid for, through one store that every build reads. |
+| `remaining` counts only records, and `claims_remaining` the sources still to read | A caller checks that the records indexed and the records left add up to the records it sent. |
 
 ## Claim
 
@@ -32,16 +36,16 @@ A claim is kept only when all of these hold. Otherwise the engine drops it and c
 | Quote | After NFC normalization and collapsing whitespace, the quote is a substring of the chunk's text and holds at least 8 characters. |
 | Project | `project` is one of the names the request listed. |
 | Name value | For `formal_name` and `alias`, the value appears in the quote. |
-| Period value | For `total_period`, the start's year and month and the end's year and month each appear in the quote as numbers, and start is not after end. |
+| Period value | For `total_period`, the start's year and month, and the end's year and month, each appear in the quote as a year followed by that month (`2026.04`, `2026-4`, `2026/04`, `2026년 4월`), and start is not after end. A year and a month standing apart do not count, since a sentence such as "2026년 착수, 4개 기관, 2028년까지 12개 과제" holds every number of a period it does not state. |
 | Annual period | A `total_period` whose quote holds an annual marker (`N차년도`, `N년차`, `연차`) and neither `총` nor `전체` is dropped, since it states one year's period. |
 
 ## Stage
 
 ### When it runs
 
-`build-batch` runs the stage after `context.build` returns and before it writes `ready.json`. A source needs claims when one of its documents names a Project entity (`full_entities` of its document IDs, filtered by `entity_type` Project) and the previous generation holds no entry for it under the same stage digest and the same document IDs. Every other source keeps the previous generation's entry, copied as is. A source with no Project entity has no entry.
+`build-batch` runs the stage after `context.build` returns and before it writes `ready.json`. A source needs claims when one of its documents names a Project entity (`full_entities` of its document IDs, filtered by `entity_type` Project) and the claims store holds no entry for it made under the current stage digest from the same document IDs. A source with no Project entity has no entry.
 
-The stage takes sources in the batch order until their chunks reach 3,000, taking at least one source, and reads them `--parallelism` at a time. Sources left over count in the reply's `remaining`, so the caller calls `build-batch` again, as it does for records. A call whose records are all unchanged rebuilds no LightRAG index and only runs the stage, so a new stage digest fills existing graphs in batches.
+The stage takes the sources that need claims, in the batch order, until their chunks reach 3,000, taking at least one source. Every window of every source it takes shares the `--parallelism` pool, so a long document does not read its windows one at a time while the pool idles. The reply's `claims_remaining` counts the sources that still need claims afterwards, and the caller calls `build-batch` again until it is 0. `remaining` keeps counting only records left for later batches. A call whose records are all unchanged rebuilds no LightRAG index and only runs the stage, so a new stage digest fills existing graphs in batches.
 
 ### Model call
 
@@ -51,22 +55,25 @@ One call per window of a source. A window holds whole chunks in order up to 24,0
 |---|---|
 | Lines that parse | Each line is checked as above. |
 | `NONE` | The window has no claims. |
-| Anything else | The source's entry has `status` `unreadable` and no claims, so the batch does not ask again and `projects` reports it. |
-| HTTP failure or timeout | The batch fails with the extraction stage's error codes and is retried by the caller. |
+| A line that is only a Markdown code fence (```` ``` ````, ```` ```json ````) | Skipped, since chat models often wrap JSON lines in one. |
+| Anything else | The source's entry has `status` `unreadable` and no claims, so no batch asks again under this stage and `projects` reports it. |
+| HTTP failure, timeout, or an empty or cut-off reply after its retry | The source keeps the entry it had, if any, and counts in `claims_remaining`, as described under Failure. |
+
+### Failure
+
+A failed model call fails the stage's later calls too, because the model client refuses new calls after a failure, but it does not fail the batch. Sources whose windows were all answered keep their new entries; the others keep their earlier entries and count in `claims_remaining`. The reply and `ready.json` carry `claims_error`, the code the extraction stage gives the same failure (`local_model_timeout`, `local_model_rate_limit`, `local_model_http_error` or `local_extraction_failed`), so the caller can report it and stop calling for claims; it is `null` when every call was answered. The failure is also appended to `graph-failures.log` beside the root, as `{"claims_error": …}` with the failed call's endpoint, model, HTTP status, exception type and sanitized failure metadata, the fields a build failure logs and nothing from the source or the key.
 
 ### Version
 
-The stage digest is the sha256 of the stage's prompt, its window and name limits, its checks' constants and a stage number, and is not part of the profile ID or `index_config`. `profile` returns it as `claim_stage`, and `ready.json` stores the digest its claims were made with, so a caller can tell a generation whose claims are out of date and call `build-batch` to refresh them.
+The stage digest is the sha256 of the stage's prompt, its window and name limits, its checks' constants and a stage number, and is not part of the profile ID or `index_config`. `profile` returns it as `claim_stage`. Each entry records the digest it was made under, so a stage change drops no claim: `projects` uses a source's earlier claims until a batch reads the source under the new stage, and `stage_current` tells the caller that some shown values come from an earlier stage.
 
 ### Storage
 
-`<root>/claims.json`, 0600, written before `ready.json` through a temporary file and a rename:
+Both files below are 0600 and written through a temporary file and a rename. An entry is `{"stage": "<digest>", "documents": ["doc-…"], "status": "read", "claims": [ … ]}`.
 
-```json
-{"stage": "<digest>", "sources": {"<source_id>": {"documents": ["doc-…"], "status": "read", "claims": [ … ]}}}
-```
+`claim-responses.json`, in the directory that holds `--root` beside `extraction-responses.json`, holds each requested source's latest entry by source ID, and serves a source only when the entry's document IDs are the source's. A batch adds the entries it read and drops the sources its request no longer holds, under an exclusive lock on `claim-responses.json.lock`, before it publishes. A rebuild from scratch and a batch retried after a failure therefore reuse every claim already read. The store holds quotes from the graph's sources, so the caller deletes it and its lock with the extraction store when it withdraws or empties the graph.
 
-A failed batch leaves no `claims.json`, since its root is removed. Claims are not cached across failed batches; a retried batch asks again for the sources it had read.
+`claims.json`, in the root and written before `ready.json`, holds the generation's claims: `{"stage": "<digest>", "sources": {"<source_id>": <entry>}}`, where `stage` is the digest the build ran. A failed batch leaves none, since its root is removed.
 
 ## Grouping
 
@@ -77,7 +84,7 @@ A failed batch leaves no `claims.json`, since its root is removed. Claims are no
 3. Two groups join when an `alias` claim about an entity of one group has a value equal, compared the same way, to a Project entity name or a `formal_name` of the other.
 4. Names never join on spelling alone, so two Projects named alike with no such claim stay apart for a person to join.
 
-Within a 사업 the formal name and the period come from the claim whose source is most formal: `docs` and `upload`, then `notion`, then `slack`, and among those the latest `updated_at`. Claims that state other values are returned as `conflicts`, each with its `attribute`, never dropped.
+Within a 사업 the formal name and the period come from the claim whose source is most formal: `docs` and `upload`, then `notion`, then `slack`, and among those the latest `updated_at`. Claims that state other values are returned as `conflicts`, never dropped.
 
 ## `projects` command
 
@@ -89,10 +96,27 @@ Request: `{"exclude": [source_id, …]}`. Reply:
    "formal_name": {"value": "…", "quote": "…", "url": "…", "title": "…"},
    "period": {"start": "2026-04-01", "end": "2028-12-31", "quote": "…", "url": "…", "title": "…"},
    "aliases": [{"value": "…", "quote": "…", "url": "…", "title": "…"}],
-   "conflicts": [ … ], "sources": [{"url": "…", "title": "…"}]}]}
+   "conflicts": [{"attribute": "total_period", "start": "2026-05-01", "end": "2028-11-30", "quote": "…", "url": "…", "title": "…"}],
+   "sources": [{"url": "…", "title": "…"}]}]}
 ```
 
-`names` are the group's Project entity names. A value with no kept claim is `null`. An excluded source contributes no claim, and an entity whose chunks all belong to excluded sources leaves the group. A claim or source whose `url` fails `source_is_approved` is left out, as in `search`. The command opens the generation as `search` does and needs the embedding keys only to open it; it calls no model.
+| Key | Meaning |
+|---|---|
+| `claim_stage` | The stage digest of the build that wrote the generation's claims, or `null` when the generation holds no `claims.json`, as one from `build` does. |
+| `stage_current` | `false` while any claim of a source not excluded was made under another stage than the engine's current one; `true` otherwise, also when there is none. |
+| `pending_sources` | The sources not excluded that name a Project and have no entry, or an entry from another stage. The next `build-batch` reads them. |
+| `unreadable_sources` | The sources not excluded whose entry under the current stage is `unreadable`. |
+| `names` | The group's Project entity names. |
+| `formal_name`, `period` | The chosen value with its `quote`, `url` and `title`, or `null` when no kept claim states one. |
+| `aliases` | Each other name an `alias` claim states, once per compared name. |
+| `conflicts` | Each claim of the group that states another formal name or period than the chosen one: `attribute` (`formal_name` or `total_period`), then `value` for a formal name or `start` and `end` for a period, then `quote`, `url` and `title`. |
+| `sources` | Every source that names one of the group's entities. |
+
+An excluded source contributes no claim, and an entity whose chunks all belong to excluded sources leaves the group. A claim or source whose `url` fails `source_is_approved` is left out, as in `search`. The command opens the generation as `search` does, needs the embedding keys only to open it, and calls no model. It fails as `search` does on a generation it cannot open: `invalid_query` when `exclude` is not a list of strings, `graph_model_settings_invalid` when the current settings fail, `graph_model_profile_changed` when they give another profile ID than the generation's, `graph_generation_model_invalid` when the generation's stored model fields no longer give its profile ID, and `{"error": "slack_graph_failed", "exception": "<type name>"}`, logged in `graph-failures.log`, for anything else, such as a root without `ready.json`.
+
+## Threat model
+
+Source text is untrusted: whoever writes a collected Slack message, document or upload writes text the claim stage reads. Such an author can join two Projects their source names with one sentence that gives one as the other's name, set a 사업's formal name and period through a `docs` or `upload` source, which outranks chat, and make their own source unreadable with text that turns the reply into something other than JSON lines. They cannot read another source, since each call holds the chunks of one source; cannot name a Project their source does not hold, since a claim about a Project outside the call's list is dropped; and cannot put text in a value or quote that their chunk does not hold, since each quote must be in its chunk and each value in its quote. This is acceptable because every value is a candidate shown with its quote and source for a person to approve, so a false join or value points at the sentence that caused it and is rejected there.
 
 ## Tests
 
@@ -102,8 +126,13 @@ Request: `{"exclude": [source_id, …]}`. Reply:
 | The period on a page that does not name the 사업 is found. | Two-chunk document, period only in the second chunk. |
 | No stated name or period gives `null`. | Source naming a Project without either. |
 | `1차년도` period is dropped. | Fake reply claiming it as a total period. |
+| A period needs each end's year and month as a pair in the quote. | `2026-4` and `2026년 4월` kept; the same numbers standing apart dropped. |
 | A quote not in the chunk, or a project not listed, is dropped. | Fake reply with each. |
 | `exclude` removes a source's claims and entities. | `projects` with the document excluded. |
 | A changed stage digest reruns only the stage: extraction responses are reused and the profile ID is unchanged. | Two builds with a patched stage number. |
-| Sources over 3,000 chunks of claims spread over batches and `remaining` reaches 0. | Small chunk budget patched in. |
-| An unreadable reply is recorded and not asked again. | Fake reply with garbage. |
+| After a stage change a source keeps its earlier claims, with `stage_current` false, until a batch reads it again. | A patched stage number and a one-source claim budget. |
+| A rebuild from scratch reuses the stored claims, and the store is 0600. | Two builds without `previous`. |
+| Sources over 3,000 chunks of claims spread over batches: `claims_remaining` reaches 0 and `remaining` counts only records. | Small chunk budget patched in. |
+| The windows of one source share the `--parallelism` pool. | A two-window document at parallelism 2. |
+| An unreadable reply is recorded and not asked again; a reply in a code fence is read. | Fake replies with garbage and with a fence. |
+| A failed claim call publishes the batch with `claims_error`, the source stays pending until a later batch reads it, and neither the replies nor `graph-failures.log` hold the API key or source text beyond the kept quotes. | `build-batch` and `projects` through the command line against a fake HTTP model that answers 503 for one source. |

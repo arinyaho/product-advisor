@@ -1,14 +1,18 @@
 """The claim stage of `build-batch` and the `projects` command, over a fake chat model."""
 import asyncio
+from io import StringIO
 import json
 import re
-from unittest.mock import patch
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from company_context import private_slack_graph as graph, project_claims as claims
 from company_context.test_native import SyntheticModels
-from company_context.test_private_slack_graph import profile, record, workspace_document  # noqa: F401 (profile is a fixture)
+from company_context.test_private_slack_graph import SETTINGS, profile, record, workspace_document  # noqa: F401 (profile is a fixture)
 
 FORMAL = "제조 문서 검색 플랫폼 개발사업"
 SHORT = "제조 문서 과제"
@@ -21,17 +25,24 @@ THREAD = record() | {"title": "#일정 thread", "text": f"내일 {SHORT} 회의 
 
 def chat(reply):
     """A fake chat model whose extraction finds each of the two names the text holds as a Project, and whose
-    claim stage answers `reply(window, system_prompt)`; `sent` keeps the prompts of each."""
-    sent = {"extraction": [], "claims": []}
+    claim stage answers `reply(window, system_prompt)`; `sent` keeps the prompts of each and the most claim calls
+    that were in flight at once."""
+    sent = {"extraction": [], "claims": [], "most": 0}
+    active = 0
 
     class Models(SyntheticModels):
         def __init__(self, *args, **kwargs):
             self.calls = 0
 
         async def extract(self, prompt, system_prompt=None, **kwargs):
+            nonlocal active
             self.calls += 1
             if (system_prompt or "").startswith(claims.PROMPT):
                 sent["claims"].append(prompt)
+                active += 1
+                sent["most"] = max(sent["most"], active)
+                await asyncio.sleep(0)
+                active -= 1
                 return reply(prompt, system_prompt)
             sent["extraction"].append(prompt)
             rows = [f"entity<|#|>{name}<|#|>Project<|#|>{name}은 사업이다." for name in (FORMAL, SHORT) if name in prompt]
@@ -119,6 +130,20 @@ def test_a_first_year_period_is_not_a_total_period(tmp_path, profile, quote, val
     assert built["claims_dropped"] == (0 if kept else 1)
 
 
+@pytest.mark.parametrize(("quote", "kept"), (
+    ("사업기간: 2026-4 ~ 2028-12", True),
+    ("사업기간은 2026년 4월부터 2028년 12월까지이다.", True),
+    ("2026년 착수, 4개 기관이 2028년까지 12개 과제를 수행한다.", False),
+))
+def test_a_total_period_needs_the_year_and_month_of_each_end_as_a_pair_in_its_quote(tmp_path, profile, quote, kept):
+    document = DOCUMENT | {"text": f"{NAMED} {quote}"}
+    models, _ = chat(stating((FORMAL, "total_period", WHOLE, quote)))
+    root, built = build(tmp_path, "generation", [document], models, profile)
+    periods = [project["period"] for project in listed(root, models, profile)["projects"] if FORMAL in project["names"]]
+    assert periods == [shown(document, **WHOLE, quote=quote) if kept else None]
+    assert built["claims_dropped"] == (0 if kept else 1)
+
+
 @pytest.mark.parametrize("claim", (
     {"quote": f"{FORMAL}은 2027년에 끝난다."},
     {"project": "가온소프트 협력 과제", "attribute": "alias", "value": "가온소프트"},
@@ -151,7 +176,7 @@ def test_a_changed_claim_stage_reruns_only_the_stage(tmp_path, profile, monkeypa
     sent["extraction"].clear()
     sent["claims"].clear()
     second, _ = build(tmp_path, "generation-2", [DOCUMENT, THREAD], models, profile, previous=first)
-    assert sent == {"extraction": [], "claims": []}
+    assert (sent["extraction"], sent["claims"]) == ([], [])
     monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
     third, rerun = build(tmp_path, "generation-3", [DOCUMENT, THREAD], models, profile, previous=second)
     assert sent["extraction"] == [] and len(sent["claims"]) == 2
@@ -160,13 +185,134 @@ def test_a_changed_claim_stage_reruns_only_the_stage(tmp_path, profile, monkeypa
     assert listed(third, models, profile)["stage_current"] is True
 
 
-def test_sources_over_the_chunk_budget_wait_for_the_next_batch(tmp_path, profile, monkeypatch):
+def test_sources_over_the_chunk_budget_wait_for_the_next_batch_apart_from_the_records_left(tmp_path, profile, monkeypatch):
     monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)
     models, sent = chat(JOINED)
     first, built = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
-    assert (built["remaining"], len(sent["claims"]), listed(first, models, profile)["pending_sources"]) == (1, 1, 1)
+    # A caller checks that the records indexed and the records left add up to the records it sent.
+    assert len(built["indexed"]) + built["remaining"] == 2
+    assert (built["remaining"], built["claims_remaining"]) == (0, 1)
+    assert (len(sent["claims"]), listed(first, models, profile)["pending_sources"]) == (1, 1)
     second, rest = build(tmp_path, "generation-2", [DOCUMENT, THREAD], models, profile, previous=first)
-    assert (rest["remaining"], len(sent["claims"]), listed(second, models, profile)["pending_sources"]) == (0, 2, 0)
+    assert (rest["remaining"], rest["claims_remaining"], rest["claims_error"]) == (0, 0, None)
+    assert (len(sent["claims"]), listed(second, models, profile)["pending_sources"]) == (2, 0)
+
+
+def test_a_changed_stage_keeps_a_sources_old_claims_until_it_is_read_again(tmp_path, profile, monkeypatch):
+    models, sent = chat(JOINED)
+    first, _ = build(tmp_path, "generation-1", [THREAD, DOCUMENT], models, profile)
+    before = listed(first, models, profile)["projects"]
+    monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
+    monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)
+    second, built = build(tmp_path, "generation-2", [THREAD, DOCUMENT], models, profile, previous=first)
+    assert listed(second, models, profile) == {"claim_stage": claims.stage(), "stage_current": False, "pending_sources": 1,
+                                              "unreadable_sources": 0, "projects": before}
+    assert (len(sent["claims"]), built["claims_remaining"]) == (3, 1)
+    third, built = build(tmp_path, "generation-3", [THREAD, DOCUMENT], models, profile, previous=second)
+    assert (len(sent["claims"]), built["claims_remaining"]) == (4, 0)
+    assert listed(third, models, profile) == {"claim_stage": claims.stage(), "stage_current": True, "pending_sources": 0,
+                                             "unreadable_sources": 0, "projects": before}
+
+
+def test_a_rebuild_from_scratch_reuses_the_stored_claims(tmp_path, profile):
+    models, sent = chat(JOINED)
+    first, _ = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
+    second, _ = build(tmp_path, "generation-2", [DOCUMENT, THREAD], models, profile)
+    assert len(sent["claims"]) == 2
+    assert listed(second, models, profile) == listed(first, models, profile)
+    assert (tmp_path / graph.CLAIM_STORE).stat().st_mode & 0o777 == 0o600
+
+
+def test_a_source_the_request_no_longer_holds_leaves_the_claims_store(tmp_path, profile):
+    models, _ = chat(JOINED)
+    first, _ = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
+    assert NAMED in (tmp_path / graph.CLAIM_STORE).read_text()
+    build(tmp_path, "generation-2", [THREAD], models, profile, previous=first)
+    assert NAMED not in (tmp_path / graph.CLAIM_STORE).read_text()
+
+
+def test_the_windows_of_a_long_source_are_read_at_once_up_to_the_parallelism(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(claims, "WINDOW_CHARACTERS", 1)
+    document = DOCUMENT | {"text": NAMED.ljust(graph.context.CHUNK_CHARACTERS) + PERIOD}
+    models, sent = chat(JOINED)
+    root, _ = build(tmp_path, "generation", [document], models, profile, parallelism=2)
+    assert (len(sent["claims"]), sent["most"]) == (2, 2)
+    [project] = listed(root, models, profile)["projects"]
+    assert (project["formal_name"], project["period"]) == (shown(document, value=FORMAL, quote=NAMED),
+                                                           shown(document, **WHOLE, quote=PERIOD))
+
+
+def test_a_reply_inside_a_code_fence_is_read(tmp_path, profile):
+    models, _ = chat(lambda window, system_prompt: f"```json\n{JOINED(window, system_prompt)}\n```")
+    root, _ = build(tmp_path, "generation", [DOCUMENT], models, profile)
+    reply = listed(root, models, profile)
+    assert reply["unreadable_sources"] == 0
+    assert reply["projects"][0]["formal_name"] == shown(DOCUMENT, value=FORMAL, quote=NAMED)
+
+
+KEY = "synthetic-api-key"
+UNQUOTED = ("내부 단가", "회의 자료")  # DOCUMENT's text outside its quotes, and THREAD's text
+
+
+def test_a_failed_claim_call_publishes_the_batch_and_neither_replies_nor_the_log_hold_a_key_or_unquoted_text(
+        tmp_path, monkeypatch, capsys):
+    settings = tmp_path / "settings"
+    settings.mkdir(mode=0o700)
+    graph.private_textbooks.write(settings / "settings.json", {**SETTINGS, "chat_key": KEY, "embedding_key": KEY})
+    asked, failing = [], [True]
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        if url.endswith("/embeddings"):
+            vectors = [[1.0] + [0.1] * (SETTINGS["dimensions"] - 1) for _ in json["input"]]
+            return httpx.Response(200, request=request,
+                                  json={"data": [{"index": number, "embedding": vector} for number, vector in enumerate(vectors)]})
+        system = next((message["content"] for message in json["messages"] if message["role"] == "system"), "")
+        prompt = json["messages"][-1]["content"]
+        if not system.startswith(claims.PROMPT):
+            rows = [f"entity<|#|>{name}<|#|>Project<|#|>{name}은 사업이다." for name in (FORMAL, SHORT) if name in prompt]
+            content = "\n".join(rows + ["<|COMPLETE|>"])
+        elif failing[0] and THREAD["text"] in prompt:
+            asked.append("failed")
+            return httpx.Response(503, request=request, json={"error": {
+                "message": prompt + headers["Authorization"], "metadata": {"raw": prompt}}})
+        else:
+            asked.append("read")
+            content = JOINED(prompt, system)
+        return httpx.Response(200, request=request,
+                              json={"choices": [{"finish_reason": "stop", "message": {"content": content}}]})
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    monkeypatch.setattr(graph.os, "umask", lambda _: None)
+    generations = tmp_path / "generations"
+
+    def run(command, name, request):
+        monkeypatch.setattr(sys, "stdin", StringIO(json.dumps(request, ensure_ascii=False)))
+        args = SimpleNamespace(root=str(generations / name), model_settings_root=str(settings), parallelism=1,
+                               workspace_sources=True, command=command)
+        with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+            graph.cli(args)
+        return capsys.readouterr().out
+
+    batch = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}
+    built = run("build-batch", "generation-1", batch)
+    reply = json.loads(built)
+    assert (reply["remaining"], reply["claims_remaining"], reply["claims_error"]) == (0, 1, "local_model_http_error")
+    assert (generations / "generation-1" / "ready.json").is_file() and asked == ["read", "failed"]
+    shown_projects = run("projects", "generation-1", {"exclude": []})
+    [project] = json.loads(shown_projects)["projects"]
+    assert project["formal_name"] == shown(DOCUMENT, value=FORMAL, quote=NAMED)
+    assert json.loads(shown_projects)["pending_sources"] == 1
+    log = (generations / graph.FAILURE_LOG).read_text()
+    assert "local_model_http_error" in log and '"endpoint": "/chat/completions"' in log
+    for text in (built, shown_projects, log):
+        assert KEY not in text and not any(part in text for part in UNQUOTED)
+
+    failing[0] = False
+    reply = json.loads(run("build-batch", "generation-2", batch | {"previous": str(generations / "generation-1")}))
+    assert (reply["claims_remaining"], reply["claims_error"], asked[2:]) == (0, None, ["read"])
+    assert json.loads(run("projects", "generation-2", {}))["pending_sources"] == 0
 
 
 def test_an_unreadable_reply_is_recorded_and_not_asked_again(tmp_path, profile):

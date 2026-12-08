@@ -1,12 +1,14 @@
 """Claims about the graph's Project entities, each quoted from a source, and the 사업 they group into (docs/project-claims.md)."""
 import asyncio
 from datetime import date, datetime, timezone
+import fcntl
 import json
+import os
 import re
 from typing import Literal, NamedTuple, TypedDict
 import unicodedata
 
-from company_context import context
+from company_context import context, private_textbooks
 
 STAGE_NUMBER = 1
 BATCH_CHUNKS = 3000
@@ -14,6 +16,8 @@ WINDOW_CHARACTERS = 24_000
 MAX_NAMES = 50
 MIN_QUOTE = 8
 ANNUAL = re.compile(r"[0-9]+\s*(?:차년도|년차)|연차")
+YEAR_MONTH = re.compile(r"(?<![0-9])([0-9]{4})\s*(?:[./-]|년)\s*([0-9]{1,2})(?![0-9])")
+FENCE = re.compile(r"```[A-Za-z]*")
 WHOLE = ("총", "전체")
 SUFFIXES = ("사업", "과제", "과업")
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
@@ -39,22 +43,26 @@ class Claim(NamedTuple):
 
 
 class Entry(TypedDict):
-    """A source's claims, kept while the stage and the source's documents stay the same."""
+    """A source's claims, made under `stage` from the source's `documents`."""
+    stage: str
     documents: list[str]
     status: Literal["read", "unreadable"]
     claims: list[dict]
 
 
 class Claims(TypedDict):
-    """`claims.json` of a generation."""
+    """`claims.json` of a generation: the stage its build ran and each source's entry."""
     stage: str | None
     sources: dict[str, Entry]
+
+
+FAILED = object()  # What a window whose model call failed answers.
 
 
 def stage():
     """The digest of the stage's rules: a new one reruns the stage over existing generations, never the graph."""
     return context.digest({"number": STAGE_NUMBER, "prompt": PROMPT, "window": WINDOW_CHARACTERS, "names": MAX_NAMES,
-                           "checks": [MIN_QUOTE, ANNUAL.pattern, WHOLE]})
+                           "checks": [MIN_QUOTE, ANNUAL.pattern, WHOLE, YEAR_MONTH.pattern, FENCE.pattern]})
 
 
 def normal(text):
@@ -68,42 +76,89 @@ def key(name):
 
 
 async def project_names(corpus, rag, nodes):
-    """The Project entities each source's document names, for the sources that name one, in corpus order."""
+    """The Project entities each source's document names, at most MAX_NAMES, for the sources that name one, in corpus order."""
     projects = {node["id"] for node in nodes if node.get("entity_type") == PROJECT}
     if not projects:
         return {}
     rows = await rag.full_entities.get_by_ids(list(corpus.document_ids.values()))
-    named = {source: sorted(projects.intersection((row or {}).get("entity_names", [])))
+    named = {source: sorted(projects.intersection((row or {}).get("entity_names", [])))[:MAX_NAMES]
              for source, row in zip(corpus.document_ids, rows)}
     return {source: names for source, names in named.items() if names}
 
 
-async def extract(corpus, rag, models, nodes, previous: Claims, parallelism) -> tuple[dict[str, Entry], int, int]:
-    """Keep `previous`'s entries of sources whose documents are unchanged under this stage, and read the other sources
-    that name a Project, in corpus order, up to BATCH_CHUNKS chunks. Return the entries, the claims dropped and the
-    number of sources left for a later batch."""
+def load(store) -> dict[str, Entry]:
+    """The claims store's entries by source; a store that cannot be read counts as empty."""
+    try:
+        entries = json.loads(store.read_text())
+    except (OSError, ValueError):
+        return {}
+    return entries if isinstance(entries, dict) else {}
+
+
+def save(store, read, requested):
+    """Add the entries just read to the store and drop the sources the request no longer holds."""
+    with os.fdopen(os.open(store.with_name(store.name + ".lock"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        private_textbooks.write(store, {source: entry for source, entry in load(store).items() if source in requested} | read)
+
+
+async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> tuple[dict[str, Entry], dict]:
+    """Each source's entry for the generation, and the reply's counts (docs/project-claims.md, Stage).
+
+    A stored entry counts while the source's documents are unchanged, and one from another stage stays until the source
+    is read under this one. Sources without an entry of this stage are read in corpus order up to BATCH_CHUNKS chunks,
+    every window of every source sharing the `parallelism` pool."""
+    current = stage()
     named = await project_names(corpus, rag, nodes)
-    kept = previous["sources"] if previous["stage"] == stage() else {}
-    entries = {source: kept[source] for source in named
-               if source in kept and kept[source]["documents"] == [corpus.document_ids[source]]}
-    pending = [source for source in named if source not in entries]
-    count, chunks = len(pending), 0
-    for position, source in enumerate(pending):
+    stored = load(store)
+    entries = {source: stored[source] for source in named
+               if source in stored and stored[source].get("documents") == [corpus.document_ids[source]]}
+    chosen, chunks = [], 0
+    for source in (source for source in named if entries.get(source, {}).get("stage") != current):
         chunks += len(corpus.source_chunks[source])
-        if position > 0 and chunks > BATCH_CHUNKS:
-            count = position
+        if chosen and chunks > BATCH_CHUNKS:
             break
+        chosen.append(source)
     limit = asyncio.Semaphore(parallelism)
 
-    async def read(source):
+    async def ask(source, window):
+        chunk_ids = corpus.source_chunks[source]
         async with limit:
-            return await read_source(corpus, models, source, named[source][:MAX_NAMES])
+            text = "\n\n".join(f"[chunk {number}]\n{corpus.chunks[chunk_ids[number - 1]]['text']}" for number in window)
+            try:
+                reply = await models.extract(text, system_prompt=PROMPT + " " + json.dumps(named[source], ensure_ascii=False))
+            except Exception:  # A failed model call leaves the source for a later batch; `claims_error` reports it.
+                return FAILED
+        return parse(reply)
 
-    dropped = 0
-    for source, (entry, rejected) in zip(pending, await asyncio.gather(*map(read, pending[:count]))):
-        entries[source] = entry
-        dropped += rejected
-    return {source: entries[source] for source in named if source in entries}, dropped, len(pending) - count
+    asks = [(source, window) for source in chosen for window in windows(corpus, corpus.source_chunks[source])]
+    replies = {}
+    for (source, window), rows in zip(asks, await asyncio.gather(*(ask(*pair) for pair in asks))):
+        replies.setdefault(source, []).append((window, rows))
+    read, dropped = {}, 0
+    for source, answered in replies.items():
+        if any(rows is FAILED for _, rows in answered):
+            continue
+        entry = {"stage": current, "documents": [corpus.document_ids[source]], "status": "read", "claims": []}
+        if any(rows is None for _, rows in answered):
+            entry["status"] = "unreadable"
+        else:
+            chunk_ids = corpus.source_chunks[source]
+            for window, rows in answered:
+                for row in rows:
+                    claim = checked(row, source, {number: chunk_ids[number - 1] for number in window}, corpus, named[source])
+                    if claim:
+                        entry["claims"].append(claim._asdict())
+                    else:
+                        dropped += 1
+        read[source] = entry
+    save(store, read, requested)
+    entries |= read
+    failed = len(read) < len(replies)
+    return {source: entries[source] for source in named if source in entries}, {
+        "claims_dropped": dropped,
+        "claims_remaining": sum(entries.get(source, {}).get("stage") != current for source in named),
+        "claims_error": (models.failure_code or "local_extraction_failed") if failed else None}
 
 
 def windows(corpus, chunk_ids):
@@ -119,30 +174,11 @@ def windows(corpus, chunk_ids):
     yield window
 
 
-async def read_source(corpus, models, source, names) -> tuple[Entry, int]:
-    """The source's entry and the number of claims it dropped."""
-    chunk_ids = corpus.source_chunks[source]
-    entry = {"documents": [corpus.document_ids[source]], "status": "read", "claims": []}
-    dropped = 0
-    for window in windows(corpus, chunk_ids):
-        text = "\n\n".join(f"[chunk {number}]\n{corpus.chunks[chunk_ids[number - 1]]['text']}" for number in window)
-        rows = parse(await models.extract(text, system_prompt=PROMPT + " " + json.dumps(names, ensure_ascii=False)))
-        if rows is None:
-            return {**entry, "status": "unreadable", "claims": []}, dropped
-        for row in rows:
-            claim = checked(row, source, {number: chunk_ids[number - 1] for number in window}, corpus, names)
-            if claim:
-                entry["claims"].append(claim._asdict())
-            else:
-                dropped += 1
-    return entry, dropped
-
-
 def parse(reply):
-    """The reply's JSON objects, or None when a line is neither one nor NONE."""
+    """The reply's JSON objects, or None when a line is neither one, NONE nor a Markdown code fence."""
     rows = []
     for line in filter(None, map(str.strip, reply.splitlines())):
-        if line == "NONE":
+        if line == "NONE" or FENCE.fullmatch(line):
             continue
         try:
             row = json.loads(line)
@@ -180,8 +216,8 @@ def period(value, quote):
         start, end = date.fromisoformat(value["start"]), date.fromisoformat(value["end"])
     except (TypeError, KeyError, ValueError):
         return None
-    numbers = {number.lstrip("0") for number in re.findall(r"[0-9]+", quote)}
-    stated = {str(start.year), str(start.month), str(end.year), str(end.month)} <= numbers
+    pairs = {(int(year), int(month)) for year, month in YEAR_MONTH.findall(quote)}
+    stated = {(start.year, start.month), (end.year, end.month)} <= pairs
     annual = ANNUAL.search(quote) and not any(word in quote for word in WHOLE)
     return {"start": start.isoformat(), "end": end.isoformat()} if stated and start <= end and not annual else None
 
@@ -268,7 +304,11 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
                          + [shown(claim, attribute="total_period", **claim.value) for claim in periods if claim.value != periods[0].value],
             "sources": [{"url": row["url"], "title": row["title"]} for source, row in corpus.records.items()
                         if source in within and approved(row)]})
+    current = stage()
     pending = [source for source in await project_names(corpus, rag, nodes)
-               if source not in excluded and source not in claimed["sources"]]
-    return {"claim_stage": claimed["stage"], "stage_current": claimed["stage"] == stage(), "pending_sources": len(pending),
-            "unreadable_sources": sum(entry["status"] == "unreadable" for entry in entries.values()), "projects": listed}
+               if source not in excluded and entries.get(source, {}).get("stage") != current]
+    return {"claim_stage": claimed["stage"],
+            "stage_current": all(entry["stage"] == current for entry in entries.values() if entry["claims"]),
+            "pending_sources": len(pending),
+            "unreadable_sources": sum(entry["status"] == "unreadable" and entry["stage"] == current for entry in entries.values()),
+            "projects": listed}

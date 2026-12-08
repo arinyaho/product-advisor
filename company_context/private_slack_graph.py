@@ -39,6 +39,7 @@ EXTRACTION_PROFILE = "business"
 RESPONSE_STORE = "extraction-responses.json"
 FAILURE_LOG = "graph-failures.log"
 CLAIMS = "claims.json"
+CLAIM_STORE = "claim-responses.json"
 NO_CLAIMS = {"stage": None, "sources": {}}
 
 
@@ -429,7 +430,6 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
     require_profile(request, profile)
     source = snapshot(request, workspace_sources=workspace_sources)
     previous = prior = None
-    claims = NO_CLAIMS
     if "previous" in request:
         previous, prior = previous_index(root, request["previous"], source["principal"])
         previous_profile = json.loads((previous.parent / "ready.json").read_text()).get("profile_id")
@@ -437,7 +437,6 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             raise ModelSettingsFailure("graph_generation_model_invalid")
         if previous_profile != (profile[0] if profile else None):
             raise ModelSettingsFailure("graph_model_profile_changed")
-        claims = private_textbooks.read(previous.parent / CLAIMS, NO_CLAIMS)
     plan = {}
     progress = root / "build-progress.json"
 
@@ -455,10 +454,15 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         return {**source, "records": unchanged + batch + retained}, previous if reuse else None
 
     async def claim(corpus, rag, models, nodes):
-        """Run the claim stage over the built generation and write its claims before it is published."""
-        sources, dropped, plan["claims_left"] = await project_claims.extract(corpus, rag, models, nodes, claims, parallelism)
+        """Run the claim stage over the built generation and write its claims before it is published. A failed model
+        call leaves its sources for a later batch and is logged, and the generation is still published."""
+        sources, counts = await project_claims.extract(corpus, rag, models, nodes, root.parent / CLAIM_STORE,
+                                                       {row["source_id"] for row in source["records"]}, parallelism)
         private_textbooks.write(root / CLAIMS, {"stage": project_claims.stage(), "sources": sources})
-        return {"claim_stage": project_claims.stage(), "claims_dropped": dropped}
+        if counts["claims_error"]:
+            record_failure(root, "build-batch",
+                           json.dumps({"claims_error": counts["claims_error"], **(models.failure_detail or {})}))
+        return {"claim_stage": project_claims.stage(), **counts}
 
     try:
         summary = await build_generation(root, request["revision"], source, profile=profile,
@@ -466,8 +470,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
     finally:
         progress.unlink(missing_ok=True)
     return {**summary, "indexed": [row["source_id"] for row in plan["indexed"]],
-            "retained": [row["source_id"] for row in plan["retained"]],
-            "remaining": plan["remaining"] + plan["claims_left"]}
+            "retained": [row["source_id"] for row in plan["retained"]], "remaining": plan["remaining"]}
 
 
 async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1, plan=None, claim=None):
