@@ -5,6 +5,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import random
 import re
 import sys
 from types import SimpleNamespace
@@ -460,6 +461,24 @@ def test_progress_rises_with_each_answered_claim_call_at_parallelism_2(tmp_path,
     assert seen["ready"] < seen["after_first"] < seen["after_stage"], seen
 
 
+def test_a_batch_of_unchanged_records_writes_progress_with_the_generations_source_count(tmp_path, monkeypatch, capsys):
+    seen, index = [], tmp_path / "generations" / "generation-2" / "index"
+
+    def claim(prompt, system):
+        if index.exists():
+            written = index / "progress.json"
+            seen.append((model_calls(index / "ready.json"), json.loads(written.read_text()) if written.exists() else None))
+        return answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}
+    run("build-batch", "generation-1", batch)
+    monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
+    run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")})
+    assert seen == [(0, None), (0, {"completed_sources": 2, "total_sources": 2, "model_calls": 1})]
+    assert json.loads((index / "progress.json").read_text()) == {"completed_sources": 2, "total_sources": 2, "model_calls": 2}
+
+
 class Stopped(BaseException):
     pass
 
@@ -504,6 +523,52 @@ def test_a_full_disk_while_the_stage_runs_fails_neither_the_batch_nor_its_claims
     reply = json.loads(run("build-batch", "generation-1", {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}))
     assert (reply["claims_remaining"], reply["claims_error"], full[0]) == (0, None, False)
     assert set(claims.load(tmp_path / "generations" / graph.CLAIM_STORE)["entries"]) == {DOCUMENT["source_id"], THREAD["source_id"]}
+
+
+def numbered_document(number):
+    identity = f"Numbered_File-{number}"
+    return DOCUMENT | {"source_id": f"drive:{identity}", "url": f"https://drive.google.com/file/d/{identity}/view",
+                       "title": f"문서 {number}", "provider_scope": {**DOCUMENT["provider_scope"], "resource_id": identity},
+                       "text": f"{FORMAL} 본문-{number}.".ljust(graph.context.CHUNK_CHARACTERS) + f"{PERIOD} 부록-{number}."}
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_batch_stopped_at_any_call_at_parallelism_3_keeps_exactly_the_sources_it_finished(tmp_path, profile, monkeypatch, seed):
+    monkeypatch.setattr(claims, "WINDOW_CHARACTERS", 1)  # Two windows a document.
+    rng, documents = random.Random(seed), [numbered_document(number) for number in range(5)]
+    stop_at, state, returned, asked_again = rng.randrange(2, 10), {"started": 0, "stopping": True}, [], []
+
+    def source_of(prompt):
+        [number] = {int(found) for found in re.findall(r"(?:본문|부록)-([0-9]+)\.", prompt)}
+        return documents[number]["source_id"]
+
+    class Models(SyntheticModels):
+        def __init__(self, *args, **kwargs):
+            self.calls = 0
+
+        async def extract(self, prompt, system_prompt=None, **kwargs):
+            self.calls += 1
+            if not (system_prompt or "").startswith(claims.PROMPT):
+                return "\n".join([f"entity<|#|>{FORMAL}<|#|>Project<|#|>{FORMAL}은 사업이다."] * (FORMAL in prompt) + ["<|COMPLETE|>"])
+            if not state["stopping"]:
+                asked_again.append(source_of(prompt))
+                return "NONE"
+            state["started"] += 1
+            if state["started"] == stop_at:
+                raise Stopped
+            await asyncio.sleep(rng.uniform(0, .02))
+            returned.append(source_of(prompt))
+            return "NONE"
+
+    with pytest.raises(Stopped):
+        build(tmp_path, "generation-1", documents, Models, profile, parallelism=3)
+    finished = {source for source in returned if returned.count(source) == 2}
+    held = claims.load(tmp_path / graph.CLAIM_STORE)
+    assert (set(held["entries"]), held["failures"]) == (finished, {})
+    state["stopping"] = False
+    _, reply = build(tmp_path, "generation-2", documents, Models, profile, parallelism=3)
+    assert reply["claims_remaining"] == 0
+    assert sorted(asked_again) == sorted([row["source_id"] for row in documents if row["source_id"] not in finished] * 2)
 
 
 def test_a_line_a_crash_cut_off_in_the_journal_loses_no_later_source(tmp_path, profile):
