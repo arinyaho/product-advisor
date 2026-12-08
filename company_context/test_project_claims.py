@@ -237,12 +237,12 @@ def test_a_rebuild_from_scratch_reuses_the_stored_claims(tmp_path, profile):
     assert (tmp_path / graph.CLAIM_STORE).stat().st_mode & 0o777 == 0o600
 
 
-def test_a_build_batch_that_does_not_read_claims_keeps_the_previous_generations_claims_and_the_store(tmp_path, profile):
+def test_a_build_batch_that_does_not_read_claims_writes_no_claims_and_leaves_the_store(tmp_path, profile):
     models, sent = chat(JOINED)
     first, _ = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
     store = (tmp_path / graph.CLAIM_STORE).read_bytes()
     second, _ = build(tmp_path, "generation-2", [DOCUMENT], models, profile, previous=first, read_claims=False)
-    assert json.loads((second / graph.CLAIMS).read_text()) == json.loads((first / graph.CLAIMS).read_text())
+    assert not (second / graph.CLAIMS).exists()
     assert (tmp_path / graph.CLAIM_STORE).read_bytes() == store and len(sent["claims"]) == 2
     third, _ = build(tmp_path, "generation-3", [DOCUMENT, THREAD], models, profile, previous=second)
     assert len(sent["claims"]) == 2 and listed(third, models, profile) == listed(first, models, profile)

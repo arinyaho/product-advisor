@@ -474,15 +474,13 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
                            json.dumps({"claims_error": counts["claims_error"], **(models.failure_detail or {})}))
         return {"claim_stage": project_claims.stage(), **counts}
 
-    async def keep(*_):
-        """Read no claim and leave the claims store alone; the generation keeps the previous generation's claims."""
-        if previous is not None and (previous.parent / CLAIMS).is_file():
-            private_textbooks.write(root / CLAIMS, json.loads((previous.parent / CLAIMS).read_text()))
+    async def skip(*_):
+        """Read no claim, write no claims.json and leave the claims store alone, as `build` does."""
         return {"claim_stage": None, "claims_dropped": 0, "claims_remaining": None, "claims_error": None}
 
     try:
         summary = await build_generation(root, request["revision"], source, profile=profile,
-                                         parallelism=parallelism, plan=choose, claim=claim if read_claims else keep)
+                                         parallelism=parallelism, plan=choose, claim=claim if read_claims else skip)
     finally:
         progress.unlink(missing_ok=True)
     return {**summary, "indexed": [row["source_id"] for row in plan["indexed"]],
