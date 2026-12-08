@@ -244,6 +244,31 @@ def test_the_claims_store_is_written_through_a_partial_file_the_caller_knows(tmp
     assert {pair for pair in renamed if pair[1] == graph.CLAIM_STORE} == {(graph.CLAIM_STORE + ".partial", graph.CLAIM_STORE)}
 
 
+@pytest.mark.parametrize("leftover", (".partial",))
+def test_store_files_a_crash_left_with_a_loose_mode_are_0600_once_written(tmp_path, profile, leftover):
+    store, stopping = tmp_path / graph.CLAIM_STORE, [True]
+    left = store.with_name(store.name + leftover)
+    left.write_text("")
+    left.chmod(0o644)
+
+    def reply(window, system_prompt):
+        if stopping[0] and THREAD["text"] in window:
+            raise Stopped
+        return JOINED(window, system_prompt)
+
+    def loose():
+        return [path.name for path in (store, store.with_name(store.name + ".journal"))
+                if path.exists() and path.stat().st_mode & 0o777 != 0o600]
+
+    models, _ = chat(reply)
+    with pytest.raises(Stopped):
+        build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
+    assert loose() == []
+    stopping[0] = False
+    build(tmp_path, "generation-2", [DOCUMENT, THREAD], models, profile)
+    assert store.exists() and loose() == []
+
+
 def test_a_source_the_request_no_longer_holds_leaves_the_claims_store(tmp_path, profile):
     models, _ = chat(JOINED)
     first, _ = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)

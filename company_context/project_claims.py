@@ -110,6 +110,7 @@ def save(store, read, failed, requested):
         held = load(store)
         partial = store.with_name(store.name + ".partial")  # The caller deletes this name if a crash leaves it.
         with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
+            os.fchmod(stream.fileno(), 0o600)  # A file a crash left keeps its own mode through O_CREAT.
             json.dump({"entries": {source: entry for source, entry in held["entries"].items() if source in requested} | read,
                        "failures": {source: failure for source, failure in held["failures"].items()
                                     if source in requested and source not in read} | failed}, stream, ensure_ascii=False)
