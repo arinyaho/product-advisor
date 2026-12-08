@@ -255,7 +255,7 @@ def test_store_files_a_crash_left_with_a_loose_mode_are_0600_once_written(tmp_pa
 
     def reply(window, system_prompt):
         if answers[0] == 0:
-            raise Stopped  # As a stopped process answers no later call.
+            raise Stopped
         answers[0] -= 1
         return JOINED(window, system_prompt)
 
@@ -508,7 +508,7 @@ def test_a_full_disk_while_the_stage_runs_fails_neither_the_batch_nor_its_claims
     def open_store(path, *args, **kwargs):
         name = Path(path).name
         if full[0] and name.startswith(graph.CLAIM_STORE) and not name.endswith(".lock"):
-            full[0] = False  # The first source's write finds the disk full; space is back for the later ones.
+            full[0] = False
             raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(path))
         return opened(path, *args, **kwargs)
 
@@ -577,7 +577,7 @@ def test_a_line_a_crash_cut_off_in_the_journal_loses_no_later_source(tmp_path, p
     def reply(window, system_prompt):
         calls.append(window)
         if answers[0] == 0:
-            raise Stopped  # As a stopped process answers no later call.
+            raise Stopped
         answers[0] -= 1
         return JOINED(window, system_prompt)
 
@@ -586,7 +586,7 @@ def test_a_line_a_crash_cut_off_in_the_journal_loses_no_later_source(tmp_path, p
         build(tmp_path, "generation-1", records, models, profile)
     journal = store.with_name(store.name + ".journal")
     with journal.open("ab") as stream:
-        stream.write(b'{"entries": {"slack:')  # An append that a crash or a full disk cut off.
+        stream.write(b'{"entries": {"slack:')
     answers[0] = 1
     with pytest.raises(Stopped):
         build(tmp_path, "generation-2", records, models, profile)
@@ -623,7 +623,6 @@ def test_storing_each_finished_source_writes_about_its_entry_not_the_whole_store
                                [{"id": "P", "entity_type": claims.PROJECT}], store, set(names) | set(json.loads(store.read_text())["entries"]),
                                8, lambda: None))
     entry = len(json.dumps(claims.load(store)["entries"][names[0]], ensure_ascii=False).encode())
-    # The stage's last write rewrites the store once; each source on its own adds about its entry.
     assert written() - before <= store.stat().st_size + len(names) * 2 * entry
 
 

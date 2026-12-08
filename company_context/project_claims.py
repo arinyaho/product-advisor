@@ -147,7 +147,6 @@ def record(store, read, failed):
 
 
 def save(store, read, failed, requested):
-    """Rewrites the store with the journal and this stage's reads applied and the sources not requested dropped."""
     with locked(store):
         held = merged(load(store), read, failed)
         partial = store.with_name(store.name + ".partial")  # The caller deletes this name if a crash leaves it.
@@ -158,8 +157,8 @@ def save(store, read, failed, requested):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(partial, store)
-        # ponytail: a crash between the rename and the unlink applies the journal again over a store that holds it, which
-        # brings back a source the request dropped until the next save drops it; a journal generation number would close it.
+        # A crash between the rename and the unlink applies the journal again over a store that holds it, which brings back
+        # a source the request dropped until the next save drops it.
         journal(store).unlink(missing_ok=True)
 
 
