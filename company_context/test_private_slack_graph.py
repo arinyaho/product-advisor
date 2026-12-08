@@ -542,6 +542,20 @@ def test_an_unexpected_failure_answers_its_exception_type_and_logs_frames_withou
 UNEXPECTED_ANSWER = json.dumps({"error": "slack_graph_failed", "exception": "RuntimeError"}) + "\n"
 
 
+def test_the_failure_log_goes_beside_the_root_the_command_resolves_and_never_beside_a_relative_one(
+        tmp_path, monkeypatch, capsys):
+    (tmp_path / "graph").mkdir(mode=0o700)
+    (tmp_path / "graph" / "sub").mkdir()
+    assert run_cli(tmp_path / "graph" / "sub" / "..", monkeypatch, capsys, chained_failure) == UNEXPECTED_ANSWER
+    assert (tmp_path / graph.FAILURE_LOG).exists() and not (tmp_path / "graph" / "sub" / graph.FAILURE_LOG).exists()
+    work = tmp_path / "work"
+    (work / "graph").mkdir(parents=True)
+    monkeypatch.chdir(work / "graph")
+    for root in ("graph", "", "."):
+        run_cli(root, monkeypatch, capsys, chained_failure)
+    assert list(work.rglob(graph.FAILURE_LOG)) == []
+
+
 class Blocked(Exception):
     """A call did not return within its deadline."""
 
@@ -604,15 +618,22 @@ def test_a_failure_log_the_command_cannot_write_still_leaves_the_reply_on_one_li
     assert not (tmp_path / graph.FAILURE_LOG).exists()
 
 
+SOURCE_TEXT_CODE = int.from_bytes(b"synthetic private source text", "big")
+
+
+@pytest.mark.parametrize("provider_error, logged", [
+    ({"code": 503, "type": "server_error"}, ['"provider_error_type": "server_error"', '"provider_error_code": 503']),
+    ({"code": SOURCE_TEXT_CODE, "type": "Synthetic private source text"}, []),
+])
 def test_a_model_http_failure_answers_its_status_and_logs_the_provider_error_type_without_text(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch, capsys, provider_error, logged):
     settings = tmp_path / "settings"
     settings.mkdir(mode=0o700)
     graph.private_textbooks.write(settings / "settings.json", SETTINGS)
 
     async def post(url, json, headers):
         return httpx.Response(503, request=httpx.Request("POST", url), json={"error": {
-            "code": 503, "type": "server_error", "message": "synthetic private source text",
+            **provider_error, "message": "synthetic private source text",
             "metadata": {"error_type": "provider_unavailable", "raw": "synthetic private source text"}}})
 
     async def extract_once(_source, index, models, **_kwargs):
@@ -631,9 +652,10 @@ def test_a_model_http_failure_answers_its_status_and_logs_the_provider_error_typ
     assert json.loads(capsys.readouterr().out) == {"error": "local_model_http_error", "http_status": 503}
     log = (tmp_path / graph.FAILURE_LOG).read_text()
     assert "local_model_http_error" in log and '"http_status": 503' in log and '"endpoint": "/chat/completions"' in log
-    assert '"provider_error_type": "server_error"' in log and '"provider_error_code": 503' in log
+    assert all(entry in log for entry in logged) and log.count("provider_error_") == len(logged)
     assert '"error_type": "provider_unavailable"' in log
-    assert "synthetic private source text" not in log and "Synthetic prompt" not in log
+    assert "synthetic private source text" not in log.lower() and "Synthetic prompt" not in log
+    assert str(SOURCE_TEXT_CODE) not in log
 
 
 def test_a_build_that_fails_after_an_ok_reply_answers_no_http_status(tmp_path, monkeypatch, capsys):

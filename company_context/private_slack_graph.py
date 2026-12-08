@@ -633,8 +633,12 @@ def failure_frames(error):
     return "\n".join(report)
 
 
-def record_failure(folder, command, report):
+def record_failure(root, command, report):
     """Append a failure report to an owner-only log beside the graph root, where only the operator reads it."""
+    root = os.path.normpath(root)
+    if not os.path.isabs(root):
+        return
+    folder = Path(root).parent
     entry = f"{datetime.now(timezone.utc).isoformat()} {command}\n{report}\n"
     try:
         # ponytail: the log never rotates; add rotation if repeated failures make it grow noticeably.
@@ -657,7 +661,7 @@ def cli(args):
             output = main(args)
         print(json.dumps(output, ensure_ascii=False))
     except BuildFailure as failure:
-        record_failure(Path(args.root).parent, args.command, json.dumps({**failure.result, **failure.detail}))
+        record_failure(args.root, args.command, json.dumps({**failure.result, **failure.detail}))
         print(json.dumps(failure.result))
         sys.exit(1)
     except ModelSettingsFailure as failure:
@@ -667,7 +671,7 @@ def cli(args):
         print(json.dumps({"error": "invalid_query"}))
         sys.exit(1)
     except Exception as error:
-        record_failure(Path(args.root).parent, args.command, failure_frames(error))
+        record_failure(args.root, args.command, failure_frames(error))
         print(json.dumps({"error": "slack_graph_failed", "exception": type(error).__name__}))
         sys.exit(1)
 
