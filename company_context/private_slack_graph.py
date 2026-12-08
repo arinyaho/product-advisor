@@ -123,14 +123,15 @@ class ModelSettingsFailure(ValueError):
 
 
 class BuildFailure(RuntimeError):
-    def __init__(self, code, index, detail=None):
+    def __init__(self, code, index, detail=None, frames=""):
         super().__init__(code)
         self.result = {"error": code}
         self.detail = dict(detail or {})
-        # Only a 4xx or 5xx is a failure status; a call that failed after a 2xx reply has none to report.
-        status = self.detail.pop("http_status", None)
+        self.frames = frames
+        # Only a 4xx or 5xx is a failure status to answer; the log keeps any status, such as a redirect.
+        status = self.detail.get("http_status")
         if type(status) is int and status >= 400:
-            self.result["http_status"] = self.detail["http_status"] = status
+            self.result["http_status"] = status
         try:
             progress = json.loads((index / "progress.json").read_text())
             processed, total = progress["completed_sources"], progress["total_sources"]
@@ -499,9 +500,10 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         return counts
     except ModelSettingsFailure:
         raise
-    except Exception:
-        raise BuildFailure(getattr(models, "failure_code", None) or "graph_index_failed", index,
-                           getattr(models, "failure_detail", None)) from None
+    except Exception as error:
+        detail = getattr(models, "failure_detail", None)
+        raise BuildFailure(getattr(models, "failure_code", None) or "graph_index_failed", index, detail,
+                           "" if detail else failure_frames(error)) from None
     finally:
         temporary.unlink(missing_ok=True)
         if not published:
@@ -661,7 +663,8 @@ def cli(args):
             output = main(args)
         print(json.dumps(output, ensure_ascii=False))
     except BuildFailure as failure:
-        record_failure(args.root, args.command, json.dumps({**failure.result, **failure.detail}))
+        record_failure(args.root, args.command,
+                       "\n".join(filter(None, (json.dumps({**failure.result, **failure.detail}), failure.frames))))
         print(json.dumps(failure.result))
         sys.exit(1)
     except ModelSettingsFailure as failure:

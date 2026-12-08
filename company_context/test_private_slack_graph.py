@@ -537,6 +537,7 @@ def test_an_unexpected_failure_answers_its_exception_type_and_logs_frames_withou
     assert re.search(r"^ +\S*private_slack_graph\.py:\d+ in cli$", report, re.MULTILINE)
     assert re.search(r"^ +\S*test_private_slack_graph\.py:\d+ in chained_failure$", report, re.MULTILINE)
     assert log.stat().st_mode & 0o777 == 0o600
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+\+00:00 build", report.splitlines()[0])
 
 
 UNEXPECTED_ANSWER = json.dumps({"error": "slack_graph_failed", "exception": "RuntimeError"}) + "\n"
@@ -580,6 +581,13 @@ def test_a_fifo_in_place_of_the_failure_log_neither_blocks_the_reply_nor_takes_t
     with deadline():
         assert run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure) == UNEXPECTED_ANSWER
     assert stat.S_ISFIFO((tmp_path / graph.FAILURE_LOG).stat().st_mode)
+    reader = os.open(tmp_path / graph.FAILURE_LOG, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with deadline():
+            assert run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure) == UNEXPECTED_ANSWER
+        assert os.read(reader, 4096) == b""
+    finally:
+        os.close(reader)
 
 
 def test_a_hard_linked_failure_log_is_skipped_and_its_other_name_keeps_its_text(tmp_path, monkeypatch, capsys):
@@ -658,7 +666,25 @@ def test_a_model_http_failure_answers_its_status_and_logs_the_provider_error_typ
     assert str(SOURCE_TEXT_CODE) not in log
 
 
-def test_a_build_that_fails_after_an_ok_reply_answers_no_http_status(tmp_path, monkeypatch, capsys):
+def test_a_build_that_fails_inside_the_engine_logs_the_frames_of_its_exception_without_text(
+        tmp_path, monkeypatch, capsys):
+    settings = tmp_path / "settings"
+    settings.mkdir(mode=0o700)
+    graph.private_textbooks.write(settings / "settings.json", SETTINGS)
+    monkeypatch.setattr(sys, "stdin", StringIO(json.dumps({"revision": "a" * 64, "records": [record()]})))
+    monkeypatch.setattr(graph.os, "umask", lambda _: None)
+    args = SimpleNamespace(root=str(tmp_path / "graph"), model_settings_root=str(settings), parallelism=1,
+                           workspace_sources=False, command="build")
+    with patch.object(graph.context, "build", side_effect=chained_failure), pytest.raises(SystemExit):
+        graph.cli(args)
+    assert json.loads(capsys.readouterr().out) == {"error": "graph_index_failed"}
+    log = (tmp_path / graph.FAILURE_LOG).read_text()
+    assert "RuntimeError" in log and "KeyError" in log
+    assert re.search(r"^ +\S*test_private_slack_graph\.py:\d+ in chained_failure$", log, re.MULTILINE)
+    assert "synthetic private" not in log
+
+
+def test_a_build_that_fails_after_an_ok_reply_answers_no_http_status_and_logs_it(tmp_path, monkeypatch, capsys):
     settings = tmp_path / "settings"
     settings.mkdir(mode=0o700)
     graph.private_textbooks.write(settings / "settings.json", SETTINGS)
@@ -683,7 +709,7 @@ def test_a_build_that_fails_after_an_ok_reply_answers_no_http_status(tmp_path, m
         graph.cli(args)
     assert json.loads(capsys.readouterr().out) == {"error": "local_extraction_failed"}
     log = (tmp_path / graph.FAILURE_LOG).read_text()
-    assert "local_extraction_failed" in log and "http_status" not in log
+    assert "local_extraction_failed" in log and '"http_status": 200' in log
 
 
 @pytest.mark.parametrize("failure, answer", [
