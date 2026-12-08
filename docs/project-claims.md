@@ -25,7 +25,7 @@ A claim is one statement about one Project entity, taken from one chunk.
 | `value` | For `formal_name` and `alias`, the name as written. For `total_period`, `{"start": "YYYY-MM-DD", "end": "YYYY-MM-DD"}`; a month without a day takes the first day for the start and the last day for the end. |
 | `quote` | The sentence, copied from the chunk, that states the value. |
 
-A claim is kept only when all of these hold. Otherwise the engine drops it and counts it in `claims_dropped`.
+A claim is kept only when all of these hold. Otherwise the engine drops it and counts it in `claims_dropped`, which the `build-batch` reply and `ready.json` carry.
 
 | Check | Rule |
 |---|---|
@@ -41,7 +41,7 @@ A claim is kept only when all of these hold. Otherwise the engine drops it and c
 
 `build-batch` runs the stage after `context.build` returns and before it writes `ready.json`. A source needs claims when one of its documents names a Project entity (`full_entities` of its document IDs, filtered by `entity_type` Project) and the previous generation holds no entry for it under the same stage digest and the same document IDs. Every other source keeps the previous generation's entry, copied as is. A source with no Project entity has no entry.
 
-The stage takes sources in the batch order until their chunks reach 3,000, taking at least one source. Sources left over count in the reply's `remaining`, so the caller calls `build-batch` again, as it does for records. A call whose records are all unchanged rebuilds no LightRAG index and only runs the stage, so a new stage digest fills existing graphs in batches.
+The stage takes sources in the batch order until their chunks reach 3,000, taking at least one source, and reads them `--parallelism` at a time. Sources left over count in the reply's `remaining`, so the caller calls `build-batch` again, as it does for records. A call whose records are all unchanged rebuilds no LightRAG index and only runs the stage, so a new stage digest fills existing graphs in batches.
 
 ### Model call
 
@@ -51,12 +51,12 @@ One call per window of a source. A window holds whole chunks in order up to 24,0
 |---|---|
 | Lines that parse | Each line is checked as above. |
 | `NONE` | The window has no claims. |
-| Anything else | The source's entry is `{"status": "unreadable"}`, so the batch does not ask again and `projects` reports it. |
+| Anything else | The source's entry has `status` `unreadable` and no claims, so the batch does not ask again and `projects` reports it. |
 | HTTP failure or timeout | The batch fails with the extraction stage's error codes and is retried by the caller. |
 
 ### Version
 
-The stage digest is the sha256 of the stage's prompt, its checks' constants and a stage number, and is not part of the profile ID or `index_config`. `profile` returns it as `claim_stage`, and `ready.json` stores the digest its claims were made with, so a caller can tell a generation whose claims are out of date and call `build-batch` to refresh them.
+The stage digest is the sha256 of the stage's prompt, its window and name limits, its checks' constants and a stage number, and is not part of the profile ID or `index_config`. `profile` returns it as `claim_stage`, and `ready.json` stores the digest its claims were made with, so a caller can tell a generation whose claims are out of date and call `build-batch` to refresh them.
 
 ### Storage
 
@@ -77,7 +77,7 @@ A failed batch leaves no `claims.json`, since its root is removed. Claims are no
 3. Two groups join when an `alias` claim about an entity of one group has a value equal, compared the same way, to a Project entity name or a `formal_name` of the other.
 4. Names never join on spelling alone, so two Projects named alike with no such claim stay apart for a person to join.
 
-Within a 사업 the formal name and the period come from the claim whose source is most formal: `docs` and `upload`, then `notion`, then `slack`, and among those the latest `updated_at`. Claims that state other values are returned as `conflicts`, never dropped.
+Within a 사업 the formal name and the period come from the claim whose source is most formal: `docs` and `upload`, then `notion`, then `slack`, and among those the latest `updated_at`. Claims that state other values are returned as `conflicts`, each with its `attribute`, never dropped.
 
 ## `projects` command
 
