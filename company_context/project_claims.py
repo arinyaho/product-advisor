@@ -1,9 +1,11 @@
 import asyncio
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 import fcntl
 import json
 import os
 import re
+import sys
 from typing import Literal, NamedTuple, TypedDict
 import unicodedata
 
@@ -96,29 +98,71 @@ async def project_names(corpus, rag, nodes):
     return {source: names for source, names in named.items() if names}
 
 
+def journal(store):
+    return store.with_name(store.name + ".journal")
+
+
+@contextmanager
+def locked(store):
+    with os.fdopen(os.open(store.with_name(store.name + ".lock"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def merged(held, read, failed) -> Store:
+    return {"entries": held["entries"] | read,
+            "failures": {source: failure for source, failure in held["failures"].items() if source not in read} | failed}
+
+
 def load(store) -> Store:
     try:
         held = json.loads(store.read_text())
-        return {"entries": dict(held["entries"]), "failures": dict(held["failures"])}
+        held = {"entries": dict(held["entries"]), "failures": dict(held["failures"])}
     except (OSError, ValueError, TypeError, KeyError):
-        return {"entries": {}, "failures": {}}
+        held = {"entries": {}, "failures": {}}
+    try:
+        lines = journal(store).read_bytes().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            change = json.loads(line)
+            held = merged(held, dict(change["entries"]), dict(change["failures"]))
+        except (ValueError, TypeError, KeyError):
+            continue  # A line that a crash or a full disk cut off.
+    return held
+
+
+def record(store, read, failed):
+    """Appends one source's entry or failed read to the journal, so storing it costs its own size, not the store's."""
+    line = json.dumps({"entries": read, "failures": failed}, ensure_ascii=False).encode() + b"\n"
+    with locked(store), os.fdopen(os.open(journal(store), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600), "ab") as stream:
+        os.fchmod(stream.fileno(), 0o600)  # A file a crash left keeps its own mode through O_CREAT.
+        end = os.fstat(stream.fileno()).st_size
+        if end and os.pread(stream.fileno(), 1, end - 1) != b"\n":
+            line = b"\n" + line  # Keeps this line apart from one that a crash or a full disk cut off.
+        stream.write(line)
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def save(store, read, failed, requested):
-    with os.fdopen(os.open(store.with_name(store.name + ".lock"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        held = load(store)
+    with locked(store):
+        held = merged(load(store), read, failed)
         partial = store.with_name(store.name + ".partial")  # The caller deletes this name if a crash leaves it.
         with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
-            json.dump({"entries": {source: entry for source, entry in held["entries"].items() if source in requested} | read,
-                       "failures": {source: failure for source, failure in held["failures"].items()
-                                    if source in requested and source not in read} | failed}, stream, ensure_ascii=False)
+            os.fchmod(stream.fileno(), 0o600)  # A file a crash left keeps its own mode through O_CREAT.
+            json.dump({part: {source: value for source, value in held[part].items() if source in requested}
+                       for part in ("entries", "failures")}, stream, ensure_ascii=False)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(partial, store)
+        # A crash between the rename and the unlink applies the journal again over a store that holds it, which brings back
+        # a source the request dropped until the next save drops it.
+        journal(store).unlink(missing_ok=True)
 
 
-async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> tuple[dict[str, Entry], dict]:
+async def extract(corpus, rag, models, nodes, store, requested, parallelism, report) -> tuple[dict[str, Entry], dict]:
     current = stage()
     named = await project_names(corpus, rag, nodes)
     basis = {source: {"documents": [corpus.document_ids[source]], "names": names} for source, names in named.items()}
@@ -153,17 +197,24 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> 
         # Extraction keeps the whole lines of a reply still cut off after its retry; here they could lack claims and parse.
         return FAILED if isinstance(reply, TruncatedResponse) else parse(reply)
 
-    asks = [(source, window) for source in chosen for window in windows(corpus, corpus.source_chunks[source])]
-    replies = {}
-    for (source, window), rows in zip(asks, await asyncio.gather(*(ask(*pair) for pair in asks))):
-        replies.setdefault(source, []).append((window, rows))
-    read, failed, dropped, now = {}, {}, 0, datetime.now(timezone.utc).isoformat()
-    for source, answered in replies.items():
+    asks = {source: list(windows(corpus, corpus.source_chunks[source])) for source in chosen}
+    replies, read, failed, dropped = {source: {} for source in chosen}, {}, {}, 0
+
+    def try_write(write, *args):
+        try:
+            write(*args)
+        except OSError as error:  # Failing the batch would discard its entity extraction; the stage's last save stores its reads.
+            print(f"The claim stage goes on without a write: {error}", file=sys.stderr)
+
+    def finish(source):
+        nonlocal dropped
+        answered = [(window, replies[source][number]) for number, window in enumerate(asks[source])]
         if any(rows is FAILED for _, rows in answered):
-            failed[source] = {"stage": current, **basis[source], "failed_at": now}
-            continue
+            failed[source] = {"stage": current, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat()}
+            try_write(record, store, {}, {source: failed[source]})
+            return
         if any(rows is UNASKED for _, rows in answered):
-            continue
+            return
         entry = {"stage": current, **basis[source], "status": "read", "claims": []}
         if any(rows is None for _, rows in answered):
             entry["status"] = "unreadable"
@@ -177,12 +228,22 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> 
                     else:
                         dropped += 1
         read[source] = entry
-    save(store, read, failed, requested)
+        try_write(record, store, {source: entry}, {})
+
+    async def answer(source, number):
+        replies[source][number] = await ask(source, asks[source][number])
+        # Nothing between the reply and here yields, so a batch stopped at any call has stored every source answered before it.
+        if len(replies[source]) == len(asks[source]):
+            finish(source)
+        try_write(report)
+
+    await asyncio.gather(*(answer(source, number) for source in chosen for number in range(len(asks[source]))))
+    save(store, read, failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
     entries |= read
     return {source: entries[source] for source in named if source in entries}, {
         "claims_dropped": dropped,
         "claims_remaining": sum(entries.get(source, {}).get("stage") != current for source in named),
-        "claims_error": (models.failure_code or "local_extraction_failed") if len(read) < len(replies) else None}
+        "claims_error": (models.failure_code or "local_extraction_failed") if len(read) < len(chosen) else None}
 
 
 def windows(corpus, chunk_ids):

@@ -1,8 +1,11 @@
 import asyncio
+import errno
+import inspect
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import random
 import re
 import sys
 from types import SimpleNamespace
@@ -240,7 +243,33 @@ def test_the_claims_store_is_written_through_a_partial_file_the_caller_knows(tmp
                         or replace(source, target))
     models, _ = chat(JOINED)
     build(tmp_path, "generation", [DOCUMENT], models, profile)
-    assert [pair for pair in renamed if pair[1] == graph.CLAIM_STORE] == [(graph.CLAIM_STORE + ".partial", graph.CLAIM_STORE)]
+    assert {pair for pair in renamed if pair[1] == graph.CLAIM_STORE} == {(graph.CLAIM_STORE + ".partial", graph.CLAIM_STORE)}
+
+
+@pytest.mark.parametrize("leftover", (".partial", ".journal"))
+def test_store_files_a_crash_left_with_a_loose_mode_are_0600_once_written(tmp_path, profile, leftover):
+    store, answers = tmp_path / graph.CLAIM_STORE, [1]
+    left = store.with_name(store.name + leftover)
+    left.write_text("")
+    left.chmod(0o644)
+
+    def reply(window, system_prompt):
+        if answers[0] == 0:
+            raise Stopped
+        answers[0] -= 1
+        return JOINED(window, system_prompt)
+
+    def loose():
+        return [path.name for path in (store, store.with_name(store.name + ".journal"))
+                if path.exists() and path.stat().st_mode & 0o777 != 0o600]
+
+    models, _ = chat(reply)
+    with pytest.raises(Stopped):
+        build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
+    assert loose() == []
+    answers[0] = 2
+    build(tmp_path, "generation-2", [DOCUMENT, THREAD], models, profile)
+    assert store.exists() and loose() == []
 
 
 def test_a_source_the_request_no_longer_holds_leaves_the_claims_store(tmp_path, profile):
@@ -278,7 +307,7 @@ def answered(content, finish="stop"):
     return httpx.Response(200, json={"choices": [{"finish_reason": finish, "message": {"content": content}}]})
 
 
-def served(tmp_path, monkeypatch, capsys, claim):
+def served(tmp_path, monkeypatch, capsys, claim, parallelism=1):
     settings = tmp_path / "settings"
     settings.mkdir(mode=0o700)
     graph.private_textbooks.write(settings / "settings.json", {**SETTINGS, "chat_key": KEY, "embedding_key": KEY})
@@ -294,6 +323,8 @@ def served(tmp_path, monkeypatch, capsys, claim):
             rows = [f"entity<|#|>{name}<|#|>Project<|#|>{name}은 사업이다." for name in (FORMAL, SHORT) if name in prompt]
             response = (claim(prompt, system) if system.startswith(claims.PROMPT)
                         else answered("\n".join(rows + ["<|COMPLETE|>"])))
+            if inspect.isawaitable(response):
+                response = await response
         response.request = httpx.Request("POST", url)
         return response
 
@@ -303,8 +334,8 @@ def served(tmp_path, monkeypatch, capsys, claim):
 
     def run(command, name, request):
         monkeypatch.setattr(sys, "stdin", StringIO(json.dumps(request, ensure_ascii=False)))
-        args = SimpleNamespace(root=str(tmp_path / "generations" / name), model_settings_root=str(settings), parallelism=1,
-                               workspace_sources=True, command=command)
+        args = SimpleNamespace(root=str(tmp_path / "generations" / name), model_settings_root=str(settings),
+                               parallelism=parallelism, workspace_sources=True, command=command)
         with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
             graph.cli(args)
         return capsys.readouterr().out
@@ -386,6 +417,213 @@ def test_a_claim_reply_still_cut_off_after_its_retry_leaves_the_source_unread(tm
     built = json.loads(run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")}))
     assert (built["claims_remaining"], built["claims_error"]) == (0, None)
     assert json.loads(run("projects", "generation-2", {}))["projects"][0]["period"] == shown(DOCUMENT, **WHOLE, quote=PERIOD)
+
+
+def model_calls(path):
+    return json.loads(path.read_text())["model_calls"]
+
+
+def test_progress_counts_claim_calls_after_ready_and_between_sources(tmp_path, monkeypatch, capsys):
+    index, between = tmp_path / "generations" / "generation-1" / "index", []
+
+    def claim(prompt, system):
+        if THREAD["text"] in prompt:
+            between.append((model_calls(index / "ready.json"), model_calls(index / "progress.json")))
+        return answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    run("build-batch", "generation-1", {"revision": "a" * 64, "records": [DOCUMENT, THREAD]})
+    [(ready, after_first)] = between
+    assert ready < after_first < model_calls(index / "progress.json")
+
+
+def test_progress_rises_with_each_answered_claim_call_at_parallelism_2(tmp_path, monkeypatch, capsys):
+    index, seen, started, sleep = tmp_path / "generations" / "generation-1" / "index", {}, [], asyncio.sleep
+
+    def reported():
+        return (index / "progress.json").exists() and model_calls(index / "progress.json") > model_calls(index / "ready.json")
+
+    async def claim(prompt, system):
+        started.append(prompt)
+        # The document's call stays in flight until the thread's starts; the thread's answers once the document's is reported.
+        for _ in range(2000):
+            if (reported() if THREAD["text"] in prompt else len(started) == 2):
+                break
+            await sleep(.005)
+        if THREAD["text"] in prompt:
+            seen["ready"], seen["after_first"] = model_calls(index / "ready.json"), model_calls(index / "progress.json")
+        return answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim, parallelism=2)
+    assert json.loads(run("build-batch", "generation-1", {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}))[
+        "claims_remaining"] == 0
+    seen["after_stage"] = model_calls(index / "progress.json")
+    assert seen["ready"] < seen["after_first"] < seen["after_stage"], seen
+
+
+def test_a_batch_of_unchanged_records_writes_progress_with_the_generations_source_count(tmp_path, monkeypatch, capsys):
+    seen, index = [], tmp_path / "generations" / "generation-2" / "index"
+
+    def claim(prompt, system):
+        if index.exists():
+            written = index / "progress.json"
+            seen.append((model_calls(index / "ready.json"), json.loads(written.read_text()) if written.exists() else None))
+        return answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}
+    run("build-batch", "generation-1", batch)
+    monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
+    run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")})
+    assert seen == [(0, None), (0, {"completed_sources": 2, "total_sources": 2, "model_calls": 1})]
+    assert json.loads((index / "progress.json").read_text()) == {"completed_sources": 2, "total_sources": 2, "model_calls": 2}
+
+
+class Stopped(BaseException):
+    pass
+
+
+def test_a_stopped_build_batch_keeps_the_claims_of_each_source_it_finished(tmp_path, monkeypatch, capsys):
+    asked, stopping = [], [True]
+
+    def claim(prompt, system):
+        asked.append("thread" if THREAD["text"] in prompt else "document")
+        if stopping[0] and asked[-1] == "thread":
+            raise Stopped
+        return answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch, store = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}, tmp_path / "generations" / graph.CLAIM_STORE
+    with pytest.raises(Stopped):
+        run("build-batch", "generation-1", batch)
+    assert DOCUMENT["source_id"] in claims.load(store)["entries"]
+    stopping[0] = False
+    reply = json.loads(run("build-batch", "generation-2", batch))
+    assert (reply["claims_remaining"], asked) == (0, ["document", "thread", "thread"])
+
+
+def test_a_full_disk_while_the_stage_runs_fails_neither_the_batch_nor_its_claims(tmp_path, monkeypatch, capsys):
+    opened, replace, full = os.open, os.replace, [True]
+
+    def open_store(path, *args, **kwargs):
+        name = Path(path).name
+        if full[0] and name.startswith(graph.CLAIM_STORE) and not name.endswith(".lock"):
+            full[0] = False
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(path))
+        return opened(path, *args, **kwargs)
+
+    def replace_progress(source, target):
+        if Path(target).name == "progress.json":
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(target))
+        return replace(source, target)
+
+    run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(JOINED(prompt, system)))
+    monkeypatch.setattr(os, "open", open_store)
+    monkeypatch.setattr(os, "replace", replace_progress)
+    reply = json.loads(run("build-batch", "generation-1", {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}))
+    assert (reply["claims_remaining"], reply["claims_error"], full[0]) == (0, None, False)
+    assert set(claims.load(tmp_path / "generations" / graph.CLAIM_STORE)["entries"]) == {DOCUMENT["source_id"], THREAD["source_id"]}
+
+
+def numbered_document(number):
+    identity = f"Numbered_File-{number}"
+    return DOCUMENT | {"source_id": f"drive:{identity}", "url": f"https://drive.google.com/file/d/{identity}/view",
+                       "title": f"문서 {number}", "provider_scope": {**DOCUMENT["provider_scope"], "resource_id": identity},
+                       "text": f"{FORMAL} 본문-{number}.".ljust(graph.context.CHUNK_CHARACTERS) + f"{PERIOD} 부록-{number}."}
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_batch_stopped_at_any_call_at_parallelism_3_keeps_exactly_the_sources_it_finished(tmp_path, profile, monkeypatch, seed):
+    monkeypatch.setattr(claims, "WINDOW_CHARACTERS", 1)  # Two windows a document.
+    rng, documents = random.Random(seed), [numbered_document(number) for number in range(5)]
+    stop_at, state, returned, asked_again = rng.randrange(2, 10), {"started": 0, "stopping": True}, [], []
+
+    def source_of(prompt):
+        [number] = {int(found) for found in re.findall(r"(?:본문|부록)-([0-9]+)\.", prompt)}
+        return documents[number]["source_id"]
+
+    class Models(SyntheticModels):
+        def __init__(self, *args, **kwargs):
+            self.calls = 0
+
+        async def extract(self, prompt, system_prompt=None, **kwargs):
+            self.calls += 1
+            if not (system_prompt or "").startswith(claims.PROMPT):
+                return "\n".join([f"entity<|#|>{FORMAL}<|#|>Project<|#|>{FORMAL}은 사업이다."] * (FORMAL in prompt) + ["<|COMPLETE|>"])
+            if not state["stopping"]:
+                asked_again.append(source_of(prompt))
+                return "NONE"
+            state["started"] += 1
+            if state["started"] == stop_at:
+                raise Stopped
+            await asyncio.sleep(rng.uniform(0, .02))
+            returned.append(source_of(prompt))
+            return "NONE"
+
+    with pytest.raises(Stopped):
+        build(tmp_path, "generation-1", documents, Models, profile, parallelism=3)
+    finished = {source for source in returned if returned.count(source) == 2}
+    held = claims.load(tmp_path / graph.CLAIM_STORE)
+    assert (set(held["entries"]), held["failures"]) == (finished, {})
+    state["stopping"] = False
+    _, reply = build(tmp_path, "generation-2", documents, Models, profile, parallelism=3)
+    assert reply["claims_remaining"] == 0
+    assert sorted(asked_again) == sorted([row["source_id"] for row in documents if row["source_id"] not in finished] * 2)
+
+
+def test_a_line_a_crash_cut_off_in_the_journal_loses_no_later_source(tmp_path, profile):
+    records, store, calls, answers = [DOCUMENT, THREAD, other_document(f"{FORMAL} 착수 보고서")], tmp_path / graph.CLAIM_STORE, [], [1]
+
+    def reply(window, system_prompt):
+        calls.append(window)
+        if answers[0] == 0:
+            raise Stopped
+        answers[0] -= 1
+        return JOINED(window, system_prompt)
+
+    models, _ = chat(reply)
+    with pytest.raises(Stopped):
+        build(tmp_path, "generation-1", records, models, profile)
+    journal = store.with_name(store.name + ".journal")
+    with journal.open("ab") as stream:
+        stream.write(b'{"entries": {"slack:')
+    answers[0] = 1
+    with pytest.raises(Stopped):
+        build(tmp_path, "generation-2", records, models, profile)
+    assert len(claims.load(store)["entries"]) == 2
+    calls.clear()
+    answers[0] = 3
+    build(tmp_path, "generation-3", records, models, profile)
+    assert len(calls) == 1 and not journal.exists()
+
+
+def test_storing_each_finished_source_writes_about_its_entry_not_the_whole_store(tmp_path):
+    held = {"stage": "earlier", "documents": ["doc-held"], "names": ["P"], "status": "read",
+            "claims": [{"source_id": "held", "chunk_id": "c", "project": "P", "attribute": "alias", "value": "가" * 20,
+                        "quote": "가" * 200}] * 3}
+    store, names = tmp_path / graph.CLAIM_STORE, [f"source-{number}" for number in range(50)]
+    store.write_text(json.dumps({"entries": {f"held-{number}": held for number in range(500)}, "failures": {}}, ensure_ascii=False))
+    corpus = SimpleNamespace(document_ids={name: "doc-" + name for name in names}, source_chunks={name: ["c-" + name] for name in names},
+                             chunks={"c-" + name: {"text": "본문"} for name in names}, records={name: {} for name in names})
+
+    async def get_by_ids(ids):
+        return [{"entity_names": ["P"]} for _ in ids]
+
+    class Models:
+        failed, failure_code = False, None
+
+        async def extract(self, text, system_prompt=None):
+            return "NONE"
+
+    def written():
+        return int(re.search(r"^wchar: ([0-9]+)$", Path("/proc/self/io").read_text(), re.MULTILINE)[1])
+
+    before = written()
+    asyncio.run(claims.extract(corpus, SimpleNamespace(full_entities=SimpleNamespace(get_by_ids=get_by_ids)), Models(),
+                               [{"id": "P", "entity_type": claims.PROJECT}], store, set(names) | set(json.loads(store.read_text())["entries"]),
+                               8, lambda: None))
+    entry = len(json.dumps(claims.load(store)["entries"][names[0]], ensure_ascii=False).encode())
+    assert written() - before <= store.stat().st_size + len(names) * 2 * entry
 
 
 def test_an_unreadable_reply_is_recorded_and_not_asked_again(tmp_path, profile):

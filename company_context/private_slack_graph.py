@@ -454,8 +454,17 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         return {**source, "records": unchanged + batch + retained}, previous if reuse else None
 
     async def claim(corpus, rag, models, nodes):
-        sources, counts = await project_claims.extract(corpus, rag, models, nodes, root.parent / CLAIM_STORE,
-                                                       {row["source_id"] for row in source["records"]}, parallelism)
+        written = root / "index" / "progress.json"
+        # A batch whose records are all unchanged inserts no source, so context.build wrote no progress.
+        progress = private_textbooks.read(written, {"completed_sources": len(corpus.records), "total_sources": len(corpus.records)})
+
+        def report():
+            # models.calls counts a call when it starts; less the calls in flight, it rises as each call is answered.
+            private_textbooks.write(written, progress | {"model_calls": models.calls - len(models.active_calls)})
+
+        sources, counts = await project_claims.extract(
+            corpus, rag, models, nodes, root.parent / CLAIM_STORE, {row["source_id"] for row in source["records"]},
+            parallelism, report)
         private_textbooks.write(root / CLAIMS, {"stage": project_claims.stage(), "sources": sources})
         if counts["claims_error"]:
             record_failure(root, "build-batch",
