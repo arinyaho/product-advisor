@@ -2,6 +2,8 @@
 import asyncio
 from io import StringIO
 import json
+import os
+from pathlib import Path
 import re
 import sys
 from types import SimpleNamespace
@@ -238,6 +240,15 @@ def test_a_rebuild_from_scratch_reuses_the_stored_claims(tmp_path, profile):
     assert len(sent["claims"]) == 2
     assert listed(second, models, profile) == listed(first, models, profile)
     assert (tmp_path / graph.CLAIM_STORE).stat().st_mode & 0o777 == 0o600
+
+
+def test_the_claims_store_is_written_through_a_partial_file_the_caller_knows(tmp_path, profile, monkeypatch):
+    renamed, replace = [], os.replace
+    monkeypatch.setattr(os, "replace", lambda source, target: renamed.append((Path(source).name, Path(target).name))
+                        or replace(source, target))
+    models, _ = chat(JOINED)
+    build(tmp_path, "generation", [DOCUMENT], models, profile)
+    assert [pair for pair in renamed if pair[1] == graph.CLAIM_STORE] == [(graph.CLAIM_STORE + ".partial", graph.CLAIM_STORE)]
 
 
 def test_a_source_the_request_no_longer_holds_leaves_the_claims_store(tmp_path, profile):

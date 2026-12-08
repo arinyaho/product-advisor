@@ -10,7 +10,7 @@ import unicodedata
 
 from lightrag.utils import TruncatedResponse
 
-from company_context import context, private_textbooks
+from company_context import context
 
 STAGE_NUMBER = 1
 BATCH_CHUNKS = 3000
@@ -115,14 +115,20 @@ def load(store) -> Store:
 
 
 def save(store, read, failed, requested):
-    """Add the entries just read and the reads that failed to the store, and drop the sources the request no longer holds."""
+    """Add the entries just read and the reads that failed to the store, and drop the sources the request no longer holds.
+
+    The store is written through `<store>.partial`, a name the caller knows to delete if a crash leaves it."""
     with os.fdopen(os.open(store.with_name(store.name + ".lock"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         held = load(store)
-        private_textbooks.write(store, {
-            "entries": {source: entry for source, entry in held["entries"].items() if source in requested} | read,
-            "failures": {source: failure for source, failure in held["failures"].items()
-                         if source in requested and source not in read} | failed})
+        partial = store.with_name(store.name + ".partial")
+        with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
+            json.dump({"entries": {source: entry for source, entry in held["entries"].items() if source in requested} | read,
+                       "failures": {source: failure for source, failure in held["failures"].items()
+                                    if source in requested and source not in read} | failed}, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(partial, store)
 
 
 async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> tuple[dict[str, Entry], dict]:
