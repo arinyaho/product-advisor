@@ -1260,9 +1260,13 @@ def settings_profile(tmp_path_factory, **changes):
     return graph.configured_profile(root)
 
 
-def change_prompts(monkeypatch, guidance):
-    monkeypatch.setitem(graph.context.EXTRACTION_PROFILES, "business",
-                        {**graph.context.ontology.PROFILE, "entity_types_guidance": guidance})
+def change_prompts(monkeypatch, **changes):
+    monkeypatch.setitem(graph.context.EXTRACTION_PROFILES, "business", {**graph.context.ontology.PROFILE, **changes})
+
+
+def another_entity_type(monkeypatch):
+    monkeypatch.setitem(graph.context.ontology.ENTITY_TYPES, "Milestone", "A dated goal a project commits to")
+    return graph.context.ontology.guidance()
 
 
 @pytest.mark.parametrize(("first_parallelism", "parallelism"), ((1, 1), (2, 2), (1, 2), (2, 1)))
@@ -1342,16 +1346,54 @@ def test_a_batch_after_a_rebuild_under_another_parallelism_withdraws_a_record(tm
     generation(tmp_path, "generation-3", records[:1], profile, previous=second, parallelism=parallelism)
 
 
-def test_a_rebuild_under_another_business_profile_extracts_every_chunk(tmp_path, profile, monkeypatch):
+@pytest.mark.parametrize("guidance", (lambda monkeypatch: "Another synthetic guidance", another_entity_type),
+                         ids=("guidance", "entity type"))
+def test_a_rebuild_under_another_business_profile_extracts_every_chunk(tmp_path, profile, monkeypatch, guidance):
     MarkerModels.prompts = []
     records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
     generation(tmp_path, "generation-1", records, profile)
     calls = len(extractions())
     MarkerModels.prompts.clear()
-    change_prompts(monkeypatch, "Another synthetic guidance")
+    change_prompts(monkeypatch, entity_types_guidance=guidance(monkeypatch))
     generation(tmp_path, "generation-2", records, profile)
     assert MarkerModels.extracted() == {"FIRSTMARK", "SECONDMARK"}
     assert len(extractions()) == calls
+
+
+@pytest.mark.parametrize("template", [
+    "Extract {entity_types_guidance}.\n---Examples---\n{examples}\nIn {language}.\n",
+    "Extract {entity_types_guidance}\n{examples}\n",
+    "Extract {entity_types_guidance} with no examples.\n",
+])
+def test_an_extraction_template_the_store_key_cannot_split_refuses_to_load(template):
+    with pytest.raises(RuntimeError, match="examples"):
+        context.examples_heading(template)
+
+
+def test_the_store_key_splits_an_extraction_template_before_its_examples():
+    assert context.examples_heading("Extract {entity_types_guidance}.\n---Examples---\n{examples}\n") == ".\n---Examples---\n"
+
+
+def test_a_rebuild_after_a_change_to_the_examples_alone_reuses_every_extraction(tmp_path, profile, monkeypatch):
+    class Reading(MarkerModels):
+        system_prompts = []
+
+        async def extract(self, prompt, *args, **kwargs):
+            self.system_prompts.append(kwargs.get("system_prompt"))
+            return await super().extract(prompt, *args, **kwargs)
+
+    MarkerModels.prompts = []
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
+    generation(tmp_path, "generation-1", records, profile)
+    MarkerModels.prompts.clear()
+    examples = graph.context.ontology.PROFILE["entity_extraction_examples"]
+    change_prompts(monkeypatch, entity_extraction_examples=[examples[0] + "\nA synthetic example note.", *examples[1:]])
+    generation(tmp_path, "generation-2", records, profile)
+    assert extractions() == []
+    generation(tmp_path, "generation-3", [*records, marker_record(3, "THIRDMARK")], profile, models=Reading)
+    assert MarkerModels.extracted() == {"THIRDMARK"}
+    read = [prompt for prompt in Reading.system_prompts if prompt]
+    assert read and all("A synthetic example note." in prompt for prompt in read)
 
 
 def test_the_store_keeps_only_the_latest_extractions_of_each_source(tmp_path, profile, monkeypatch):
@@ -1359,7 +1401,7 @@ def test_the_store_keeps_only_the_latest_extractions_of_each_source(tmp_path, pr
     records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
     generation(tmp_path, "generation-1", records, profile)
     for number in range(2, 5):
-        change_prompts(monkeypatch, f"Synthetic guidance {number}")
+        change_prompts(monkeypatch, entity_types_guidance=f"Synthetic guidance {number}")
         last = generation(tmp_path, f"generation-{number}", records, profile)
     assert stored_keys(tmp_path) == generation_extractions(last)
 

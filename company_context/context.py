@@ -738,6 +738,38 @@ def chat_identity(config):
     return config["chat_model"] + " " + digest({"chat_url": config.get("chat_url"), "options": extraction_options(config)})[:16]
 
 
+def examples_heading(template):
+    """Examples that do not close the template after fixed text would make a key cut before them drop a later field or keep
+    the examples."""
+    before, examples, after = template.partition("{examples}")
+    heading = before.rpartition("}")[2]
+    if not examples or after.strip() or not heading.strip():
+        raise RuntimeError("LightRAG's extraction system prompt no longer ends with its examples after fixed text")
+    return heading
+
+
+# LightRAG keys a cached extraction by its whole prompt. Keying it by the system prompt up to the examples keeps the stored
+# responses when only the example text changes; the model still reads them.
+EXAMPLES_HEADING = examples_heading(PROMPTS["entity_extraction_system_prompt"])
+LIGHTRAG_CACHED_CALL = operate.use_llm_func_with_cache
+
+
+async def cached_call(user_prompt, use_llm_func, *, system_prompt=None, cache_type="extract", **kwargs):
+    head, heading, _ = (system_prompt or "").rpartition(EXAMPLES_HEADING)
+    if cache_type != "extract":
+        return await LIGHTRAG_CACHED_CALL(user_prompt, use_llm_func, system_prompt=system_prompt, cache_type=cache_type, **kwargs)
+    if not heading:
+        raise RuntimeError("An extraction system prompt lacks the examples heading its store key is cut at")
+
+    async def with_examples(prompt, **options):
+        return await use_llm_func(prompt, **{**options, "system_prompt": sanitize_text_for_encoding(system_prompt)})
+
+    return await LIGHTRAG_CACHED_CALL(user_prompt, with_examples, system_prompt=head + heading, cache_type=cache_type, **kwargs)
+
+
+operate.use_llm_func_with_cache = cached_call
+
+
 def engine(directory, models, *, building=False, workspace=None, parallelism=1, extraction_profile=None, **options):
     prompts = nullcontext()
     if extraction_profile:
