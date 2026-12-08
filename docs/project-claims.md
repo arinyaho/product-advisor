@@ -33,8 +33,8 @@ A claim is kept only when all of these hold. Otherwise the engine drops it and c
 
 | Check | Rule |
 |---|---|
-| Quote | After NFC normalization and collapsing whitespace, the quote is a substring of the chunk's text and holds at least 8 characters. |
-| Project | `project` is one of the names the request listed. |
+| Quote | After NFKC normalization, which folds full-width characters, and collapsing whitespace, the quote is a substring of the chunk's text and holds at least 8 characters. The claim keeps the quote and its name value in that form. |
+| Project | `project` is one of the names the request listed, compared as Grouping compares names, and the claim keeps the listed name. |
 | Name value | For `formal_name` and `alias`, the value appears in the quote. |
 | Period value | For `total_period`, the start's year and month, and the end's year and month, each appear in the quote as a year followed by that month (`2026.04`, `2026-4`, `2026/04`, `2026년 4월`), and start is not after end. A year and a month standing apart do not count, since a sentence such as "2026년 착수, 4개 기관, 2028년까지 12개 과제" holds every number of a period it does not state. |
 | Annual period | A `total_period` whose quote holds an annual marker (`N차년도`, `N년차`, `연차`) and neither `총` nor `전체` is dropped, since it states one year's period. |
@@ -80,11 +80,13 @@ Both files below are 0600 and written through a temporary file and a rename. An 
 `projects` builds 사업 from the Project entities and the kept claims of sources the request does not exclude.
 
 1. Every Project entity starts as its own group.
-2. Two groups join when a claim of each states the same `formal_name`, compared after NFC normalization, removing whitespace and dropping a trailing `사업`, `과제` or `과업`.
-3. Two groups join when an `alias` claim about an entity of one group has a value equal, compared the same way, to a Project entity name or a `formal_name` of the other.
+2. Two groups join when a claim of each states the same `formal_name`, compared after NFKC normalization and removing whitespace, the brackets `「」『』《》` and the company mark `(주)`, which NFKC makes of `㈜` and `（주）`. Nothing else is dropped, so `…개발사업` and `…개발과제` are different names.
+3. Two groups join when an `alias` claim about an entity of one group has a value equal, compared the same way, to the name of a Project entity of the other that the claim's own source names.
 4. Names never join on spelling alone, so two Projects named alike with no such claim stay apart for a person to join.
 
-Within a 사업 the formal name and the period come from the claim whose source is most formal: `docs` and `upload`, then `notion`, then `slack`, and among those the latest `updated_at`. Claims that state other values are returned as `conflicts`, never dropped.
+Projects of different sources therefore join only through an entity the graph merged across them, or through claims of each that state the same formal name.
+
+Within a 사업 the formal name and the period come from the claim whose source is most formal: `docs` and `upload`, then `notion`, then `slack`, and among those the latest `updated_at`. Claims that state other values, formal names compared as above, are returned as `conflicts`, never dropped.
 
 ## `projects` command
 
@@ -116,7 +118,7 @@ An excluded source contributes no claim, and an entity whose chunks all belong t
 
 ## Threat model
 
-Source text is untrusted: whoever writes a collected Slack message, document or upload writes text the claim stage reads. Such an author can join two Projects their source names with one sentence that gives one as the other's name, set a 사업's formal name and period through a `docs` or `upload` source, which outranks chat, and make their own source unreadable with text that turns the reply into something other than JSON lines. They cannot read another source, since each call holds the chunks of one source; cannot name a Project their source does not hold, since a claim about a Project outside the call's list is dropped; and cannot put text in a value or quote that their chunk does not hold, since each quote must be in its chunk and each value in its quote. This is acceptable because every value is a candidate shown with its quote and source for a person to approve, so a false join or value points at the sentence that caused it and is rejected there.
+Source text is untrusted: whoever writes a collected Slack message, document or upload writes text the claim stage reads. Such an author can join two Projects their source names with one sentence that gives one as the other's name, join a Project their source names to a 사업 by stating that 사업's formal name, which their text must then hold, as the Project's formal name, set the formal name and period of a 사업 their source joins through a `docs` or `upload` source, which outranks chat, and make their own source unreadable with text that turns the reply into something other than JSON lines. They cannot read another source, since each call holds the chunks of one source; cannot make a claim about a Project their source does not name, since a claim about a Project outside the call's list is dropped, nor join one by giving its name as an alias, since an alias joins only Projects its own source names; and cannot put text in a value or quote that their chunk does not hold, since each quote must be in its chunk and each value in its quote. This is acceptable because every value is a candidate shown with its quote and source for a person to approve, so a false join or value points at the sentence that caused it and is rejected there.
 
 ## Tests
 
@@ -128,6 +130,9 @@ Source text is untrusted: whoever writes a collected Slack message, document or 
 | `1차년도` period is dropped. | Fake reply claiming it as a total period. |
 | A period needs each end's year and month as a pair in the quote. | `2026-4` and `2026년 4월` kept; the same numbers standing apart dropped. |
 | A quote not in the chunk, or a project not listed, is dropped. | Fake reply with each. |
+| A project name the reply writes in another Unicode form is the listed one, and a period written in full-width characters is kept. | An NFD entity name, and a full-width period. |
+| An alias joins only Projects its own source names: another source cannot join or rename a 사업 with an alias, and sources that each call their project `본 사업` stay apart. | A second document whose alias matches another document's Project, and three sources with generic aliases. |
+| Formal names that differ only in brackets or a company mark join; one that differs in its suffix is a conflict. | Fake replies with each spelling. |
 | `exclude` removes a source's claims and entities. | `projects` with the document excluded. |
 | A changed stage digest reruns only the stage: extraction responses are reused and the profile ID is unchanged. | Two builds with a patched stage number. |
 | After a stage change a source keeps its earlier claims, with `stage_current` false, until a batch reads it again. | A patched stage number and a one-source claim budget. |

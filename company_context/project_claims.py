@@ -19,7 +19,7 @@ ANNUAL = re.compile(r"[0-9]+\s*(?:차년도|년차)|연차")
 YEAR_MONTH = re.compile(r"(?<![0-9])([0-9]{4})\s*(?:[./-]|년)\s*([0-9]{1,2})(?![0-9])")
 FENCE = re.compile(r"```[A-Za-z]*")
 WHOLE = ("총", "전체")
-SUFFIXES = ("사업", "과제", "과업")
+MARKS = re.compile(r"[「」『』《》]|\(주\)")  # Brackets around a name and a company mark, after NFKC folds ㈜ and （주） to (주)
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 PROJECT = "project"  # LightRAG stores entity types in lower case.
 PROMPT = """You read one company source and report what it states about the projects (사업, 과제, 과업) it names.
@@ -66,13 +66,13 @@ def stage():
 
 
 def normal(text):
-    return " ".join(unicodedata.normalize("NFC", text).split())
+    """Text as the checks compare it: NFKC, which folds full-width characters, with whitespace collapsed."""
+    return " ".join(unicodedata.normalize("NFKC", text).split())
 
 
 def key(name):
-    """A name as joins compare it: NFC, without whitespace and without a trailing 사업, 과제 or 과업."""
-    name = "".join(unicodedata.normalize("NFC", name).split())
-    return name[:-2] if name.endswith(SUFFIXES) else name
+    """A name as joins and conflicts compare it: NFKC, without brackets, company marks or whitespace."""
+    return "".join(MARKS.sub("", unicodedata.normalize("NFKC", name)).split())
 
 
 async def project_names(corpus, rag, nodes):
@@ -143,10 +143,10 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> 
         if any(rows is None for _, rows in answered):
             entry["status"] = "unreadable"
         else:
-            chunk_ids = corpus.source_chunks[source]
+            chunk_ids, listed = corpus.source_chunks[source], {key(name): name for name in named[source]}
             for window, rows in answered:
                 for row in rows:
-                    claim = checked(row, source, {number: chunk_ids[number - 1] for number in window}, corpus, named[source])
+                    claim = checked(row, source, {number: chunk_ids[number - 1] for number in window}, corpus, listed)
                     if claim:
                         entry["claims"].append(claim._asdict())
                     else:
@@ -191,9 +191,11 @@ def parse(reply):
 
 
 def checked(row, source, window, corpus, names) -> Claim | None:
-    """The claim the row states, or None when it fails a check of docs/project-claims.md."""
+    """The claim the row states about one of `names`, the source's Project names by `key`, or None when it fails a check
+    of docs/project-claims.md."""
     chunk, project, attribute, value, quote = (row.get(field) for field in ("chunk", "project", "attribute", "value", "quote"))
-    if type(chunk) is not int or chunk not in window or project not in names or not isinstance(quote, str):
+    project = names.get(key(project)) if isinstance(project, str) else None
+    if type(chunk) is not int or chunk not in window or project is None or not isinstance(quote, str):
         return None
     quote = normal(quote)
     if len(quote) < MIN_QUOTE or quote not in normal(corpus.chunks[window[chunk]]["text"]):
@@ -232,8 +234,9 @@ async def entity_sources(corpus, rag, nodes):
             for (name, node), row in zip(held.items(), tracked)}
 
 
-def groups(names, claims):
-    """Union-find over the Project entity names: two join only when a claim states it (docs/project-claims.md, Grouping)."""
+def groups(names, claims, named):
+    """Union-find over the Project entity names: two join only when a claim states it, and an alias only with a Project
+    `named[source]` holds for the claim's source (docs/project-claims.md, Grouping)."""
     parent = {name: name for name in names}
 
     def find(name):
@@ -245,16 +248,14 @@ def groups(names, claims):
     def join(first, second):
         parent[find(first)] = find(second)
 
-    formal, by_key = {}, {}
-    for name in names:
-        by_key.setdefault(key(name), []).append(name)
+    formal = {}
     for claim in claims:
         if claim.attribute == "formal_name" and (stated := key(claim.value)):
             join(formal.setdefault(stated, claim.project), claim.project)
-    for claim in claims:
-        if claim.attribute == "alias" and (stated := key(claim.value)):
-            for name in by_key.get(stated, []) + ([formal[stated]] if stated in formal else []):
-                join(claim.project, name)
+        elif claim.attribute == "alias":
+            for name in named[claim.source_id]:
+                if name in parent and key(name) == key(claim.value):
+                    join(claim.project, name)
     grouped = {}
     for name in sorted(names):
         grouped.setdefault(find(name), []).append(name)
@@ -284,8 +285,9 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
         row = corpus.records[claim.source_id]
         return {**value, "quote": claim.quote, "url": row["url"], "title": row["title"]}
 
+    named = await project_names(corpus, rag, nodes)
     listed = []
-    for names in groups(held, found):
+    for names in groups(held, found, named):
         stated = [claim for claim in found if claim.project in names]
         formal = [claim for claim in stated if claim.attribute == "formal_name"]
         periods = [claim for claim in stated if claim.attribute == "total_period"]
@@ -305,7 +307,7 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
             "sources": [{"url": row["url"], "title": row["title"]} for source, row in corpus.records.items()
                         if source in within and approved(row)]})
     current = stage()
-    pending = [source for source in await project_names(corpus, rag, nodes)
+    pending = [source for source in named
                if source not in excluded and entries.get(source, {}).get("stage") != current]
     return {"claim_stage": claimed["stage"],
             "stage_current": all(entry["stage"] == current for entry in entries.values() if entry["claims"]),

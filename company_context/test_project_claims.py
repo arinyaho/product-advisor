@@ -5,6 +5,7 @@ import json
 import re
 import sys
 from types import SimpleNamespace
+import unicodedata
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -23,9 +24,12 @@ DOCUMENT = workspace_document("drive") | {"title": "사업 공고문", "text": f
 THREAD = record() | {"title": "#일정 thread", "text": f"내일 {SHORT} 회의 자료를 공유합니다."}
 
 
-def chat(reply):
-    """A fake chat model whose extraction finds each of the two names the text holds as a Project, and whose
-    claim stage answers `reply(window, system_prompt)`; `sent` keeps the prompts of each and the most claim calls
+PROJECTS = ((FORMAL, FORMAL, "Project"), (SHORT, SHORT, "Project"))
+
+
+def chat(reply, entities=PROJECTS):
+    """A fake chat model whose extraction finds each `(needle, name, type)` entity whose needle the text holds, and
+    whose claim stage answers `reply(window, system_prompt)`; `sent` keeps the prompts of each and the most claim calls
     that were in flight at once."""
     sent = {"extraction": [], "claims": [], "most": 0}
     active = 0
@@ -45,7 +49,7 @@ def chat(reply):
                 active -= 1
                 return reply(prompt, system_prompt)
             sent["extraction"].append(prompt)
-            rows = [f"entity<|#|>{name}<|#|>Project<|#|>{name}은 사업이다." for name in (FORMAL, SHORT) if name in prompt]
+            rows = [f"entity<|#|>{name}<|#|>{kind}<|#|>{name}은 사업이다." for needle, name, kind in entities if needle in prompt]
             return "\n".join(rows + ["<|COMPLETE|>"])
 
     return Models, sent
@@ -133,6 +137,7 @@ def test_a_first_year_period_is_not_a_total_period(tmp_path, profile, quote, val
 @pytest.mark.parametrize(("quote", "kept"), (
     ("사업기간: 2026-4 ~ 2028-12", True),
     ("사업기간은 2026년 4월부터 2028년 12월까지이다.", True),
+    ("사업기간：２０２６．４．１～２０２８．１２．３１", True),
     ("2026년 착수, 4개 기관이 2028년까지 12개 과제를 수행한다.", False),
 ))
 def test_a_total_period_needs_the_year_and_month_of_each_end_as_a_pair_in_its_quote(tmp_path, profile, quote, kept):
@@ -140,7 +145,8 @@ def test_a_total_period_needs_the_year_and_month_of_each_end_as_a_pair_in_its_qu
     models, _ = chat(stating((FORMAL, "total_period", WHOLE, quote)))
     root, built = build(tmp_path, "generation", [document], models, profile)
     periods = [project["period"] for project in listed(root, models, profile)["projects"] if FORMAL in project["names"]]
-    assert periods == [shown(document, **WHOLE, quote=quote) if kept else None]
+    # The quote is shown as the checks compare it, with full-width characters folded.
+    assert periods == [shown(document, **WHOLE, quote=unicodedata.normalize("NFKC", quote)) if kept else None]
     assert built["claims_dropped"] == (0 if kept else 1)
 
 
@@ -329,6 +335,76 @@ def test_two_projects_whose_claims_state_the_same_formal_name_are_one_project(tm
     assert [project["names"] for project in listed(root, models, profile)["projects"]] == [sorted([FORMAL, SHORT])]
 
 
+def other_document(text):
+    """A second Drive document, edited after DOCUMENT."""
+    identity = "Other_File-34"
+    return DOCUMENT | {"source_id": f"drive:{identity}", "url": f"https://drive.google.com/file/d/{identity}/view",
+                       "title": "다른 문서", "text": text, "updated_at": "2026-12-01T00:00:00+00:00",
+                       "provider_scope": {**DOCUMENT["provider_scope"], "resource_id": identity}}
+
+
+def test_a_source_cannot_join_or_rename_a_project_it_does_not_name(tmp_path, profile):
+    poc = "신규 챗봇 PoC"
+    renamed = f"{poc}(이하 제조문서)의 정식 명칭은 사내 챗봇 실증사업이다."
+    later = "총 사업기간: 2030.01.01 ~ 2030.12.31"
+    named = DOCUMENT | {"text": f"{NAMED} {PERIOD}"}
+    other = other_document(f"{renamed} {later}")
+    models, _ = chat(stating((SHORT, "formal_name", FORMAL, NAMED), (SHORT, "total_period", WHOLE, PERIOD),
+                             (poc, "alias", "제조문서", renamed), (poc, "formal_name", "사내 챗봇 실증사업", renamed),
+                             (poc, "total_period", {"start": "2030-01-01", "end": "2030-12-31"}, later)),
+                     entities=((SHORT, SHORT, "Project"), (poc, poc, "Project")))
+    root, _ = build(tmp_path, "generation", [named, other], models, profile)
+    by_names = {tuple(project["names"]): project for project in listed(root, models, profile)["projects"]}
+    assert set(by_names) == {(SHORT,), (poc,)}
+    assert (by_names[(SHORT,)]["formal_name"], by_names[(SHORT,)]["period"]) == (
+        shown(named, value=FORMAL, quote=NAMED), shown(named, **WHOLE, quote=PERIOD))
+
+
+def test_projects_that_each_call_themselves_본_사업_stay_apart(tmp_path, profile):
+    first = "스마트공장 구축사업(이하 본 사업)은 가온소프트가 주관한다."
+    second = "의료 영상 판독 개발과제(이하 본 과제)는 나래랩이 주관한다."
+    models, _ = chat(stating(("스마트공장 구축", "alias", "본 사업", first), ("의료 영상 판독", "alias", "본 과제", second)),
+                     entities=(("스마트공장", "스마트공장 구축", "Project"), ("의료 영상", "의료 영상 판독", "Project"),
+                               ("본 사업 관련", "본 사업", "Project")))
+    root, _ = build(tmp_path, "generation", [DOCUMENT | {"text": first}, other_document(second),
+                                             THREAD | {"text": "본 사업 관련 회의 자료를 공유합니다."}], models, profile)
+    assert [project["names"] for project in listed(root, models, profile)["projects"]] == [
+        ["본 사업"], ["스마트공장 구축"], ["의료 영상 판독"]]
+
+
+@pytest.mark.parametrize("written", (f"「{FORMAL}」", f"『{FORMAL}』", f"《{FORMAL}》", f"㈜{FORMAL}", f"（주）{FORMAL}"))
+def test_formal_names_written_with_brackets_or_a_company_mark_are_the_same_name(tmp_path, profile, written):
+    quote = f"{written} 공고문입니다."
+    document = DOCUMENT | {"text": f"{quote} {FORMAL} 안내."}
+    thread = THREAD | {"text": f"{SHORT} 관련: {FORMAL} 착수 회의"}
+    models, _ = chat(stating((FORMAL, "formal_name", written, quote), (SHORT, "formal_name", FORMAL, thread["text"])))
+    root, _ = build(tmp_path, "generation", [document, thread], models, profile)
+    assert [(project["names"], project["conflicts"]) for project in listed(root, models, profile)["projects"]] == [
+        (sorted([FORMAL, SHORT]), [])]
+
+
+def test_a_formal_name_that_differs_only_in_its_suffix_is_a_conflict(tmp_path, profile):
+    other = "제조 문서 검색 플랫폼 개발과제"
+    said = f"{other}(이하 {SHORT}) 착수 회의를 합니다."
+    thread = THREAD | {"text": said}
+    models, _ = chat(stating((FORMAL, "formal_name", FORMAL, NAMED), (FORMAL, "alias", SHORT, NAMED),
+                             (SHORT, "formal_name", other, said)))
+    root, _ = build(tmp_path, "generation", [DOCUMENT, thread], models, profile)
+    [project] = listed(root, models, profile)["projects"]
+    assert project["formal_name"] == shown(DOCUMENT, value=FORMAL, quote=NAMED)
+    assert project["conflicts"] == [shown(thread, attribute="formal_name", value=other, quote=said)]
+
+
+def test_a_project_name_the_reply_writes_in_another_unicode_form_is_the_listed_one(tmp_path, profile):
+    decomposed = unicodedata.normalize("NFD", FORMAL)
+    stated = {"chunk": 1, "project": FORMAL, "attribute": "formal_name", "value": FORMAL, "quote": NAMED}
+    models, _ = chat(lambda window, system_prompt: json.dumps(stated, ensure_ascii=False),
+                     entities=((FORMAL, decomposed, "Project"),))
+    root, built = build(tmp_path, "generation", [DOCUMENT], models, profile)
+    assert built["claims_dropped"] == 0
+    assert listed(root, models, profile)["projects"][0]["formal_name"] == shown(DOCUMENT, value=FORMAL, quote=NAMED)
+
+
 def test_the_most_formal_source_gives_the_value_and_a_different_one_is_a_conflict(tmp_path, profile):
     stated = "사업기간은 2026.05 ~ 2028.11 로 알고 있습니다."
     thread = THREAD | {"text": f"{SHORT} {stated}"}
@@ -346,3 +422,4 @@ def test_an_edited_source_is_read_again(tmp_path, profile):
     second, _ = build(tmp_path, "generation-2", [edited], models, profile, previous=first)
     assert len(sent["claims"]) == 2
     assert listed(second, models, profile)["projects"][0]["formal_name"] == shown(edited, value=FORMAL, quote=NAMED)
+
