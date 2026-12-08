@@ -20,8 +20,8 @@ BATCH_CHUNKS = 3000
 WINDOW_CHARACTERS = 24_000
 MAX_NAMES = 50
 MIN_QUOTE = 8
-ANNUAL = re.compile(r"[0-9]+\s*차\s*[연년]도|[0-9]+\s*년차|당해\s*[연년]도|연차")
-WHOLE = re.compile(r"(?:총|전체)\s*(?:사업|수행|연구|협약)?\s*기간")
+ANNUAL = re.compile(r"[0-9]+\s*차\s*[연년]도|[0-9]+\s*년차|당해\s*[연년]도|연차(?!\s*별)")  # 연차별 협약 names no one year.
+WHOLE = re.compile(r"(?:총|전체)\s*(?:사업\s*수행|사업|연구\s*개발|연구|과제|수행|협약)?\s*기간")
 # A year, then a month after a date separator, or after 년 and before 월 so that "2026년 4개" holds no month.
 YEAR_MONTH = re.compile(r"(?<![0-9])([0-9]{4})\s*(?:[./-]\s*([0-9]{1,2})(?![0-9])|년\s*([0-9]{1,2})\s*월)")
 # A year of four digits, or of two for 2000 onwards as in 27.6.30, then its month and day, not inside a section number such
@@ -30,18 +30,27 @@ DATE = re.compile(r"(?<![0-9])(?<![0-9]\.)([0-9]{4}|[0-9]{2})\s*(?:[./-]\s*([0-9
 # The end of a word written as one token, with at most one particle after it: 절을, but not 조사 or 차기.
 WORD_END = r"(?:을|를|은|는|이|가|의|에서|에|으로|로|과|와|도|만|부터|까지)?(?!\w)"
 SECTION = re.compile(r"\s*[절항조장]" + WORD_END)  # A section number such as 10.1.1절 is no date; 27.6.30 조사 is one.
+# The end of a period that leaves out the year of the date before it, as the 12.31 of 2026.04.01~12.31, but not the 28.12 of
+# 26.04.01~28.12.31.
+END = re.compile(r"\.?\s*[~∼-]\s*(?:([0-9]{1,2})\s*[./]\s*([0-9]{1,2})(?![0-9]|\s*[./]\s*[0-9]{1,2}(?![0-9,.]))|([0-9]{1,2})\s*월\s*([0-9]{1,2})\s*일)")
 YEARLESS = re.compile(r"(?<![0-9/])([0-9]{1,2})\s*(?:월\s*([0-9]{1,2})\s*일|/\s*([0-9]{1,2})(?![0-9/]))")
 # The 연차 a quote states: N차년도, N차연도 or N년차, or a calendar year followed by its 연차 in parentheses, as 2027(2차).
 ORDINAL = re.compile(r"(?<![0-9])([0-9]{1,2})\s*(?:차\s*[연년]도|년차|년\s+차" + WORD_END + r")|(?<![0-9])[0-9]{4}\s*년?\s*\(\s*([0-9]{1,2})\s*차")
 NUMERAL = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
 NUMBER = re.compile(rf"(?<![0-9.]){NUMERAL}(?![0-9])")
-UNITED = rf"{NUMERAL}\s*(?:[십백천]\s*[만억조]?|[만억조])"  # A number followed by its units.
+# The space between a number or unit and a unit written as a word of its own, as in 1,500,000 천원 or 1.5억 원으로, which the
+# amount checks remove; 900,000 조민서 and 300,000 천안캠퍼스 keep theirs.
+SPACED = re.compile(rf"(?<=[0-9십백천만억조])\s+(?=(?:[십백천만억조]+원?|원){WORD_END})")
+UNITED = rf"{NUMERAL}(?:[십백천][만억조]?|[만억조])"  # A number followed by its units.
 # An amount written with its units: numbers each followed by 십, 백 or 천 and then 만, 억 or 조, or by either, and ending in 원,
 # as 15억 3천만원 or 3천 5백원, or ending in 만, 억 or 조 with no number after it, as 15억 or 5천만.
-AMOUNT = re.compile(rf"(?<![0-9.,])(?:{UNITED}\s*)*{NUMERAL}\s*(?:[십백천]?\s*[만억조]?\s*원|[십백천]?\s*[만억조](?!\s*[0-9]))")
-PART = re.compile(rf"({NUMERAL})\s*([십백천]?)\s*([만억조]?)")
-BARE = re.compile(rf"(?<![0-9.,]){NUMERAL}(?![0-9]|[.,][0-9]|\s*[십백천만억조])")  # A number written without a unit.
-UNIT = re.compile(r"(?<![0-9가-힣])([십백천]?)([만억조]?)\s*원")  # The unit a header such as (단위: 천원) states.
+AMOUNT = re.compile(rf"(?<![0-9.,])(?:{UNITED}\s*)*{NUMERAL}(?:[십백천]?[만억조]?원|[십백천]?[만억조](?!\s*[0-9]))")
+PART = re.compile(rf"({NUMERAL})([십백천]?)([만억조]?)")
+BARE = re.compile(rf"(?<![0-9.,]){NUMERAL}(?![0-9]|[.,][0-9]|[십백천만억조])")  # A number written without a unit.
+# A unit written apart from a number, as in (단위: 천원), 총사업비(천원) or 1,500,000 (천원), which numbers without a unit take.
+UNIT = re.compile(rf"(?<![0-9가-힣])([십백천]?)([만억조]?)\s*원{WORD_END}")
+CURRENCY = re.compile(rf"[$€¥]|(?<![A-Za-z])(?:USD|EUR)(?![A-Za-z])|(?<![가-힣])(?:달러|엔|위안){WORD_END}")  # Not KRW.
+YEAR = re.compile(r"(?<![0-9])20[0-9]{2}(?![0-9])")  # A calendar year outside a date, as the 2027 of 2027(2차).
 SCALES = {"": 1, "십": 10, "백": 100, "천": 1_000, "만": 10_000, "억": 100_000_000, "조": 10**12}
 AMOUNTS = ("total_budget", "org_budget", "annual_budget")
 SECTORS, KINDS = ("public", "private"), ("rnd", "service", "sale")
@@ -50,7 +59,9 @@ DOCUMENTS = ("change_approval", "agreement_plan", "proposal", "other")  # A late
 DOCUMENT_TYPES = ("docs", "upload", "notion")  # The sources that have a document kind.
 MESSAGE_TYPES = ("slack", "user_update")  # The sources whose record or message holds when its text was written.
 FENCE = re.compile(r"```[A-Za-z]*")
-MARKS = re.compile(r"[「」『』《》]|\(주\)")  # NFKC has already folded ㈜ and （주） to (주).
+MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has already folded ㈜ and （주） to (주).
+# The words that name each kind of document; a document claim whose quote names no word of its kind is other.
+NAMED_KIND = re.compile(r"(?P<change_approval>변경\s*(?:승인|협약))|(?P<agreement_plan>협약|계획서)|(?P<proposal>제안서|신청서)")
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 PROJECT = "project"  # LightRAG stores entity types in lower case.
 PROMPT = """You read one company source and report what it states about the projects (사업, 과제, 과업) it names.
@@ -65,12 +76,12 @@ Write an amount as a whole number of 원, converting 천원, 만원, 백만원 o
 - kind: "rnd" for research and development, "service" for a 용역, "sale" for a sale of goods.
 - total_budget: the whole project's budget as stated (총사업비, 총 연구개발비), an amount.
 - org_budget: one organization's budget, one per organization row of a budget table, as {"name": name, "amount": amount}.
-- annual_budget: one year's budget, one per year (연차), as {"year": N, "start": date or null, "end": date or null, "amount": amount}, only when the quote states the year as N차년도 or N년차, or a calendar year with its 연차 as 2027(2차).
+- annual_budget: one year's budget, one per year (연차), as {"year": N, "start": date or null, "end": date or null, "amount": amount}, only when the quote states the year as N차년도 or N년차, or a calendar year with its 연차 as 2027(2차), and no other year.
 - deadline: a stated due date, as {"date": date, "what": the report, evaluation or delivery due, as written without the verb}.
 - participant_org: an organization taking part, as {"name": name, "role": "주관", "공동", "위탁" or "수요처"}.
-- researcher: one row of a researcher table (참여연구원), as {"name": name, "org": the organization (소속기관) or null, "role": "책임" for a 연구책임자, 공동연구책임자 or 위탁연구책임자 and "참여" for any other researcher, "rate": the participation rate in percent or null, "start": date or null, "end": date or null}.
-- document: what this source is, as {"kind": "proposal", "agreement_plan" (협약서 or 협약 사업계획서), "change_approval" (변경 승인) or "other", "date": the document's date or null}, quoting the sentence with the date, or with the kind when no date is stated.
-Write one JSON object per line and nothing else: {"chunk": N, "project": "<a name from the list, copied exactly>", "attribute": "<one of the above>", "value": <the value>, "quote": "<the sentence or table row that states it, copied exactly from chunk N>", "unit_quote": "<for an amount whose unit the quote does not write, the header or cell text that states it, copied exactly from chunk N, else null>"}.
+- researcher: one row of a researcher table (참여연구원), as {"name": name, "org": the organization (소속기관) or null, "role": "책임" for a 연구책임자, 공동연구책임자 or 위탁연구책임자 and "참여" for any other researcher, "rate": the participation rate in percent (30 for 0.30) or null, "start": date or null, "end": date or null}.
+- document: what this source is, as {"kind": "proposal", "agreement_plan" (협약서 or 협약 사업계획서), "change_approval" (변경 승인) or "other", "date": the document's date or null}, quoting the sentence that names the kind (제안서, 협약, 사업계획서, 변경 승인), with the date when one is stated.
+Write one JSON object per line and nothing else: {"chunk": N, "project": "<a name from the list, copied exactly>", "attribute": "<one of the above>", "value": <the value>, "quote": "<the sentence or table row that states it, copied exactly from chunk N>", "unit_quote": "<for an amount whose unit the quote does not write, the header or cell text that states it, copied exactly from any chunk, else null>"}.
 If the text states none of these, reply with exactly NONE.
 Projects:"""
 
@@ -116,7 +127,8 @@ UNASKED = object()
 
 
 def stage():
-    patterns = (ANNUAL, WHOLE, YEAR_MONTH, DATE, SECTION, YEARLESS, ORDINAL, NUMBER, AMOUNT, PART, BARE, UNIT, FENCE, MARKS)
+    patterns = (ANNUAL, WHOLE, YEAR_MONTH, DATE, SECTION, END, YEARLESS, ORDINAL, NUMBER, SPACED, AMOUNT, PART, BARE, UNIT,
+                CURRENCY, YEAR, FENCE, MARKS, NAMED_KIND)
     return context.digest({"number": STAGE_NUMBER, "prompt": PROMPT, "window": WINDOW_CHARACTERS, "names": MAX_NAMES,
                            "checks": [MIN_QUOTE, *(pattern.pattern for pattern in patterns), SCALES, AMOUNTS, SECTORS, KINDS,
                                       ORGANIZATION_ROLES, RESEARCHER_ROLES, DOCUMENTS, MESSAGE_TYPES]})
@@ -314,7 +326,7 @@ def windows(corpus, chunk_ids):
 
 def parse(reply):
     rows = []
-    for line in filter(None, map(str.strip, reply.splitlines())):
+    for line in filter(None, map(str.strip, reply.split("\n"))):  # A quote can hold U+2028, which splitlines() splits at.
         if line == "NONE" or FENCE.fullmatch(line):
             continue
         try:
@@ -336,11 +348,13 @@ def checked(row, source, window, corpus, names) -> Claim | None:
     if (type(chunk) is not int or chunk not in window or project is None or check is None or not isinstance(quote, str)
             or not isinstance(unit_quote, str | None)):
         return None
+    texts = [normal(corpus.chunks[chunk_id]["text"]) for chunk_id in window.values()] if attribute in AMOUNTS else []
     held, quote, unit_quote = normal(corpus.chunks[window[chunk]]["text"]), normal(quote), normal(unit_quote or "") or None
-    if len(quote) < MIN_QUOTE or quote not in held or unit_quote is not None and unit_quote not in held:
+    if len(quote) < MIN_QUOTE or quote not in held or unit_quote is not None and all(unit_quote not in text for text in texts):
         return None
     try:
-        value = check(value, Quote(quote, unit(unit_quote), written_on(corpus, source, window[chunk], quote)))
+        scale = unit(quote, unit_quote, texts) if attribute in AMOUNTS else 1
+        value = check(value, Quote(quote, scale, written_on(corpus, source, window[chunk], quote)))
     except Unstated:
         return None
     return Claim(source, window[chunk], project, attribute, value, quote, unit_quote)
@@ -352,17 +366,30 @@ class Unstated(Exception):
 
 class Quote(NamedTuple):
     text: str
-    unit: int  # What a number written without a unit is multiplied by: the unit its claim's unit_quote states, else 1.
+    unit: int | None  # What a number written without a unit is multiplied by, or None when its text leaves that unknown.
     written: date | None  # When the message holding the quote was written; None for any other source.
 
 
-def unit(unit_quote):
-    if not unit_quote:
-        return 1
-    units = {SCALES[small] * SCALES[big] for small, big in UNIT.findall(unit_quote)}
-    if len(units) != 1:
+def attached(text):
+    return SPACED.sub("", text)
+
+
+def units(text):
+    """The units the text writes apart from a number, each as the number of 원 it stands for."""
+    return {SCALES[small] * SCALES[big] for small, big in UNIT.findall(attached(text))}
+
+
+def unit(quote, unit_quote, texts):
+    """What a number the quote writes without a unit is multiplied by: the one unit the quote and its unit_quote write apart
+    from a number, else 1 unless a chunk of the window writes another unit that way, which leaves it unknown."""
+    if unit_quote is not None and len(units(unit_quote)) != 1:
         raise Unstated
-    return units.pop()
+    stated = units(quote) | units(unit_quote or "")
+    if len(stated) > 1:
+        raise Unstated
+    if stated:
+        return stated.pop()
+    return None if any(units(text) - {1} for text in texts) else 1
 
 
 def written_on(corpus, source, chunk_id, quote):
@@ -392,17 +419,25 @@ def one_of(*allowed):
     return check
 
 
+def blank(value):
+    return value is None or value == ""
+
+
+def nullable(check):
+    return lambda value, quote: None if blank(value) else check(value, quote)
+
+
 def optional(check):
-    return lambda value, quote: None if value is None else check(value, quote)
+    """A field the claim keeps without: null when the reply writes none or the quote does not state the one it writes."""
+    def checked(value, quote):
+        with suppress(Unstated):
+            return nullable(check)(value, quote)
+        return None
+    return checked
 
 
 def undated(text):
     return YEAR_MONTH.sub(" ", DATE.sub(" ", text))
-
-
-def numbers(quote):
-    """The numbers the quote writes, apart from those of its dates."""
-    return {Decimal(number.replace(",", "")) for number in NUMBER.findall(undated(quote.text))}
 
 
 def won(expression):
@@ -422,19 +457,28 @@ def won(expression):
 
 
 def amount(value, quote):
-    """An amount the quote writes with its unit, or a number it writes without one times the unit its chunk states."""
-    said = undated(quote.text)
-    stated = {won(expression) for expression in AMOUNT.findall(said)} | {
-        Decimal(number.replace(",", "")) * quote.unit for number in BARE.findall(AMOUNT.sub(" ", said))}
+    """An amount the quote writes with its unit, or a number it writes without one times the unit its text states."""
+    said = attached(undated(quote.text))
+    if CURRENCY.search(said):
+        raise Unstated
+    stated = {won(expression) for expression in AMOUNT.findall(said)}
+    if quote.unit is not None:
+        stated |= {Decimal(number.replace(",", "")) * quote.unit for number in BARE.findall(AMOUNT.sub(" ", said))}
     if type(value) is not int or value <= 0 or value not in stated:
         raise Unstated
     return value
 
 
 def rate(value, quote):
-    if type(value) not in (int, float) or not 0 < value <= 100 or Decimal(str(value)) not in numbers(quote):
+    """A percentage the quote writes, as 30 or as the fraction 0.30, which is 30 whether the reply wrote 30 or 0.3."""
+    if type(value) not in (int, float):
         raise Unstated
-    return value
+    for written in NUMBER.findall(undated(quote.text)):
+        number = Decimal(written.replace(",", ""))
+        percent = number * 100 if "." in written and number <= 1 else number
+        if Decimal(str(value)) in (number, percent) and 0 < percent <= 100:
+            return int(percent) if percent == percent.to_integral_value() else float(percent)
+    raise Unstated
 
 
 def ordinal(value, quote):
@@ -463,14 +507,17 @@ def day(value, quote, due=False):
     raise Unstated
 
 
-def dates(text):
-    found = set()
+def dated(text):
+    """Each date the text writes with its year, as its match and its year, month and day."""
     for match in DATE.finditer(text):
         year, month, number, korean_month, korean_day = match.groups()
         if len(year) == 2 and SECTION.match(text, match.end()):
             continue  # A section number such as 10.1.1절.
-        found.add((int(year) + (2000 if len(year) == 2 else 0), int(month or korean_month), int(number or korean_day)))
-    return found
+        yield match, int(year) + (2000 if len(year) == 2 else 0), int(month or korean_month), int(number or korean_day)
+
+
+def dates(text):
+    return {(year, month, number) for _, year, month, number in dated(text)}
 
 
 def yearless(text):
@@ -478,12 +525,17 @@ def yearless(text):
 
 
 def months(value, quote):
-    """A period whose start and end each appear in the quote as a year followed by its month."""
+    """A period whose start and end each appear in the quote as a year followed by its month, or in a date, whose year two
+    digits can write, and an end also as a month and day after a dated start, in the start's year (2026.04.01~12.31)."""
     try:
         start, end = date.fromisoformat(value["start"]), date.fromisoformat(value["end"])
     except (TypeError, KeyError, ValueError):
         raise Unstated from None
-    pairs = {(int(year), int(dated or written)) for year, dated, written in YEAR_MONTH.findall(quote.text)}
+    pairs = {(int(year), int(dotted or written)) for year, dotted, written in YEAR_MONTH.findall(quote.text)}
+    for match, year, month, _ in dated(quote.text):
+        pairs.add((year, month))
+        if after := END.match(quote.text, match.end()):
+            pairs.add((year, int(after[1] or after[3])))
     if not {(start.year, start.month), (end.year, end.month)} <= pairs or start > end:
         raise Unstated
     return {"start": start.isoformat(), "end": end.isoformat()}
@@ -496,7 +548,24 @@ def total_period(value, quote):
 
 
 def span(value, quote):
-    return {"start": None, "end": None} if value.get("start") is None and value.get("end") is None else months(value, quote)
+    """A row's own period, null when the quote does not state it."""
+    with suppress(Unstated):
+        return months(value, quote)
+    return {"start": None, "end": None}
+
+
+def annual_budget(value, quote):
+    """A year's budget, dropped when its quote holds several years, as a table's header row and its data row do."""
+    if (len({int(first or second) for first, second in ORDINAL.findall(quote.text)}) > 1
+            or len(set(YEAR.findall(undated(quote.text)))) > 1):
+        raise Unstated
+    return fields(value, quote, year=ordinal, amount=amount) | span(value, quote)
+
+
+def document_kind(value, quote):
+    kind = one_of(*DOCUMENTS)(value, quote)
+    named = {name for match in NAMED_KIND.finditer(quote.text) for name, word in match.groupdict().items() if word}
+    return kind if kind in named else "other"
 
 
 def fields(value, quote, **checks):
@@ -509,12 +578,12 @@ CHECKS = {
     "formal_name": text, "total_period": total_period, "alias": text, "client": text, "sector": one_of(*SECTORS),
     "kind": one_of(*KINDS), "total_budget": amount,
     "org_budget": lambda value, quote: fields(value, quote, name=text, amount=amount),
-    "annual_budget": lambda value, quote: fields(value, quote, year=ordinal, amount=amount) | span(value, quote),
+    "annual_budget": annual_budget,
     "deadline": lambda value, quote: fields(value, quote, date=lambda value, quote: day(value, quote, due=True), what=text),
     "participant_org": lambda value, quote: fields(value, quote, name=text, role=one_of(*ORGANIZATION_ROLES)),
     "researcher": lambda value, quote: fields(value, quote, name=text, org=optional(text), role=one_of(*RESEARCHER_ROLES),
-                                              rate=optional(rate)) | span(value, quote),
-    "document": lambda value, quote: fields(value, quote, kind=one_of(*DOCUMENTS), date=optional(day)),
+                                              rate=nullable(rate)) | span(value, quote),
+    "document": lambda value, quote: fields(value, quote, kind=document_kind, date=optional(day)),
 }
 
 
@@ -554,27 +623,53 @@ def groups(names, claims, named):
     return sorted(grouped.values())
 
 
-# Each attribute's field in a 사업, and the key of its rows; None marks the one value a 사업 has. The first source that states
-# a key gives its rows of it, and another source's rows of it are conflicts.
-SHOWN = {
-    "formal_name": ("formal_name", None), "total_period": ("period", None), "alias": ("aliases", key),
-    "client": ("client", None), "sector": ("sector", None), "kind": ("kind", None), "total_budget": ("total_budget", None),
-    "org_budget": ("org_budgets", lambda value: key(value["name"])),
-    "annual_budget": ("annual_budgets", lambda value: value["year"]),
-    "deadline": ("deadlines", lambda value: key(value["what"])),
-    "participant_org": ("participant_orgs", lambda value: key(value["name"])),
-    "researcher": ("researchers", lambda value: (key(value["name"]), key(value["org"]) if value["org"] else None)),
-}
-# The attributes one source can give several rows of a key, as a person's periods or a report due every year; a second value
-# of an organization's budget or role, or of a year's budget, from the same source is a conflict.
-REPEATED = ("researcher", "deadline")
-
-
 def same(value):
     """The value as two claims are compared: names, as Grouping compares them, and the rest as stated."""
     if isinstance(value, dict):
         return {field: same(part) for field, part in value.items()}
     return key(value) if isinstance(value, str) else value
+
+
+def whole(value):
+    return tuple(sorted(same(value).items()))
+
+
+# Each attribute's field in a 사업, and the key one source gives one row of; None marks the one value a 사업 has. A
+# researcher's or a deadline's key is its whole row, so one source can list a person for several periods or a report due
+# every year, while a second budget or role of an organization, or budget of a year, is a conflict.
+SHOWN = {
+    "formal_name": ("formal_name", None), "total_period": ("period", None), "alias": ("aliases", key),
+    "client": ("client", None), "sector": ("sector", None), "kind": ("kind", None), "total_budget": ("total_budget", None),
+    "org_budget": ("org_budgets", lambda value: key(value["name"])),
+    "annual_budget": ("annual_budgets", lambda value: value["year"]), "deadline": ("deadlines", whole),
+    "participant_org": ("participant_orgs", lambda value: key(value["name"])), "researcher": ("researchers", whole),
+}
+
+
+def joined(claims):
+    """One source's researcher rows, each row that names no organization joined to the one row of its name that names one:
+    it fills that row's empty fields, quoted below it, and is a conflict when the source gives the name several rows with
+    an organization or the two rows state different values of a field."""
+    named = {}
+    for claim in claims:
+        if claim.value["org"]:
+            named.setdefault(key(claim.value["name"]), []).append(claim)
+    rows = [claim for claim in claims if claim.value["org"] or key(claim.value["name"]) not in named]
+    single = {key(row.value["name"]): number for number, row in enumerate(rows)
+              if row.value["org"] and len(named[key(row.value["name"])]) == 1}
+    conflicts = []
+    for claim in claims:
+        if claim.value["org"] or key(claim.value["name"]) not in named:
+            continue
+        at = single.get(key(claim.value["name"]))
+        if at is None or any(same(rows[at].value[field]) != same(stated) for field, stated in claim.value.items()
+                             if field != "org" and stated is not None and rows[at].value[field] is not None):
+            conflicts.append(claim)
+            continue
+        filled = {field: claim.value[field] if stated is None else stated for field, stated in rows[at].value.items()}
+        if filled != rows[at].value:
+            rows[at] = rows[at]._replace(value=filled, quote=f"{rows[at].quote}\n{claim.quote}")
+    return rows, conflicts
 
 
 async def projects(corpus, rag, claimed: Claims, exclude, approved):
@@ -616,17 +711,27 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
         stated = [claim for claim in found if claim.project in names]
         project, conflicts = {"names": names}, []
         for attribute, (field, identity) in SHOWN.items():
-            rows = {}  # Each key's claims from the first source that states it.
-            for claim in stated:
-                if claim.attribute != attribute:
+            # The first-ranked source that states the attribute gives its rows, and any other source's row that states another
+            # value is a conflict: no key is matched across sources, whose wording of a name or a report differs.
+            given = [claim for claim in stated if claim.attribute == attribute]
+            first = [claim for claim in given if claim.source_id == given[0].source_id]
+            disagreeing = []
+            if attribute == "researcher":
+                first, disagreeing = joined(first)
+            rows, keys = [], set()
+            for claim in first:
+                if any(same(claim.value) == same(row.value) for row in rows):
                     continue
-                kept = rows.setdefault(identity(claim.value) if identity else None, [claim])
-                if all(same(claim.value) != same(other.value) for other in kept):
-                    if attribute in REPEATED and claim.source_id == kept[0].source_id:
-                        kept.append(claim)
-                    else:
-                        conflicts.append(shown(claim, attribute=attribute))
-            values = [shown(claim) for kept in rows.values() for claim in kept]
+                row_key = identity(claim.value) if identity else None
+                if row_key in keys:
+                    disagreeing.append(claim)
+                else:
+                    keys.add(row_key)
+                    rows.append(claim)
+            conflicts += [shown(claim, attribute=attribute) for claim in disagreeing] + [
+                shown(claim, attribute=attribute) for claim in given if claim.source_id != given[0].source_id
+                and all(same(claim.value) != same(row.value) for row in rows)]
+            values = [shown(claim) for claim in rows]
             project[field] = values if identity else next(iter(values), None)
         within = set().union(*(held[name] for name in names))
         listed.append(project | {"conflicts": conflicts, "sources": [
