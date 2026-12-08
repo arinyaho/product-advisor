@@ -938,11 +938,8 @@ def seed_responses(store, cache, sources):
 
 
 def save_responses(store, directory, requested_snapshot):
-    """Replace the rows of each source `directory` holds with the responses its chunks used; keep other requested sources' rows.
-
-    A source kept from the previous generation is refilled too: a batch stores its rows before it is published, so the
-    stored rows of a kept source may belong to text no published generation holds.
-    """
+    """Refill sources kept from the previous generation as well: a batch stores its rows before it is published, so the
+    stored rows of a kept source may belong to text no published generation holds."""
     ready = json.loads((directory / "ready.json").read_text())
     corpus = Corpus(json.loads((directory / "snapshot.json").read_text()), set(ready.get("pipeline_documents", [])))
     workspace = directory / "index" / ready["workspace"]

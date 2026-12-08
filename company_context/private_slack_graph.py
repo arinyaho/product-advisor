@@ -475,7 +475,6 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         return {"claim_stage": project_claims.stage(), **counts}
 
     async def skip(*_):
-        """Read no claim and write no claims.json, as `build` does; drop the sources the request no longer holds from the claims store."""
         if store.exists() or project_claims.journal(store).exists():
             project_claims.save(store, {}, {}, requested)
         return {"claim_stage": None, "claims_dropped": 0, "claims_remaining": None, "claims_error": None}
