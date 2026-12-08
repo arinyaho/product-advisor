@@ -15,7 +15,7 @@ import re
 import shutil
 import stat
 import sys
-from traceback import format_exception
+from traceback import extract_tb
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -620,6 +620,17 @@ def main(args=None):
                                  workspace_sources=args.workspace_sources))
 
 
+def failure_frames(error):
+    """Name every exception in the chain and its frames, and no message or argument, so the log holds no source text."""
+    report, seen = [], set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        report.append(type(error).__name__)
+        report += [f"  {frame.filename}:{frame.lineno} in {frame.name}" for frame in extract_tb(error.__traceback__)]
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    return "\n".join(report)
+
+
 def record_failure(folder, command, report):
     """Append a failure report to an owner-only log beside the graph root, where only the operator reads it."""
     entry = f"{datetime.now(timezone.utc).isoformat()} {command}\n{report}\n"
@@ -649,7 +660,7 @@ def cli(args):
         print(json.dumps({"error": "invalid_query"}))
         sys.exit(1)
     except Exception as error:
-        record_failure(Path(args.root).parent, args.command, "".join(format_exception(error)))
+        record_failure(Path(args.root).parent, args.command, failure_frames(error))
         print(json.dumps({"error": "slack_graph_failed", "exception": type(error).__name__}))
         sys.exit(1)
 

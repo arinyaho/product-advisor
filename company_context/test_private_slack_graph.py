@@ -515,12 +515,23 @@ def run_cli(root, monkeypatch, capsys, failure):
     return capsys.readouterr().out
 
 
-def test_an_unexpected_failure_answers_its_exception_type_and_keeps_the_traceback_for_the_operator(
+def chained_failure(*_args, **_kwargs):
+    try:
+        raise KeyError("synthetic private entity")
+    except KeyError as cause:
+        raise RuntimeError("synthetic private channel") from cause
+
+
+def test_an_unexpected_failure_answers_its_exception_type_and_logs_frames_without_source_text(
         tmp_path, monkeypatch, capsys):
-    out = run_cli(tmp_path / "graph", monkeypatch, capsys, KeyError("synthetic private entity"))
-    assert out == json.dumps({"error": "slack_graph_failed", "exception": "KeyError"}) + "\n"
+    out = run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure)
+    assert out == json.dumps({"error": "slack_graph_failed", "exception": "RuntimeError"}) + "\n"
     log = tmp_path / graph.FAILURE_LOG
-    assert "KeyError: 'synthetic private entity'" in log.read_text()
+    report = log.read_text()
+    assert "synthetic private entity" not in report and "synthetic private channel" not in report
+    assert report.count("RuntimeError") == 1 and report.count("KeyError") == 1
+    assert re.search(r"^ +\S*private_slack_graph\.py:\d+ in cli$", report, re.MULTILINE)
+    assert re.search(r"^ +\S*test_private_slack_graph\.py:\d+ in chained_failure$", report, re.MULTILINE)
     assert log.stat().st_mode & 0o777 == 0o600
 
 
