@@ -1,0 +1,202 @@
+"""The claim stage of `build-batch` and the `projects` command, over a fake chat model."""
+import asyncio
+import json
+import re
+from unittest.mock import patch
+
+import pytest
+
+from company_context import private_slack_graph as graph, project_claims as claims
+from company_context.test_native import SyntheticModels
+from company_context.test_private_slack_graph import profile, record, workspace_document  # noqa: F401 (profile is a fixture)
+
+FORMAL = "제조 문서 검색 플랫폼 개발사업"
+SHORT = "제조 문서 과제"
+NAMED = f"{FORMAL}(이하 {SHORT})은 가온소프트가 주관한다."
+PERIOD = "사업기간: 2026.04.01 ~ 2028.12.31"
+WHOLE = {"start": "2026-04-01", "end": "2028-12-31"}
+DOCUMENT = workspace_document("drive") | {"title": "사업 공고문", "text": f"{NAMED} 가온소프트 내부 단가는 공개하지 않는다. {PERIOD}"}
+THREAD = record() | {"title": "#일정 thread", "text": f"내일 {SHORT} 회의 자료를 공유합니다."}
+
+
+def chat(reply):
+    """A fake chat model whose extraction finds each of the two names the text holds as a Project, and whose
+    claim stage answers `reply(window, system_prompt)`; `sent` keeps the prompts of each."""
+    sent = {"extraction": [], "claims": []}
+
+    class Models(SyntheticModels):
+        def __init__(self, *args, **kwargs):
+            self.calls = 0
+
+        async def extract(self, prompt, system_prompt=None, **kwargs):
+            self.calls += 1
+            if (system_prompt or "").startswith(claims.PROMPT):
+                sent["claims"].append(prompt)
+                return reply(prompt, system_prompt)
+            sent["extraction"].append(prompt)
+            rows = [f"entity<|#|>{name}<|#|>Project<|#|>{name}은 사업이다." for name in (FORMAL, SHORT) if name in prompt]
+            return "\n".join(rows + ["<|COMPLETE|>"])
+
+    return Models, sent
+
+
+def stating(*stated):
+    """Reply as a model that states each (project, attribute, value, quote) whose quote a chunk of the window
+    holds and whose project the request lists."""
+    def reply(window, system_prompt):
+        parts = re.split(r"^\[chunk ([0-9]+)\]$", window, flags=re.MULTILINE)
+        lines = [json.dumps({"chunk": int(number), "project": project, "attribute": attribute, "value": value,
+                             "quote": quote}, ensure_ascii=False)
+                 for project, attribute, value, quote in stated for number, text in zip(parts[1::2], parts[2::2])
+                 if quote in text and project in system_prompt]
+        return "\n".join(lines) or "NONE"
+    return reply
+
+
+JOINED_CLAIMS = ((FORMAL, "formal_name", FORMAL, NAMED), (FORMAL, "total_period", WHOLE, PERIOD), (FORMAL, "alias", SHORT, NAMED))
+JOINED = stating(*JOINED_CLAIMS)
+
+
+def build(tmp_path, name, records, models, profile, previous=None, parallelism=1):
+    root = tmp_path / name
+    root.mkdir(mode=0o700)
+    request = {"revision": "a" * 64, "records": records, **({"previous": str(previous)} if previous else {})}
+    with patch.object(graph, "ConfiguredModels", models):
+        return root, asyncio.run(graph.build_batch(root, request, profile=profile, workspace_sources=True, parallelism=parallelism))
+
+
+def listed(root, models, profile, exclude=()):
+    with patch.object(graph, "ConfiguredModels", models):
+        return asyncio.run(graph.projects(root, {"exclude": list(exclude)}, profile=profile, workspace_sources=True))
+
+
+def shown(row, **value):
+    return {**value, "url": row["url"], "title": row["title"]}
+
+
+def unstated(names, *sources):
+    return {"names": names, "formal_name": None, "period": None, "aliases": [], "conflicts": [],
+            "sources": [shown(row) for row in sources]}
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_document_and_a_thread_naming_it_by_its_stated_short_name_give_one_project_with_quoted_values(
+        tmp_path, profile, parallelism):
+    models, _ = chat(JOINED)
+    root, _ = build(tmp_path, "generation", [DOCUMENT, THREAD], models, profile, parallelism=parallelism)
+    assert listed(root, models, profile) == {
+        "claim_stage": claims.stage(), "stage_current": True, "pending_sources": 0, "unreadable_sources": 0,
+        "projects": [{"names": sorted([FORMAL, SHORT]), "formal_name": shown(DOCUMENT, value=FORMAL, quote=NAMED),
+                      "period": shown(DOCUMENT, **WHOLE, quote=PERIOD), "aliases": [shown(DOCUMENT, value=SHORT, quote=NAMED)],
+                      "conflicts": [], "sources": [shown(DOCUMENT), shown(THREAD)]}]}
+
+
+def test_a_period_on_a_page_that_does_not_name_the_project_is_found(tmp_path, profile):
+    document = DOCUMENT | {"text": f"{FORMAL} 공고문".ljust(graph.context.CHUNK_CHARACTERS) + PERIOD}
+    models, sent = chat(stating((FORMAL, "total_period", WHOLE, PERIOD)))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    assert listed(root, models, profile)["projects"][0]["period"] == shown(document, **WHOLE, quote=PERIOD)
+    assert len(sent["claims"]) == 1
+
+
+def test_a_project_whose_sources_state_no_formal_name_or_period_has_them_null(tmp_path, profile):
+    models, _ = chat(stating())
+    root, _ = build(tmp_path, "generation", [THREAD], models, profile)
+    assert listed(root, models, profile) == {"claim_stage": claims.stage(), "stage_current": True, "pending_sources": 0,
+                                            "unreadable_sources": 0, "projects": [unstated([SHORT], THREAD)]}
+
+
+@pytest.mark.parametrize(("quote", "value", "kept"), (
+    ("1차년도: 2026.04.01 ~ 2026.12.31", {"start": "2026-04-01", "end": "2026-12-31"}, False),
+    ("총 사업기간: 2026.04.01 ~ 2028.12.31 (1차년도 2026.04.01 ~ 2026.12.31)", WHOLE, True),
+))
+def test_a_first_year_period_is_not_a_total_period(tmp_path, profile, quote, value, kept):
+    document = DOCUMENT | {"text": f"{NAMED} {quote}"}
+    models, _ = chat(stating((FORMAL, "total_period", value, quote)))
+    root, built = build(tmp_path, "generation", [document], models, profile)
+    periods = [project["period"] for project in listed(root, models, profile)["projects"] if FORMAL in project["names"]]
+    assert periods == [shown(document, **value, quote=quote) if kept else None]
+    assert built["claims_dropped"] == (0 if kept else 1)
+
+
+@pytest.mark.parametrize("claim", (
+    {"quote": f"{FORMAL}은 2027년에 끝난다."},
+    {"project": "가온소프트 협력 과제", "attribute": "alias", "value": "가온소프트"},
+    {"chunk": 2},
+    {"value": "개발사업", "quote": "개발사업(이하"},
+    {"value": "제조 문서 플랫폼 사업"},
+    {"attribute": "total_period", "value": WHOLE},
+    {"attribute": "total_period", "value": {"start": "2028-12-31", "end": "2026-04-01"}, "quote": PERIOD},
+    {"attribute": "budget"},
+), ids=("quote not in the chunk", "project not listed", "chunk not in the window", "quote under 8 characters",
+        "name not in the quote", "period not in the quote", "start after end", "unknown attribute"))
+def test_a_claim_that_fails_a_check_is_dropped(tmp_path, profile, claim):
+    stated = {"chunk": 1, "project": FORMAL, "attribute": "formal_name", "value": FORMAL, "quote": NAMED} | claim
+    models, _ = chat(lambda window, system_prompt: json.dumps(stated, ensure_ascii=False))
+    root, built = build(tmp_path, "generation", [DOCUMENT], models, profile)
+    assert built["claims_dropped"] == 1
+    assert listed(root, models, profile)["projects"] == [unstated([FORMAL], DOCUMENT), unstated([SHORT], DOCUMENT)]
+
+
+def test_an_excluded_document_contributes_no_value_and_a_project_only_it_names_leaves(tmp_path, profile):
+    models, _ = chat(stating(*JOINED_CLAIMS, (SHORT, "formal_name", FORMAL, NAMED)))
+    root, _ = build(tmp_path, "generation", [DOCUMENT, THREAD], models, profile)
+    assert listed(root, models, profile, exclude=[DOCUMENT["source_id"]])["projects"] == [unstated([SHORT], THREAD)]
+
+
+def test_a_changed_claim_stage_reruns_only_the_stage(tmp_path, profile, monkeypatch):
+    models, sent = chat(JOINED)
+    first, built = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
+    assert len(sent["claims"]) == 2
+    sent["extraction"].clear()
+    sent["claims"].clear()
+    second, _ = build(tmp_path, "generation-2", [DOCUMENT, THREAD], models, profile, previous=first)
+    assert sent == {"extraction": [], "claims": []}
+    monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
+    third, rerun = build(tmp_path, "generation-3", [DOCUMENT, THREAD], models, profile, previous=second)
+    assert sent["extraction"] == [] and len(sent["claims"]) == 2
+    assert rerun["profile_id"] == built["profile_id"] and rerun["claim_stage"] == claims.stage() != built["claim_stage"]
+    assert listed(second, models, profile)["stage_current"] is False
+    assert listed(third, models, profile)["stage_current"] is True
+
+
+def test_sources_over_the_chunk_budget_wait_for_the_next_batch(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)
+    models, sent = chat(JOINED)
+    first, built = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
+    assert (built["remaining"], len(sent["claims"]), listed(first, models, profile)["pending_sources"]) == (1, 1, 1)
+    second, rest = build(tmp_path, "generation-2", [DOCUMENT, THREAD], models, profile, previous=first)
+    assert (rest["remaining"], len(sent["claims"]), listed(second, models, profile)["pending_sources"]) == (0, 2, 0)
+
+
+def test_an_unreadable_reply_is_recorded_and_not_asked_again(tmp_path, profile):
+    models, sent = chat(lambda window, system_prompt: "사업기간은 문서에 없습니다.")
+    first, _ = build(tmp_path, "generation-1", [THREAD], models, profile)
+    assert (listed(first, models, profile)["unreadable_sources"], len(sent["claims"])) == (1, 1)
+    second, _ = build(tmp_path, "generation-2", [THREAD], models, profile, previous=first)
+    assert (listed(second, models, profile)["unreadable_sources"], len(sent["claims"])) == (1, 1)
+
+
+def test_two_projects_whose_claims_state_the_same_formal_name_are_one_project(tmp_path, profile):
+    models, _ = chat(stating((FORMAL, "formal_name", FORMAL, NAMED), (SHORT, "formal_name", FORMAL, NAMED)))
+    root, _ = build(tmp_path, "generation", [DOCUMENT], models, profile)
+    assert [project["names"] for project in listed(root, models, profile)["projects"]] == [sorted([FORMAL, SHORT])]
+
+
+def test_the_most_formal_source_gives_the_value_and_a_different_one_is_a_conflict(tmp_path, profile):
+    stated = "사업기간은 2026.05 ~ 2028.11 로 알고 있습니다."
+    thread = THREAD | {"text": f"{SHORT} {stated}"}
+    models, _ = chat(stating(*JOINED_CLAIMS, (SHORT, "total_period", {"start": "2026-05-01", "end": "2028-11-30"}, stated)))
+    root, _ = build(tmp_path, "generation", [thread, DOCUMENT], models, profile)
+    [project] = listed(root, models, profile)["projects"]
+    assert project["period"] == shown(DOCUMENT, **WHOLE, quote=PERIOD)
+    assert project["conflicts"] == [shown(thread, attribute="total_period", start="2026-05-01", end="2028-11-30", quote=stated)]
+
+
+def test_an_edited_source_is_read_again(tmp_path, profile):
+    models, sent = chat(JOINED)
+    first, _ = build(tmp_path, "generation-1", [DOCUMENT], models, profile)
+    edited = DOCUMENT | {"text": f"{NAMED} {PERIOD}"}
+    second, _ = build(tmp_path, "generation-2", [edited], models, profile, previous=first)
+    assert len(sent["claims"]) == 2
+    assert listed(second, models, profile)["projects"][0]["formal_name"] == shown(edited, value=FORMAL, quote=NAMED)

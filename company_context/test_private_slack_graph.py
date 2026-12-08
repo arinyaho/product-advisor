@@ -723,7 +723,7 @@ def test_a_classified_failure_answers_only_its_code(tmp_path, monkeypatch, capsy
 def test_cli_help_advertises_the_commands_to_callers():
     process = subprocess.run([sys.executable, "-B", graph.__file__, "--help"],
                              check=True, capture_output=True, text=True)
-    assert "{build,build-batch,search,answer,profile}" in process.stdout
+    assert "{build,build-batch,search,answer,projects,profile}" in process.stdout
     assert "--model-settings-root" in process.stdout
     assert "--workspace-sources" in process.stdout
 
@@ -738,7 +738,8 @@ def test_configured_profile_returns_only_public_identity(tmp_path):
     cli = [sys.executable, "-B", graph.__file__, "--root", str(candidate), "--model-settings-root", str(root)]
     allowed = subprocess.run([*cli, "profile"], check=True, capture_output=True, text=True)
     body = json.loads(allowed.stdout)
-    assert list(body) == ["profile_id"]
+    assert list(body) == ["profile_id", "claim_stage"]
+    assert body["claim_stage"] == graph.project_claims.stage()
     assert len(body["profile_id"]) == 64
     assert "secret" not in allowed.stdout
 
@@ -1497,21 +1498,23 @@ def test_the_profile_command_names_the_profile_while_an_openrouter_key_is_blank(
     graph.private_textbooks.write(settings_root / "settings.json", settings)
     arguments = SimpleNamespace(root=str(generation), model_settings_root=str(settings_root), command="profile",
                                 parallelism=1, workspace_sources=False)
-    assert graph.main(arguments) == {"profile_id": graph.profile_id(graph.approved_model_fields(settings))}
+    assert graph.main(arguments) == {"profile_id": graph.profile_id(graph.approved_model_fields(settings)),
+                                     "claim_stage": graph.project_claims.stage()}
 
 
-def test_a_search_runs_while_the_openrouter_chat_key_it_never_sends_is_blank(tmp_path):
+@pytest.mark.parametrize("command", ("search", "projects"))
+def test_a_read_runs_while_the_openrouter_chat_key_it_never_sends_is_blank(tmp_path, command):
     settings_root, generation = tmp_path / "settings", tmp_path / "generation"
     settings_root.mkdir(mode=0o700)
     generation.mkdir(mode=0o700)
     settings = {**graph.private_textbooks.OPENROUTER_DEFAULT, "embedding_key": "k"}
     graph.private_textbooks.write(settings_root / "settings.json", settings)
-    arguments = SimpleNamespace(root=str(generation), model_settings_root=str(settings_root), command="search",
+    arguments = SimpleNamespace(root=str(generation), model_settings_root=str(settings_root), command=command,
                                 parallelism=1, workspace_sources=False)
-    with patch.object(graph, "search", AsyncMock(return_value={"graph": [], "results": []})) as search, \
+    with patch.object(graph, command, AsyncMock(return_value={"graph": [], "results": []})) as read, \
             patch.object(graph.sys, "stdin", StringIO('{"query": "Synthetic question"}')):
         assert graph.main(arguments) == {"graph": [], "results": []}
-    profile_id, config = search.await_args.kwargs["profile"]
+    profile_id, config = read.await_args.kwargs["profile"]
     assert profile_id == graph.profile_id(graph.approved_model_fields(settings))
     assert config["embedding_key"] == "k" and "chat_key" not in config
 
