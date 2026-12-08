@@ -108,6 +108,8 @@ class Failure(TypedDict):
     documents: list[str]
     names: list[str]
     failed_at: str
+    error: str
+    failed_reads: int
 
 
 class Store(TypedDict):
@@ -118,10 +120,14 @@ class Store(TypedDict):
 class Claims(TypedDict):
     stage: str | None
     sources: dict[str, Entry]
+    failures: dict[str, Failure]
 
 
 FAILED = object()
+CUT_OFF = object()
 UNASKED = object()
+CUT_OFF_ERROR = "claim_reply_cut_off"
+NAMED_FAILURES = 2
 
 
 def stage():
@@ -214,7 +220,7 @@ def save(store, read, failed, requested):
         journal(store).unlink(missing_ok=True)
 
 
-async def extract(corpus, rag, models, nodes, store, requested, parallelism, report) -> tuple[dict[str, Entry], dict]:
+async def extract(corpus, rag, models, nodes, store, requested, parallelism, report) -> tuple[Claims, dict]:
     current = stage()
     named = await project_names(corpus, rag, nodes)
     basis = {source: {"documents": [corpus.document_ids[source]], "names": names} for source, names in named.items()}
@@ -224,12 +230,12 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
 
     held = load(store)
     entries = {source: entry for source, entry in held["entries"].items() if made_now(entry, source)}
-    failed_at = {source: failure["failed_at"] for source, failure in held["failures"].items()
-                 if made_now(failure, source) and failure.get("stage") == current}
+    failures = {source: failure for source, failure in held["failures"].items()
+                if made_now(failure, source) and failure.get("stage") == current}
     chosen, chunks = [], 0
     # Untried sources first, then the longest-failed, so one that keeps failing neither starves the others nor jumps the queue.
     for source in sorted((source for source in named if entries.get(source, {}).get("stage") != current),
-                         key=lambda source: failed_at.get(source, "")):
+                         key=lambda source: failures.get(source, {}).get("failed_at", "")):
         chunks += len(corpus.source_chunks[source])
         if chosen and chunks > BATCH_CHUNKS:
             break
@@ -252,9 +258,9 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         if not isinstance(reply, TruncatedResponse):
             return parse(reply)
         if len(window) == 1:
-            return FAILED
+            return CUT_OFF
         halves = await asyncio.gather(ask(source, window[:len(window) // 2]), ask(source, window[len(window) // 2:]))
-        for outcome in (FAILED, UNASKED, None):
+        for outcome in (FAILED, CUT_OFF, UNASKED, None):
             if outcome in halves:
                 return outcome
         return halves[0] + halves[1]
@@ -271,8 +277,13 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     def finish(source):
         nonlocal dropped
         answered = [(window, replies[source][number]) for number, window in enumerate(asks[source])]
-        if any(rows is FAILED for _, rows in answered):
-            failed[source] = {"stage": current, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat()}
+        if any(rows is FAILED or rows is CUT_OFF for _, rows in answered):
+            error = ((models.failure_code or "local_extraction_failed") if any(rows is FAILED for _, rows in answered)
+                     else CUT_OFF_ERROR)
+            # A stored failure without a count is one failed read.
+            reads = failures[source].get("failed_reads", 1) + 1 if source in failures else 1
+            failed[source] = {"stage": current, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat(),
+                              "error": error, "failed_reads": reads}
             try_write(record, store, {}, {source: failed[source]})
             return
         if any(rows is UNASKED for _, rows in answered):
@@ -301,7 +312,9 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     await asyncio.gather(*(answer(source, number) for source in chosen for number in range(len(asks[source]))))
     save(store, read, failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
     entries |= read
-    return {source: entries[source] for source in named if source in entries}, {
+    failing = failures | failed
+    return {"stage": current, "sources": {source: entries[source] for source in named if source in entries},
+            "failures": {source: failing[source] for source in named if source in failing and source not in read}}, {
         "claims_dropped": dropped,
         "claims_remaining": sum(entries.get(source, {}).get("stage") != current for source in named),
         "claims_error": (models.failure_code or "local_extraction_failed") if len(read) < len(chosen) else None}
@@ -750,10 +763,16 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
              "document": {**documents[source].value, "quote": documents[source].quote} if source in documents else None}
             for source, row in corpus.records.items() if source in within and approved(row)]})
     current = stage()
+    failing = {source: failure for source, failure in claimed["failures"].items()
+               if failure["stage"] == current and failure.get("failed_reads", 0) >= NAMED_FAILURES}
+    failed = [{"url": row["url"], "title": row["title"], "error": failing[source]["error"],
+               "failed_reads": failing[source]["failed_reads"]}
+              for source, row in corpus.records.items() if source in failing and source not in excluded and approved(row)]
     pending = [source for source in named
                if source not in excluded and entries.get(source, {}).get("stage") != current]
     return {"claim_stage": claimed["stage"],
             "stage_current": all(entry["stage"] == current for entry in entries.values() if entry["claims"]),
             "pending_sources": len(pending),
             "unreadable_sources": sum(entry["status"] == "unreadable" and entry["stage"] == current for entry in entries.values()),
+            "failed_sources": failed,
             "projects": listed}

@@ -40,7 +40,7 @@ RESPONSE_STORE = "extraction-responses.json"
 FAILURE_LOG = "graph-failures.log"
 CLAIMS = "claims.json"
 CLAIM_STORE = "claim-responses.json"
-NO_CLAIMS = {"stage": None, "sources": {}}
+NO_CLAIMS = {"stage": None, "sources": {}, "failures": {}}
 
 
 class FailureDiagnostics:
@@ -467,8 +467,8 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             # models.calls counts a call when it starts; less the calls in flight, it rises as each call is answered.
             private_textbooks.write(written, progress | {"model_calls": models.calls - len(models.active_calls)})
 
-        sources, counts = await project_claims.extract(corpus, rag, models, nodes, store, requested, parallelism, report)
-        private_textbooks.write(root / CLAIMS, {"stage": project_claims.stage(), "sources": sources})
+        claimed, counts = await project_claims.extract(corpus, rag, models, nodes, store, requested, parallelism, report)
+        private_textbooks.write(root / CLAIMS, claimed)
         if counts["claims_error"]:
             record_failure(root, "build-batch",
                            json.dumps({"claims_error": counts["claims_error"], **(models.failure_detail or {})}))
@@ -625,8 +625,8 @@ async def answer(root, request, *, profile=None, workspace_sources=False):
 async def projects(root, request, *, profile=None, workspace_sources=False):
     async with opened(root, request, profile=profile) as (_, exclude, corpus, rag):
         check_principal(corpus, workspace_sources)
-        return await project_claims.projects(corpus, rag, private_textbooks.read(root / CLAIMS, NO_CLAIMS), exclude,
-                                             lambda row: source_is_approved(row, workspace_sources))
+        claimed = NO_CLAIMS | private_textbooks.read(root / CLAIMS, NO_CLAIMS)  # A claims.json without failures names none.
+        return await project_claims.projects(corpus, rag, claimed, exclude, lambda row: source_is_approved(row, workspace_sources))
 
 
 def parse_args():
