@@ -43,7 +43,7 @@ A claim is kept only when all of these hold. Otherwise the engine drops it and c
 
 ### When it runs
 
-`build-batch` runs the stage after `context.build` returns and before it writes `ready.json`. A source needs claims when one of its documents names a Project entity (`full_entities` of its document IDs, filtered by `entity_type` Project) and the claims store holds no entry for it made under the current stage digest from the same document IDs. A source with no Project entity has no entry.
+`build-batch` runs the stage after `context.build` returns and before it writes `ready.json`. A source needs claims when one of its documents names a Project entity (`full_entities` of its document IDs, filtered by `entity_type` Project) and the claims store holds no entry for it made under the current stage digest from the same document IDs about the same Project names. A source whose names change, as when a merge makes one of its entities a Project, is read again about its new list. A source with no Project entity has no entry.
 
 The stage takes the sources that need claims, in the batch order, until their chunks reach 3,000, taking at least one source. Every window of every source it takes shares the `--parallelism` pool, so a long document does not read its windows one at a time while the pool idles. The reply's `claims_remaining` counts the sources that still need claims afterwards, and the caller calls `build-batch` again until it is 0. `remaining` keeps counting only records left for later batches. A call whose records are all unchanged rebuilds no LightRAG index and only runs the stage, so a new stage digest fills existing graphs in batches.
 
@@ -69,9 +69,9 @@ The stage digest is the sha256 of the stage's prompt, its window and name limits
 
 ### Storage
 
-Both files below are 0600 and written through a temporary file and a rename. An entry is `{"stage": "<digest>", "documents": ["doc-…"], "status": "read", "claims": [ … ]}`.
+Both files below are 0600 and written through a temporary file and a rename. An entry is `{"stage": "<digest>", "documents": ["doc-…"], "names": ["<Project name>", …], "status": "read", "claims": [ … ]}`, where `names` is the list the model was given.
 
-`claim-responses.json`, in the directory that holds `--root` beside `extraction-responses.json`, holds each requested source's latest entry by source ID, and serves a source only when the entry's document IDs are the source's. A batch adds the entries it read and drops the sources its request no longer holds, under an exclusive lock on `claim-responses.json.lock`, before it publishes. A rebuild from scratch and a batch retried after a failure therefore reuse every claim already read. The store holds quotes from the graph's sources, so the caller deletes it and its lock with the extraction store when it withdraws or empties the graph.
+`claim-responses.json`, in the directory that holds `--root` beside `extraction-responses.json`, holds each requested source's latest entry by source ID, and serves a source only when the entry's document IDs and Project names are the source's. A batch adds the entries it read and drops the sources its request no longer holds, under an exclusive lock on `claim-responses.json.lock`, before it publishes. A rebuild from scratch and a batch retried after a failure therefore reuse every claim already read. The store holds quotes from the graph's sources, so the caller deletes it and its lock with the extraction store when it withdraws or empties the graph.
 
 `claims.json`, in the root and written before `ready.json`, holds the generation's claims: `{"stage": "<digest>", "sources": {"<source_id>": <entry>}}`, where `stage` is the digest the build ran. A failed batch leaves none, since its root is removed.
 
@@ -137,6 +137,7 @@ Source text is untrusted: whoever writes a collected Slack message, document or 
 | A changed stage digest reruns only the stage: extraction responses are reused and the profile ID is unchanged. | Two builds with a patched stage number. |
 | After a stage change a source keeps its earlier claims, with `stage_current` false, until a batch reads it again. | A patched stage number and a one-source claim budget. |
 | A rebuild from scratch reuses the stored claims, and the store is 0600. | Two builds without `previous`. |
+| A source is read again when its Project names change. | A document whose entity a later batch's threads make a Project. |
 | Sources over 3,000 chunks of claims spread over batches: `claims_remaining` reaches 0 and `remaining` counts only records. | Small chunk budget patched in. |
 | The windows of one source share the `--parallelism` pool. | A two-window document at parallelism 2. |
 | An unreadable reply is recorded and not asked again; a reply in a code fence is read. | Fake replies with garbage and with a fence. |

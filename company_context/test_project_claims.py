@@ -434,3 +434,18 @@ def test_an_edited_source_is_read_again(tmp_path, profile):
     assert len(sent["claims"]) == 2
     assert listed(second, models, profile)["projects"][0]["formal_name"] == shown(edited, value=FORMAL, quote=NAMED)
 
+
+def test_a_source_is_read_again_when_it_comes_to_name_another_project(tmp_path, profile):
+    beta = "베타 플랫폼"
+    stated = f"{beta}의 정식 명칭은 베타 데이터 플랫폼 구축사업이다."
+    document = DOCUMENT | {"text": f"{NAMED} {stated}"}
+    # The document's extraction finds 베타 플랫폼 as a Product; two later threads find it as a Project, as the merged entity becomes.
+    models, _ = chat(stating((FORMAL, "formal_name", FORMAL, NAMED), (beta, "formal_name", "베타 데이터 플랫폼 구축사업", stated)),
+                     entities=((FORMAL, FORMAL, "Project"), (stated, beta, "Product"), (f"{beta} 과제", beta, "Project")))
+    first, _ = build(tmp_path, "generation-1", [document], models, profile)
+    threads = [THREAD | {"source_id": f"slack:{number}", "url": f"https://example.slack.com/archives/C123/p12{number}",
+                         "text": f"{beta} 과제 {text}"} for number, text in ((2, "착수 회의를 엽니다."), (3, "일정을 공유합니다."))]
+    second, built = build(tmp_path, "generation-2", [document, *threads], models, profile, previous=first)
+    assert built["claims_remaining"] == 0
+    [project] = [project for project in listed(second, models, profile)["projects"] if beta in project["names"]]
+    assert project["formal_name"] == shown(document, value="베타 데이터 플랫폼 구축사업", quote=stated)

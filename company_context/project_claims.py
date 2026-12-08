@@ -44,9 +44,10 @@ class Claim(NamedTuple):
 
 
 class Entry(TypedDict):
-    """A source's claims, made under `stage` from the source's `documents`."""
+    """A source's claims, made under `stage` from the source's `documents` about its Project `names`."""
     stage: str
     documents: list[str]
+    names: list[str]
     status: Literal["read", "unreadable"]
     claims: list[dict]
 
@@ -106,14 +107,14 @@ def save(store, read, requested):
 async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> tuple[dict[str, Entry], dict]:
     """Each source's entry for the generation, and the reply's counts (docs/project-claims.md, Stage).
 
-    A stored entry counts while the source's documents are unchanged, and one from another stage stays until the source
-    is read under this one. Sources without an entry of this stage are read in corpus order up to BATCH_CHUNKS chunks,
+    A stored entry counts while the source's documents and Project names are unchanged, and one from another stage stays
+    until the source is read under this one. Sources without an entry of this stage are read in corpus order up to BATCH_CHUNKS chunks,
     every window of every source sharing the `parallelism` pool."""
     current = stage()
     named = await project_names(corpus, rag, nodes)
     stored = load(store)
-    entries = {source: stored[source] for source in named
-               if source in stored and stored[source].get("documents") == [corpus.document_ids[source]]}
+    entries = {source: stored[source] for source, names in named.items() if source in stored
+               and stored[source].get("documents") == [corpus.document_ids[source]] and stored[source].get("names") == names}
     chosen, chunks = [], 0
     for source in (source for source in named if entries.get(source, {}).get("stage") != current):
         chunks += len(corpus.source_chunks[source])
@@ -140,7 +141,8 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> 
     for source, answered in replies.items():
         if any(rows is FAILED for _, rows in answered):
             continue
-        entry = {"stage": current, "documents": [corpus.document_ids[source]], "status": "read", "claims": []}
+        entry = {"stage": current, "documents": [corpus.document_ids[source]], "names": named[source], "status": "read",
+                 "claims": []}
         if any(rows is None for _, rows in answered):
             entry["status"] = "unreadable"
         else:
