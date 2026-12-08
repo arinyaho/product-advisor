@@ -491,7 +491,7 @@ class Models:
         if kind == "chat": payload["provider"]["require_parameters"] = True
         return amount + prices["request"] + .000001
 
-    async def request(self, kind, endpoint, payload):
+    async def request(self, kind, endpoint, payload, *, retry_cut_off=True):
         fallback = self.embedding_fallback_url if kind == "embedding" and self.authorize else None
         if self.ingestion and (kind == "chat" or self.authorize and self.config.get("external_provider") == "openrouter"):
             if kind == "embedding":
@@ -500,7 +500,7 @@ class Models:
             else:
                 backoffs = (5,)
             for backoff in backoffs:
-                output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback)
+                output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback, retry_cut_off=retry_cut_off)
                 if delay is None:
                     return output
                 fallback = None
@@ -534,7 +534,7 @@ class Models:
         key_file = self.config.get(kind + "_key_file")
         return {"Authorization": "Bearer " + Path(key_file).read_text().strip()} if key_file else {}
 
-    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, *, chat_rate_limit=None):
+    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, *, chat_rate_limit=None, retry_cut_off=True):
         self.authorize_dispatch()
         reserve = self.price_reservation(kind, payload)
         base = validate_model_url(self.config[kind + "_url"])
@@ -633,7 +633,8 @@ class Models:
                         or receipt["native_finish_reason"] not in CHAT_NATIVE_STOPS
                     ):
                         failure = "Internal extraction was empty or truncated"
-                        if response.status_code == 200 and backoff is not None and retryable_chat_reply(receipt):
+                        if (response.status_code == 200 and backoff is not None and retryable_chat_reply(receipt)
+                                and (retry_cut_off or receipt["finish_reason"] != "length")):
                             self.spend.cost += reserve - cost
                             receipt.update(status="chat_retry_cost_reserved", charged_or_estimated_usd=reserve)
                             return None, backoff
@@ -641,7 +642,7 @@ class Models:
                         if (self.ingestion and response.status_code == 200 and receipt["finish_reason"] == "length"
                                 and retryable_chat_reply(receipt) and complete_lines.strip()):
                             receipt.update(status="completed", cut_off_reply_used=True)
-                            print(f"Model call {receipt['call']} was cut off; its complete lines were used",
+                            print(f"Model call {receipt['call']} was cut off; its complete lines were returned",
                                   file=sys.stderr)
                             return TruncatedResponse(complete_lines), None
                         raise ReplyCutOff(failure) if receipt["finish_reason"] == "length" else ValueError(failure)
@@ -668,11 +669,11 @@ class Models:
         finally:
             self.record_receipt(receipt)
 
-    async def extract(self, prompt, system_prompt=None, history_messages=None, **kwargs):
+    async def extract(self, prompt, system_prompt=None, history_messages=None, *, retry_cut_off=True, **kwargs):
         messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + (history_messages or []) + [{"role": "user", "content": prompt}]
         model = self.config["chat_model"]
         payload = {"model": model, "messages": messages, **extraction_options(self.config)}
-        return await self.request("chat", "/chat/completions", payload)
+        return await self.request("chat", "/chat/completions", payload, retry_cut_off=retry_cut_off)
 
     async def embed(self, texts):
         return await self.request("embedding", "/embeddings", {"model": self.config["embedding_model"], "input": texts})

@@ -271,13 +271,13 @@ class TextbookModels(context.Models):
         key = self.config.get(kind + "_key")
         return {"Authorization": "Bearer " + key} if key else {}
 
-    async def request(self, kind, endpoint, payload):
+    async def request(self, kind, endpoint, payload, **options):
         base = allowed(self.config[kind + "_url"])
         if context.is_openrouter(base):
             payload = {**payload, "provider": {"zdr": True, "data_collection": "deny"}}
             if kind == "chat" and payload["model"] == OPENROUTER_DEFAULT["chat_model"]:
                 payload["reasoning"] = {"enabled": False}
-        return await super().request(kind, endpoint, payload)
+        return await super().request(kind, endpoint, payload, **options)
 
     async def recover_embedding(self, error, endpoint, payload):
         retryable_status = (isinstance(error, httpx.HTTPStatusError)

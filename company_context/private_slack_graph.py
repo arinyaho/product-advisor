@@ -80,9 +80,9 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
         if self.failed:
             self.model_failed.set()
 
-    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None):
+    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, **options):
         if not self.ingestion:
-            return await super()._request_once(kind, endpoint, payload, backoff, fallback)
+            return await super()._request_once(kind, endpoint, payload, backoff, fallback, **options)
         loop = asyncio.get_running_loop()
         for attempt in range(CHAT_RATE_LIMIT_RETRIES + 1):
             while (remaining := self.cooldown_until - loop.time()) > 0 and not self.failed:
@@ -99,7 +99,7 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
                 return retry(headers, attempt)
 
             output, delay = await super()._request_once(
-                kind, endpoint, payload, backoff, fallback, chat_rate_limit=rate_limit if retry else None)
+                kind, endpoint, payload, backoff, fallback, chat_rate_limit=rate_limit if retry else None, **options)
             if delay is None or not limited:
                 return output, delay
 
