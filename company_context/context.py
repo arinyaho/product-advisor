@@ -738,6 +738,27 @@ def chat_identity(config):
     return config["chat_model"] + " " + digest({"chat_url": config.get("chat_url"), "options": extraction_options(config)})[:16]
 
 
+# LightRAG keys a cached extraction by its whole prompt, and the extraction system prompt ends with the few-shot examples after
+# the template's fixed EXAMPLES_HEADING. Keying it by the prompt up to them keeps the stored responses when only the example
+# text changes; the model still reads them.
+EXAMPLES_HEADING = PROMPTS["entity_extraction_system_prompt"].partition("{examples}")[0].rpartition("}")[2]
+LIGHTRAG_CACHED_CALL = operate.use_llm_func_with_cache
+
+
+async def cached_call(user_prompt, use_llm_func, *, system_prompt=None, cache_type="extract", **kwargs):
+    head, heading, _ = (system_prompt or "").rpartition(EXAMPLES_HEADING)
+    if cache_type != "extract" or not heading:
+        return await LIGHTRAG_CACHED_CALL(user_prompt, use_llm_func, system_prompt=system_prompt, cache_type=cache_type, **kwargs)
+
+    async def with_examples(prompt, **options):
+        return await use_llm_func(prompt, **{**options, "system_prompt": sanitize_text_for_encoding(system_prompt)})
+
+    return await LIGHTRAG_CACHED_CALL(user_prompt, with_examples, system_prompt=head + heading, cache_type=cache_type, **kwargs)
+
+
+operate.use_llm_func_with_cache = cached_call
+
+
 def engine(directory, models, *, building=False, workspace=None, parallelism=1, extraction_profile=None, **options):
     prompts = nullcontext()
     if extraction_profile:
