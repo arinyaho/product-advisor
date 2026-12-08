@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from company_context import context, private_textbooks
+from company_context import context, private_textbooks, project_claims
 
 SLACK_PRINCIPAL = "private-slack-owner"
 WORKSPACE_PRINCIPAL = "private-workspace-owner"
@@ -38,6 +38,9 @@ BATCH_CHUNKS = 3000
 EXTRACTION_PROFILE = "business"
 RESPONSE_STORE = "extraction-responses.json"
 FAILURE_LOG = "graph-failures.log"
+CLAIMS = "claims.json"
+CLAIM_STORE = "claim-responses.json"
+NO_CLAIMS = {"stage": None, "sources": {}}
 
 
 class FailureDiagnostics:
@@ -450,16 +453,25 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             "retained_count": len(retained), "total_count": len(source["records"])}))
         return {**source, "records": unchanged + batch + retained}, previous if reuse else None
 
+    async def claim(corpus, rag, models, nodes):
+        sources, counts = await project_claims.extract(corpus, rag, models, nodes, root.parent / CLAIM_STORE,
+                                                       {row["source_id"] for row in source["records"]}, parallelism)
+        private_textbooks.write(root / CLAIMS, {"stage": project_claims.stage(), "sources": sources})
+        if counts["claims_error"]:
+            record_failure(root, "build-batch",
+                           json.dumps({"claims_error": counts["claims_error"], **(models.failure_detail or {})}))
+        return {"claim_stage": project_claims.stage(), **counts}
+
     try:
         summary = await build_generation(root, request["revision"], source, profile=profile,
-                                         parallelism=parallelism, plan=choose)
+                                         parallelism=parallelism, plan=choose, claim=claim)
     finally:
         progress.unlink(missing_ok=True)
     return {**summary, "indexed": [row["source_id"] for row in plan["indexed"]],
             "retained": [row["source_id"] for row in plan["retained"]], "remaining": plan["remaining"]}
 
 
-async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1, plan=None):
+async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1, plan=None, claim=None):
     index = root / "index"
     if index.exists() or (root / "ready.json").exists():
         raise ValueError("Candidate already exists")
@@ -484,6 +496,8 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
             counts = {"revision": revision, "source_count": len(corpus.records),
                       "chunk_count": len(corpus.chunks), "node_count": len(nodes), "relation_count": len(edges)}
             counts["profile_id"] = profile[0]
+            if claim is not None:
+                counts.update(await claim(corpus, rag, models, nodes))
             counts["cut_off_replies"] = models.cut_off_replies
         finally:
             await context.close_engine(rag)
@@ -507,6 +521,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         temporary.unlink(missing_ok=True)
         if not published:
             shutil.rmtree(index, ignore_errors=True)
+            (root / CLAIMS).unlink(missing_ok=True)
             if profile is not None:
                 config_file.unlink(missing_ok=True)
 
@@ -544,9 +559,7 @@ def safe_results(result, corpus, *, workspace_sources=False):
 
 
 @asynccontextmanager
-async def opened(root, request, *, profile, k):
-    query = request.get("query")
-    context.check_search(query, "mix", k)
+async def opened(root, request, *, profile):
     exclude = request.get("exclude", [])
     if not isinstance(exclude, list) or not all(isinstance(source, str) for source in exclude):
         raise context.InvalidQuery("exclude must be a list of source IDs")
@@ -556,7 +569,7 @@ async def opened(root, request, *, profile, k):
     models = ConfiguredModels(frozen_model(root, json.loads(ready_path.read_text()), profile))
     corpus, rag = await context.open_index(root / "index", models)
     try:
-        yield models, query, exclude, corpus, rag
+        yield models, exclude, corpus, rag
     finally:
         await context.close_engine(rag)
 
@@ -567,8 +580,9 @@ def check_principal(corpus, workspace_sources):
 
 
 async def search(root, request, *, profile=None, workspace_sources=False):
-    k = request.get("k", 10)
-    async with opened(root, request, profile=profile, k=k) as (_, query, exclude, corpus, rag):
+    query, k = request.get("query"), request.get("k", 10)
+    context.check_search(query, "mix", k)
+    async with opened(root, request, profile=profile) as (_, exclude, corpus, rag):
         check_principal(corpus, workspace_sources)
         result = await context.search(corpus, rag, query, "mix", k, exclude=exclude)
         if result["retrieval"]["status"] != "ready":
@@ -579,7 +593,9 @@ async def search(root, request, *, profile=None, workspace_sources=False):
 async def answer(root, request, *, profile=None, workspace_sources=False):
     if profile is None or not profile[1]["answer_model"]:
         raise ModelSettingsFailure("answer_model_unset")
-    async with opened(root, request, profile=profile, k=1) as (models, question, exclude, corpus, rag):
+    question = request.get("query")
+    context.check_search(question, "mix", 1)
+    async with opened(root, request, profile=profile) as (models, exclude, corpus, rag):
         check_principal(corpus, workspace_sources)
         packed = await context.pack_context(corpus, rag, question, exclude=exclude)
         if packed["retrieval"]["status"] != "ready":
@@ -588,13 +604,20 @@ async def answer(root, request, *, profile=None, workspace_sources=False):
         return {**await context.write_answer(models, question, packed["context"], number_by_chunk_id), **found}
 
 
+async def projects(root, request, *, profile=None, workspace_sources=False):
+    async with opened(root, request, profile=profile) as (_, exclude, corpus, rag):
+        check_principal(corpus, workspace_sources)
+        return await project_claims.projects(corpus, rag, private_textbooks.read(root / CLAIMS, NO_CLAIMS), exclude,
+                                             lambda row: source_is_approved(row, workspace_sources))
+
+
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
     parser.add_argument("--model-settings-root")
     parser.add_argument("--parallelism", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--workspace-sources", action="store_true")
-    parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "profile"))
+    parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "projects", "profile"))
     return parser.parse_args()
 
 
@@ -608,14 +631,15 @@ def main(args=None):
     if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
         raise ValueError("Root must be private")
     if args.command == "profile":
-        return {"profile_id": configured_profile(args.model_settings_root, ())[0]}
+        return {"profile_id": configured_profile(args.model_settings_root, ())[0], "claim_stage": project_claims.stage()}
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
-    if args.command in ("search", "answer"):
-        roles = SEARCH_ROLES if args.command == "search" else ANSWER_ROLES
-        return asyncio.run((search if args.command == "search" else answer)(
-            root, request, profile=configured_profile(args.model_settings_root, roles), workspace_sources=args.workspace_sources))
+    reads = {"search": (search, SEARCH_ROLES), "answer": (answer, ANSWER_ROLES), "projects": (projects, SEARCH_ROLES)}
+    if args.command in reads:
+        read, roles = reads[args.command]
+        return asyncio.run(read(root, request, profile=configured_profile(args.model_settings_root, roles),
+                                workspace_sources=args.workspace_sources))
     operation = build if args.command == "build" else build_batch
     profile = (configured_profile(args.model_settings_root)
                if args.model_settings_root is not None else None)

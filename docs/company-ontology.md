@@ -44,6 +44,10 @@ LightRAG 1.5.7 stores one undirected edge per entity pair and merges the keyword
 
 Entities are merged by name and their type is decided by majority, so the graph is a search and navigation aid, not a record of facts.
 
+## Projects
+
+A Project entity holds no formal name or period of its own: LightRAG summarizes an entity's description when entities merge, and the summary loses the sentence and the source. A claim stage of `build-batch` records them instead, as claims quoted from the sources, and the `projects` command groups Project entities into 사업 only where a claim states that two names are one, so names alike in spelling alone stay apart. The design is [project claims](project-claims.md).
+
 ## People
 
 The snapshot carries a people directory, `{"people": {person_id: {"name", "aliases"}}}`, where `person_id` is stable (the Slack user id), `name` is the real name and `aliases` holds the other names. A record names its author by `person_id`, and a Slack record names each message span's author the same way; an author outside the directory has `person_id` null and an `author` name. In a `business` snapshot a record or span without a `person_id` key, or with a `person_id` missing from the directory, is rejected.

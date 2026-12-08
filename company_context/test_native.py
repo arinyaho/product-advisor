@@ -18,6 +18,7 @@ class SyntheticModels:
     config = {"chat_model": "synthetic", "embedding_model": "synthetic", "dimensions": 4}
     calls = 0
     cut_off_replies = 0
+    failed = False
 
     def __init__(self):
         self.spend = SimpleNamespace(cost=0)
