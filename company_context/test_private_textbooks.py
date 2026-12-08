@@ -4,7 +4,10 @@ import io
 import json
 import subprocess
 import sys
+import threading
 import zipfile
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 import httpx
@@ -139,7 +142,7 @@ def test_malformed_endpoints_are_rejected(url):
 
 def test_openrouter_requests_carry_zdr_for_both_roles(tmp_path):
     keys = {"chat_key": "synthetic-chat", "embedding_key": "synthetic-embedding"}
-    config = private.model_config(dict(private.OPENROUTER_DEFAULT, **keys), tmp_path)
+    config = private.model_config(dict(private.OPENROUTER_DEFAULT, **keys))
     assert config["external_provider"] == "openrouter"
     models = private.TextbookModels(config)
     with patch.object(private.context.Models, "request", new_callable=AsyncMock) as request:
@@ -199,7 +202,7 @@ def test_embedding_fallback_only_retries_transient_errors(tmp_path, primary_stat
     settings = dict(private.OPENROUTER_DEFAULT, dimensions=3, chat_key="synthetic-chat",
                     embedding_key="synthetic-primary", embedding_backup_url=LOCAL,
                     embedding_backup_key="synthetic-secondary")
-    config = private.model_config(settings, tmp_path)
+    config = private.model_config(settings)
     models = private.TextbookModels(config)
     calls = []
 
@@ -599,8 +602,8 @@ SPELLINGS = ("https://OpenRouter.ai/api/v1", "HTTPS://openrouter.ai/api/v1", "ht
 def test_every_openrouter_spelling_gets_the_protections(tmp_path, url):
     settings = dict(private.OPENROUTER_DEFAULT, chat_url=url, embedding_url=url, chat_key="k1", embedding_key="k2")
     with pytest.raises(ValueError, match="OpenRouter key"):
-        private.model_config({**settings, "chat_key": ""}, tmp_path)
-    config = private.model_config(settings, tmp_path)
+        private.model_config({**settings, "chat_key": ""})
+    config = private.model_config(settings)
     assert config["external_provider"] == "openrouter"
     assert private.build_budget(config) == 5.0
     with patch.object(private.context.Models, "request", new_callable=AsyncMock) as request:
@@ -611,7 +614,7 @@ def test_every_openrouter_spelling_gets_the_protections(tmp_path, url):
 def test_lookalike_host_is_not_openrouter(tmp_path):
     url = "https://openrouter.ai.example.com/v1"
     assert not private.context.is_openrouter(url)
-    config = private.model_config(dict(private.OPENROUTER_DEFAULT, chat_url=url, embedding_url=url), tmp_path)
+    config = private.model_config(dict(private.OPENROUTER_DEFAULT, chat_url=url, embedding_url=url))
     assert "external_provider" not in config
     assert private.build_budget(config) == 100000
 
@@ -631,7 +634,14 @@ def test_empty_query_or_fragment_is_rejected(url):
 def test_blank_openrouter_key_is_absent(tmp_path):
     settings = dict(private.OPENROUTER_DEFAULT, chat_key="k1", embedding_key="   ")
     with pytest.raises(ValueError, match="OpenRouter key"):
-        private.model_config(settings, tmp_path)
+        private.model_config(settings)
+
+
+def test_search_needs_only_the_openrouter_keys_it_sends():
+    settings = dict(private.OPENROUTER_DEFAULT, embedding_key="synthetic-embedding")
+    with pytest.raises(ValueError, match="OpenRouter key"):
+        private.model_config(settings)
+    assert private.model_config(settings, private.SEARCH_ROLES)["embedding_key"] == "synthetic-embedding"
 
 
 def test_embedding_backup_spends_from_the_primary_budget(tmp_path):
@@ -646,6 +656,16 @@ def test_embedding_backup_spends_from_the_primary_budget(tmp_path):
         models.embedding_backup.reserve("e", "/embeddings", 2.0)
 
 
+def built_generation(root, version):
+    fields = {'chat_url': LOCAL, 'embedding_url': LOCAL, 'chat_model': 'chat', 'embedding_model': 'embed',
+              'dimensions': 4, 'embedding_backup_url': ''}
+    private.write(root / 'settings.json', fields)
+    index = root / 'generations' / version / 'index'
+    index.mkdir(parents=True)
+    private.write(root / 'generations' / version / 'config.json', fields)
+    private.write(index / 'ready.json', {'config': private.context.index_config(private.TextbookModels(fields))})
+
+
 def search_cli(root, request):
     script = """
 import runpy, sys
@@ -653,7 +673,7 @@ from unittest.mock import AsyncMock, MagicMock
 from company_context import context, private_textbooks as private
 context.open_index = AsyncMock(return_value=(MagicMock(), MagicMock()))
 context.close_engine = AsyncMock()
-context.Models.__init__ = lambda self, config, **kwargs: None
+context.Models.__init__ = lambda self, config, **kwargs: setattr(self, 'config', config)
 runpy.run_module('company_context.private_textbooks', run_name='__main__')
 """
     return subprocess.run([sys.executable, '-c', script, '--root', str(root), 'search'], input=json.dumps(request), text=True, capture_output=True)
@@ -663,8 +683,7 @@ runpy.run_module('company_context.private_textbooks', run_name='__main__')
 def test_search_refuses_a_query_the_engine_rejects_as_invalid_query(tmp_path, request_body):
     version = 'a' * 32
     private.write(tmp_path / 'active.json', {'version': version})
-    (tmp_path / 'generations' / version).mkdir(parents=True)
-    private.write(tmp_path / 'generations' / version / 'config.json', {'chat_url': LOCAL, 'embedding_url': LOCAL})
+    built_generation(tmp_path, version)
     result = search_cli(tmp_path, request_body)
     assert json.loads(result.stdout) == {'error': 'invalid_query'}
 
@@ -673,16 +692,14 @@ def test_search_refuses_a_query_the_engine_rejects_as_invalid_query(tmp_path, re
 def test_search_refuses_a_bad_mode_or_k_as_invalid_query(tmp_path, request_body):
     version = 'a' * 32
     private.write(tmp_path / 'active.json', {'version': version})
-    (tmp_path / 'generations' / version).mkdir(parents=True)
-    private.write(tmp_path / 'generations' / version / 'config.json', {'chat_url': LOCAL, 'embedding_url': LOCAL})
+    built_generation(tmp_path, version)
     assert json.loads(search_cli(tmp_path, {'query': 'valid query', **request_body}).stdout) == {'error': 'invalid_query'}
 
 
 def test_search_counts_length_and_weight_after_trimming(tmp_path):
     version = 'a' * 32
     private.write(tmp_path / 'active.json', {'version': version})
-    (tmp_path / 'generations' / version).mkdir(parents=True)
-    private.write(tmp_path / 'generations' / version / 'config.json', {'chat_url': LOCAL, 'embedding_url': LOCAL})
+    built_generation(tmp_path, version)
     assert 'error' not in json.loads(search_cli(tmp_path, {'query': ' ' * 9000 + 'abc'}).stdout)
 
 
@@ -707,3 +724,227 @@ def test_search_results_carry_the_current_catalog_title_and_book_id(tmp_path, mo
 @pytest.mark.parametrize('request_body', [{'k': 0}, {'k': 101}, {'mode': 'bogus'}, {'query': 'a'}])
 def test_search_checks_the_request_before_it_looks_for_an_active_index(tmp_path, request_body):
     assert json.loads(search_cli(tmp_path, {'query': 'valid query', **request_body}).stdout) == {'error': 'invalid_query'}
+
+
+@contextmanager
+def embedding_server(accepted, failing=()):
+    sent = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            authorization = self.headers.get("Authorization")
+            sent.append((self.path, authorization))
+            down = self.path.startswith(tuple(failing))
+            accepted_key = authorization in accepted
+            body = json.dumps({"data": [{"index": i, "embedding": [1, .1, .1, .1]} for i in range(len(payload["input"]))]}
+                              if accepted_key and not down else {"error": "unavailable" if down else "invalid key"}).encode()
+            self.send_response(503 if down else 200 if accepted_key else 401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/v1", sent
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def build_textbook(root, monkeypatch, settings):
+    assert cli(root, 'settings', settings).returncode == 0
+    assert cli(root, 'upload', {'filename': 'book.pdf', 'title': 'Textbook', 'content': base64.b64encode(synthetic_pdf()).decode()}).returncode == 0
+    monkeypatch.setattr(private.context.Models, 'extract', SyntheticModels.extract)
+    asyncio.run(private.build(root))
+
+
+def keys_sent(sent):
+    return {authorization for _, authorization in sent}
+
+
+def publish_generation(root, fields):
+    version = 'b' * 32
+    root.chmod(0o700)
+    (root / 'generations' / version).mkdir(parents=True)
+    private.write(root / 'generations' / version / 'config.json', fields)
+    private.write(root / 'generations' / version / 'membership.json', {'version': version, 'book_ids': ['c' * 32]})
+    private.write(root / 'books.json', [{'id': 'c' * 32, 'title': 'Textbook', 'filename': 'book.pdf'}])
+    private.write(root / 'active.json', {'version': version})
+
+
+def test_a_rotated_embedding_key_reaches_a_built_textbook_and_no_key_is_copied_into_it(tmp_path, monkeypatch):
+    accepted = {"Bearer fake-embed-1"}
+    with embedding_server(accepted) as (url, sent):
+        settings = {'chat_url': url, 'embedding_url': url, 'chat_model': 'chat', 'embedding_model': 'embed',
+                    'dimensions': 4, 'chat_key': 'fake-chat-1', 'embedding_key': 'fake-embed-1'}
+        build_textbook(tmp_path, monkeypatch, settings)
+        for path in tmp_path.rglob('*'):
+            if path.is_file() and path.name != 'settings.json':
+                assert b'fake-embed-1' not in path.read_bytes() and b'fake-chat-1' not in path.read_bytes(), path
+
+        accepted.clear()
+        accepted.add("Bearer fake-embed-2")
+        assert cli(tmp_path, 'settings', {**settings, 'embedding_key': 'fake-embed-2'}).returncode == 0
+        sent.clear()
+        found = json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout)
+        assert found['retrieval']['status'] == 'ready' and found['results']
+        assert keys_sent(sent) == {"Bearer fake-embed-2"}
+
+        accepted.clear()
+        accepted.add(None)
+        assert cli(tmp_path, 'settings', {**settings, 'embedding_key': ''}).returncode == 0
+        sent.clear()
+        found = json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout)
+        assert found['retrieval']['status'] == 'ready' and found['results']
+        assert keys_sent(sent) == {None}
+
+
+TEXTBOOK_SETTINGS = {'chat_model': 'chat', 'embedding_model': 'embed', 'dimensions': 4}
+
+
+def resolve(change, url):
+    return {field: url.replace('/v1', '/v2') if value == 'other' else value for field, value in change.items()}
+
+
+@pytest.mark.parametrize('change', [{'embedding_model': 'other-embed'}, {'dimensions': 5}])
+def test_a_changed_embedding_model_leaves_the_published_textbooks_searchable(tmp_path, monkeypatch, change):
+    with embedding_server({None}) as (url, sent):
+        settings = {'chat_url': url, 'embedding_url': url, **TEXTBOOK_SETTINGS}
+        build_textbook(tmp_path, monkeypatch, settings)
+        assert cli(tmp_path, 'settings', {**settings, **change}).returncode == 0
+        found = json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout)
+        assert found['retrieval']['status'] == 'ready' and found['results']
+        assert [book['rebuild_required'] for book in json.loads(cli(tmp_path, 'status').stdout)['books']] == [True]
+
+
+def test_a_changed_embedding_endpoint_refuses_search_until_the_textbooks_are_built_again(tmp_path, monkeypatch):
+    with embedding_server({None}) as (url, sent):
+        settings = {'chat_url': url, 'embedding_url': url, **TEXTBOOK_SETTINGS}
+        build_textbook(tmp_path, monkeypatch, settings)
+        assert cli(tmp_path, 'settings', {**settings, 'embedding_url': url.replace('/v1', '/v2')}).returncode == 0
+        sent.clear()
+        assert json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout) == {'error': 'rebuild_required'}
+        assert sent == []
+        assert [book['rebuild_required'] for book in json.loads(cli(tmp_path, 'status').stdout)['books']] == [True]
+
+
+@pytest.mark.parametrize('change', [{'embedding_backup_url': ''}, {'embedding_backup_url': 'http://127.0.0.1:1/v3'},
+                                    {'embedding_backup_key': ''}])
+def test_a_backup_the_settings_no_longer_name_leaves_search_working(tmp_path, monkeypatch, change):
+    with embedding_server({'Bearer primary'}) as (url, sent):
+        settings = {'chat_url': url, 'embedding_url': url, 'embedding_backup_url': private.OPENROUTER,
+                    **TEXTBOOK_SETTINGS, 'embedding_key': 'primary', 'embedding_backup_key': 'backup'}
+        build_textbook(tmp_path, monkeypatch, settings)
+        assert cli(tmp_path, 'settings', {**settings, **change}).returncode == 0
+        found = json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout)
+        assert found['retrieval']['status'] == 'ready' and found['results']
+        assert [book['rebuild_required'] for book in json.loads(cli(tmp_path, 'status').stdout)['books']] == [False]
+
+
+def test_a_rotated_backup_key_never_reaches_the_endpoint_the_generation_names(tmp_path, monkeypatch):
+    down = []
+    with embedding_server({'Bearer primary', 'Bearer backup'}, down) as (url, sent):
+        settings = {'chat_url': url, 'embedding_url': url, 'embedding_backup_url': url.replace('/v1', '/v2'),
+                    **TEXTBOOK_SETTINGS, 'embedding_key': 'primary', 'embedding_backup_key': 'backup'}
+        build_textbook(tmp_path, monkeypatch, settings)
+        down.append('/v1')
+        sent.clear()
+        found = json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout)
+        assert found['retrieval']['status'] == 'ready' and ('/v2/embeddings', 'Bearer backup') in sent
+
+        assert cli(tmp_path, 'settings', {**settings, 'embedding_backup_url': url.replace('/v1', '/v3'),
+                                          'embedding_backup_key': 'rotated'}).returncode == 0
+        sent.clear()
+        unanswered = json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout)
+        assert unanswered['retrieval']['status'] == 'unavailable' and not unanswered['results']
+        assert {path for path, _ in sent} == {'/v1/embeddings'}
+
+
+def test_search_names_a_missing_openrouter_key_apart_from_a_rebuild(tmp_path):
+    fields = {'chat_url': private.OPENROUTER, 'embedding_url': private.OPENROUTER,
+              'chat_model': 'anthropic/claude-haiku-5.5', 'embedding_model': 'qwen/qwen3-embedding-4b',
+              'dimensions': 2560, 'embedding_backup_url': ''}
+    publish_generation(tmp_path, fields)
+    private.write(tmp_path / 'settings.json', {**fields, 'chat_key': 'k', 'embedding_key': ''})
+    assert json.loads(cli(tmp_path, 'search', {'query': 'pricing question', 'mode': 'naive'}).stdout) == {'error': 'key_missing'}
+
+
+def test_an_index_this_engine_can_no_longer_open_asks_for_a_rebuild(tmp_path, monkeypatch):
+    with embedding_server({None}) as (url, sent):
+        settings = {'chat_url': url, 'embedding_url': url, **TEXTBOOK_SETTINGS}
+        build_textbook(tmp_path, monkeypatch, settings)
+        version = json.loads((tmp_path / 'active.json').read_text())['version']
+        ready = tmp_path / 'generations' / version / 'index' / 'ready.json'
+        published = json.loads(ready.read_text())
+        published['config']['engine'] = 'an-older-engine'
+        ready.write_text(json.dumps(published))
+        sent.clear()
+        assert json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout) == {'error': 'rebuild_required'}
+        assert sent == []
+        assert [book['rebuild_required'] for book in json.loads(cli(tmp_path, 'status').stdout)['books']] == [True]
+
+
+@pytest.mark.parametrize('damage', ['[]', '{not json', '"text"'])
+def test_status_survives_a_damaged_generation_config(tmp_path, monkeypatch, damage):
+    with embedding_server({None}) as (url, _):
+        settings = {'chat_url': url, 'embedding_url': url, **TEXTBOOK_SETTINGS}
+        build_textbook(tmp_path, monkeypatch, settings)
+        version = json.loads((tmp_path / 'active.json').read_text())['version']
+        (tmp_path / 'generations' / version / 'config.json').write_text(damage)
+        report = cli(tmp_path, 'status')
+        assert report.returncode == 0
+        assert [(book['indexed'], book['rebuild_required']) for book in json.loads(report.stdout)['books']] == [(True, True)]
+        assert json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout) == {'error': 'rebuild_required'}
+
+
+def test_search_ignores_a_key_copy_an_older_generation_holds(tmp_path, monkeypatch):
+    with embedding_server({'Bearer current-embed'}) as (url, sent):
+        settings = {'chat_url': url, 'embedding_url': url, 'embedding_backup_url': url.replace('/v1', '/v2'),
+                    **TEXTBOOK_SETTINGS, 'embedding_key': 'current-embed', 'embedding_backup_key': 'current-backup'}
+        build_textbook(tmp_path, monkeypatch, settings)
+        generation = tmp_path / 'generations' / json.loads((tmp_path / 'active.json').read_text())['version']
+        files = {}
+        for kind in ('embedding', 'embedding_backup'):
+            revoked = generation / (kind + '.key')
+            revoked.write_text('revoked-copy')
+            files[kind + '_key_file'] = str(revoked)
+        config = generation / 'config.json'
+        private.write(config, {**json.loads(config.read_text()), **files})
+        sent.clear()
+        found = json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout)
+        assert found['retrieval']['status'] == 'ready' and found['results']
+        assert keys_sent(sent) == {'Bearer current-embed'}
+
+
+@pytest.mark.parametrize('change', [{'chat_model': 'other-chat'}, {'chat_url': 'other'}])
+def test_a_chat_setting_change_leaves_textbook_search_working(tmp_path, monkeypatch, change):
+    with embedding_server({None}) as (url, _):
+        settings = {'chat_url': 'http://127.0.0.1:1/v1', 'embedding_url': url, **TEXTBOOK_SETTINGS}
+        build_textbook(tmp_path, monkeypatch, settings)
+        assert cli(tmp_path, 'settings', {**settings, **resolve(change, url)}).returncode == 0
+        found = json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'mix'}).stdout)
+        assert found['retrieval']['status'] == 'ready' and found['results']
+
+
+def test_status_reports_which_textbooks_need_a_rebuild(tmp_path, monkeypatch):
+    with embedding_server({None}) as (url, _):
+        settings = {'chat_url': url, 'embedding_url': url, **TEXTBOOK_SETTINGS}
+        build_textbook(tmp_path, monkeypatch, settings)
+
+        def books():
+            return [(book['indexed'], book['rebuild_required']) for book in json.loads(cli(tmp_path, 'status').stdout)['books']]
+
+        assert books() == [(True, False)]
+        assert cli(tmp_path, 'settings', {**settings, 'chat_model': 'other-chat'}).returncode == 0
+        assert books() == [(True, False)]
+        assert cli(tmp_path, 'settings', {**settings, 'embedding_model': 'other-embed'}).returncode == 0
+        assert books() == [(True, True)]
+        assert cli(tmp_path, 'upload', {'filename': 'second.pdf', 'title': 'Unbuilt',
+                                        'content': base64.b64encode(synthetic_pdf('Unbuilt')).decode()}).returncode == 0
+        assert books() == [(True, True), (False, False)]

@@ -18,6 +18,11 @@ from company_context import context
 from company_context.mcp_http import authenticated_http_app
 
 SEARCH_TIMEOUT = 110
+WORKER_REFUSALS = {
+    'rebuild_required': 'The private textbook index no longer fits the current model settings, so ask the operator to build the textbooks again.',
+    'key_missing': 'The private textbook search needs the embedding endpoint API key, which the current model settings no longer hold.',
+    'not_ready': 'The private textbook index has not been built yet.',
+}
 
 
 def token_from_file(path):
@@ -50,7 +55,8 @@ async def search_worker(root, request):
     try:
         stdout, _ = await process.communicate(json.dumps(request).encode())
         if process.returncode:
-            raise ValueError('Search worker failed')
+            code = json.loads(stdout).get('error') if stdout.strip() else None
+            raise ToolError(WORKER_REFUSALS.get(code, 'Private textbook search failed'))
         return json.loads(stdout)
     finally:
         if process.returncode is None:
@@ -82,6 +88,8 @@ def create_app(root, token_file):
             return await asyncio.wait_for(run(), timeout=SEARCH_TIMEOUT)
         except TimeoutError:
             raise ToolError('Private textbook search timed out') from None
+        except ToolError:
+            raise
         except Exception:
             raise ToolError('Private textbook search failed') from None
 
