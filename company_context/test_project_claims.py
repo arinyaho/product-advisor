@@ -237,15 +237,18 @@ def test_a_rebuild_from_scratch_reuses_the_stored_claims(tmp_path, profile):
     assert (tmp_path / graph.CLAIM_STORE).stat().st_mode & 0o777 == 0o600
 
 
-def test_a_build_batch_that_does_not_read_claims_writes_no_claims_and_leaves_the_store(tmp_path, profile):
+def test_a_build_batch_that_does_not_read_claims_writes_no_claims_and_only_drops_the_sources_it_no_longer_holds(tmp_path, profile):
     models, sent = chat(JOINED)
     first, _ = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
-    store = (tmp_path / graph.CLAIM_STORE).read_bytes()
-    second, _ = build(tmp_path, "generation-2", [DOCUMENT], models, profile, previous=first, read_claims=False)
-    assert not (second / graph.CLAIMS).exists()
-    assert (tmp_path / graph.CLAIM_STORE).read_bytes() == store and len(sent["claims"]) == 2
+    store = tmp_path / graph.CLAIM_STORE
+    held = json.loads(store.read_text())
+    second, _ = build(tmp_path, "generation-2", [THREAD], models, profile, previous=first, read_claims=False)
+    assert not (second / graph.CLAIMS).exists() and len(sent["claims"]) == 2
+    assert json.loads(store.read_text()) == {"entries": {THREAD["source_id"]: held["entries"][THREAD["source_id"]]}, "failures": {}}
+    assert PERIOD not in store.read_text()
     third, _ = build(tmp_path, "generation-3", [DOCUMENT, THREAD], models, profile, previous=second)
-    assert len(sent["claims"]) == 2 and listed(third, models, profile) == listed(first, models, profile)
+    assert len(sent["claims"]) == 3
+    assert listed(third, models, profile)["projects"][0]["period"] == listed(first, models, profile)["projects"][0]["period"]
 
 
 def test_a_build_batch_that_does_not_read_claims_shows_no_quote_from_text_an_edit_removed(tmp_path, profile):
