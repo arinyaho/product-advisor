@@ -23,7 +23,7 @@ COLLECTED = "2026-11-27T00:00:00+00:00"
 
 
 def jira_row(identity="12"):
-    return issue_record(issue(identity), TENANT, CONNECTION, "ES2", COLLECTED)
+    return issue_record(issue(identity), TENANT, CONNECTION, "EX2", COLLECTED)
 
 
 def frozen(tmp_path, rows, name="jira.json"):
@@ -31,11 +31,11 @@ def frozen(tmp_path, rows, name="jira.json"):
     tmp_path.chmod(0o700)
     save_capture(path, {"records": rows, "collection": {
         "provider": "jira", "capture_schema": 1, "tenant": TENANT, "connection": CONNECTION,
-        "project": "ES2", "since": SINCE.isoformat(), "jira_timezone": "Asia/Seoul", "completed_at": COLLECTED,
+        "project": "EX2", "since": SINCE.isoformat(), "jira_timezone": "Asia/Seoul", "completed_at": COLLECTED,
         "discovered_issues": len(rows), "omitted_fields": list(OMITTED_FIELDS),
         "omissions": {"credential_pattern": 0, "source_size_limit": 0},
     }})
-    return {"tenant": TENANT, "project": "ES2", "connection": CONNECTION, "principal": READER,
+    return {"tenant": TENANT, "project": "EX2", "connection": CONNECTION, "principal": READER,
             "since": SINCE.isoformat(), "jira_timezone": "Asia/Seoul", "capture_file": str(path),
             "capture_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
@@ -63,8 +63,8 @@ def test_export_pins_bytes_reader_and_scope(tmp_path):
 
 @pytest.mark.parametrize("changes", [
     {"source_id": f"jira:{TENANT}:99"},
-    {"url": f"https://{TENANT}/browse/ES2-12?share=wrong"},
-    {"url": "https://different.atlassian.net/browse/ES2-12"},
+    {"url": f"https://{TENANT}/browse/EX2-12?share=wrong"},
+    {"url": "https://different.atlassian.net/browse/EX2-12"},
     {"source_type": "docs"},
 ])
 def test_corpus_rejects_false_managed_jira_identity(changes):
@@ -82,65 +82,65 @@ def test_issue_access_only_allows_exact_id_project_and_key(monkeypatch):
         requests.append(identity)
         if identity.isdigit() and int(identity) in (13, 14, 17):
             return httpx.Response({13: 403, 14: 404, 17: 503}[int(identity)])
-        project = "OTHER" if identity == "15" else "ES2"
-        key = f"{project}-{identity}" if identity != "16" else "ES2-99"
+        project = "OTHER" if identity == "15" else "EX2"
+        key = f"{project}-{identity}" if identity != "16" else "EX2-99"
         return httpx.Response(200, json={"id": identity, "key": key, "fields": {"project": {"key": project}}})
 
     with jira(monkeypatch, handler) as client:
-        receipt = access_receipt(TENANT, client, "ES2", CONNECTION, {str(i): f"ES2-{i}" for i in range(12, 18)})
+        receipt = access_receipt(TENANT, client, "EX2", CONNECTION, {str(i): f"EX2-{i}" for i in range(12, 18)})
     assert requests == ["12", "13", "14", "15", "16", "17"]
     assert receipt == {"visible": ["12"], "denied": ["13", "14", "15", "16"], "failure": "http_503"}
 
 
 def test_wrong_issue_id_cannot_pass_as_visible(monkeypatch):
     def handler(req):
-        return httpx.Response(200, json={"id": "99", "key": "ES2-12", "fields": {"project": {"key": "ES2"}}})
+        return httpx.Response(200, json={"id": "99", "key": "EX2-12", "fields": {"project": {"key": "EX2"}}})
     with jira(monkeypatch, handler) as client:
-        assert access_receipt(TENANT, client, "ES2", CONNECTION, {"12": "ES2-12"}) == {
+        assert access_receipt(TENANT, client, "EX2", CONNECTION, {"12": "EX2-12"}) == {
             "visible": [], "denied": [], "failure": "lookup",
         }
 
 
 def test_single_mien_child_has_no_parent_jira_credentials_and_rejects_extra_ids(monkeypatch):
     monkeypatch.setenv("ATLASSIAN_API_TOKEN", "previous-profile-token")
-    config = {"mien_executable": "/fixed/mien", "mien_profile": "cryptolab",
-              "tenant": TENANT, "project": "ES2", "connection": CONNECTION}
+    config = {"mien_executable": "/fixed/mien", "mien_profile": "example",
+              "tenant": TENANT, "project": "EX2", "connection": CONNECTION}
     calls = []
     response = {"visible": ["12"], "denied": ["13"], "failure": None}
     events = ['{"denied":"13"}']
 
     def run(argv, **kwargs):
         calls.append(argv)
-        assert argv[:4] == ["/fixed/mien", "exec", "cryptolab", "--"]
+        assert argv[:4] == ["/fixed/mien", "exec", "example", "--"]
         assert "previous-profile-token" not in argv and "ATLASSIAN_API_TOKEN" not in kwargs["env"]
-        assert json.loads(kwargs["input"]) == {"12": "ES2-12", "13": "ES2-13"}
+        assert json.loads(kwargs["input"]) == {"12": "EX2-12", "13": "EX2-13"}
         return SimpleNamespace(stdout="\n".join(events + [json.dumps(response)]) + "\n")
     monkeypatch.setattr(collect_jira.subprocess, "run", run)
-    assert mien_access(config, {"12": "ES2-12", "13": "ES2-13"}) == (["12"], ["13"], None)
+    assert mien_access(config, {"12": "EX2-12", "13": "EX2-13"}) == (["12"], ["13"], None)
     assert len(calls) == 1
     response["visible"] = ["99"]
-    assert mien_access(config, {"12": "ES2-12", "13": "ES2-13"}) == ([], ["13"], "worker")
+    assert mien_access(config, {"12": "EX2-12", "13": "EX2-13"}) == ([], ["13"], "worker")
     events.clear()
     with pytest.raises(RuntimeError, match="did not return a valid receipt"):
-        mien_access(config, {"12": "ES2-12", "13": "ES2-13"})
+        mien_access(config, {"12": "EX2-12", "13": "EX2-13"})
 
 
 def test_mien_child_timeout_preserves_confirmed_denials_only(monkeypatch):
-    config = {"mien_executable": "/fixed/mien", "mien_profile": "cryptolab",
-              "tenant": TENANT, "project": "ES2", "connection": CONNECTION}
+    config = {"mien_executable": "/fixed/mien", "mien_profile": "example",
+              "tenant": TENANT, "project": "EX2", "connection": CONNECTION}
     def run(argv, **kwargs):
         raise subprocess.TimeoutExpired(
             argv, 180, output=b'{"denied":"12"}\n{"denied":"13"}',
         )
     monkeypatch.setattr(collect_jira.subprocess, "run", run)
-    assert mien_access(config, {"12": "ES2-12", "13": "ES2-13"}) == ([], ["12"], "worker")
+    assert mien_access(config, {"12": "EX2-12", "13": "EX2-13"}) == ([], ["12"], "worker")
 
 
 def test_mien_missing_final_receipt_preserves_confirmed_denials(monkeypatch):
-    config = {"mien_executable": "/fixed/mien", "mien_profile": "cryptolab",
-              "tenant": TENANT, "project": "ES2", "connection": CONNECTION}
+    config = {"mien_executable": "/fixed/mien", "mien_profile": "example",
+              "tenant": TENANT, "project": "EX2", "connection": CONNECTION}
     monkeypatch.setattr(collect_jira.subprocess, "run", lambda *_, **kw: SimpleNamespace(stdout='{"denied":"12"}\n'))
-    assert mien_access(config, {"12": "ES2-12", "13": "ES2-13"}) == ([], ["12"], "worker")
+    assert mien_access(config, {"12": "EX2-12", "13": "EX2-13"}) == ([], ["12"], "worker")
 
 
 def test_jira_revocation_persists_without_refreshing_stale_acl_after_unknown_error(tmp_path, monkeypatch):
@@ -151,7 +151,7 @@ def test_jira_revocation_persists_without_refreshing_stale_acl_after_unknown_err
         "jira": {"connection": CONNECTION, "checked_at": COLLECTED, "resource_ids": ["12", "13"]},
     }})
     def access(_, issues):
-        assert issues == {"12": "ES2-12", "13": "ES2-13"}
+        assert issues == {"12": "EX2-12", "13": "EX2-13"}
         return [], ["12"], "http_503"
     monkeypatch.setattr(document_sources, "mien_access", access)
     with pytest.raises(RuntimeError, match="http_503"):
@@ -169,7 +169,7 @@ def test_jira_publishes_by_existing_mcp_path_and_refuses_replacement(tmp_path, m
     notion = doc()
     drive = doc("drive", "f1")
     slack = record("slack")
-    static_jira = record("static-jira", source_type="jira", url=f"https://{TENANT}/browse/ES2-9")
+    static_jira = record("static-jira", source_type="jira", url=f"https://{TENANT}/browse/EX2-9")
     original = {"principal": READER, "records": [notion, drive, slack, static_jira]}
     old_dir = tmp_path / "old"
     old_dir.mkdir()
@@ -217,7 +217,7 @@ def test_jira_publishes_by_existing_mcp_path_and_refuses_replacement(tmp_path, m
 def test_static_jira_alias_overlap_does_not_publish_or_remove_legacy_record(tmp_path, monkeypatch):
     settings, model_calls = setup_publication(tmp_path, monkeypatch)
     settings["providers"] = {"jira": frozen(tmp_path, [jira_row()])}
-    static_jira = record("static-jira", source_type="jira", url=f"https://{TENANT}/browse/ES2-12?legacy=yes")
+    static_jira = record("static-jira", source_type="jira", url=f"https://{TENANT}/browse/EX2-12?legacy=yes")
     old = {"principal": READER, "records": [static_jira]}
     old_dir = tmp_path / "old"
     old_dir.mkdir()

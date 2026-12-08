@@ -10,7 +10,7 @@ from company_context.context import Corpus, build, digest
 from company_context.test_context import record
 from company_context.test_native import SyntheticModels
 
-PEOPLE = {"U1": {"name": "김민수", "aliases": ["minsu"]}, "U2": {"name": "박지은", "aliases": ["jieun", "지은"]}}
+PEOPLE = {"U1": {"name": "김민수", "aliases": ["minsu"]}, "U2": {"name": "홍길동", "aliases": ["gildong", "길동"]}}
 
 
 def spans(*authors):
@@ -60,7 +60,7 @@ def test_business_records_and_spans_must_name_their_author_by_person_id():
 
 def test_headers_carry_only_the_real_name_and_aliases_stay_out_of_identity():
     value = business([slack(), document()])
-    renamed = business([slack(), document()], {**PEOPLE, "U2": {"name": "박지은", "aliases": ["새 별명"]}, "U3": {"name": "새 사람", "aliases": []}})
+    renamed = business([slack(), document()], {**PEOPLE, "U2": {"name": "홍길동", "aliases": ["새 별명"]}, "U3": {"name": "새 사람", "aliases": []}})
     assert value.document_ids == renamed.document_ids
     assert value.native_chunks.keys() == renamed.native_chunks.keys()
     chunk = next(c for c in value.chunks.values() if c["source_id"] == "meeting-1")
@@ -68,8 +68,8 @@ def test_headers_carry_only_the_real_name_and_aliases_stay_out_of_identity():
     assert "김민수" in header and "외부 손님" in header
     assert "U1" not in header and "minsu" not in header and "person_id" not in header
     assert [m["author"] for m in chunk["messages"]] == ["김민수", "외부 손님", None]
-    assert all(c["author"] == "박지은" for c in value.chunks.values() if c["source_id"] == "drive:doc")
-    real_name_changed = business([slack(), document()], {**PEOPLE, "U2": {"name": "박지은B", "aliases": []}})
+    assert all(c["author"] == "홍길동" for c in value.chunks.values() if c["source_id"] == "drive:doc")
+    real_name_changed = business([slack(), document()], {**PEOPLE, "U2": {"name": "홍길동B", "aliases": []}})
     assert real_name_changed.document_ids["drive:doc"] != value.document_ids["drive:doc"]
     assert real_name_changed.document_ids["meeting-1"] != value.document_ids["meeting-1"]
     unrelated = business([document()], {**PEOPLE, "U1": {"name": "김민수B", "aliases": []}})
@@ -86,15 +86,15 @@ def test_directory_mentions_render_as_real_names_for_the_models_and_keywords_whi
     value = business([row])
     chunk = next(iter(value.chunks.values()))
     body = value.render(chunk).split("\n\n", 1)[1]
-    assert "@박지은 검토" in body and "<@U9> @김민수" in body and "<@U2>" not in body
+    assert "@홍길동 검토" in body and "<@U9> @김민수" in body and "<@U2>" not in body
     assert "<@U2>" in chunk["text"] and value.read(chunk["chunk_id"])["text"] == chunk["text"]
     keywords.write(value, tmp_path / "keywords.sqlite")
     with sqlite3.connect(tmp_path / "keywords.sqlite") as db:
-        assert "@박지은" in db.execute("SELECT text FROM chunks").fetchone()[0]
+        assert "@홍길동" in db.execute("SELECT text FROM chunks").fetchone()[0]
 
 
 def test_only_referenced_directory_entries_are_kept_and_stored(tmp_path):
-    people = {**PEOPLE, "U3": {"name": "이서연", "aliases": []}}
+    people = {**PEOPLE, "U3": {"name": "김철수", "aliases": []}}
     value = business([slack()], people)
     assert value.people.keys() == value.snapshot["people"].keys() == {"U1", "U2"}
     assert value.version == digest(value.snapshot) == business([slack()]).version
@@ -103,8 +103,8 @@ def test_only_referenced_directory_entries_are_kept_and_stored(tmp_path):
 
 
 def test_directory_names_are_nfc_and_aliases_too_short_or_naming_another_person_are_dropped():
-    people = {"U1": {"name": unicodedata.normalize("NFD", "김민수"), "aliases": ["m", "박지은", "minsu", unicodedata.normalize("NFD", "민수")]},
-              "U2": {"name": "박지은", "aliases": []}}
+    people = {"U1": {"name": unicodedata.normalize("NFD", "김민수"), "aliases": ["m", "홍길동", "minsu", unicodedata.normalize("NFD", "민수")]},
+              "U2": {"name": "홍길동", "aliases": []}}
     value = business([document(person_id="U1"), document(source_id="drive:2", url="https://drive.google.com/file/d/2/view")], people)
     assert value.people["U1"] == {"name": "김민수", "aliases": ["minsu", "민수"]}
     assert next(iter(value.chunks.values()))["author"] == "김민수"
@@ -116,11 +116,11 @@ def test_chunk_people_hold_span_authors_document_authors_and_slack_mentions():
     assert value.chunk_people[slack_chunk] == [
         {"person_id": "U1", "name": "김민수", "role": "author"},
         {"person_id": None, "name": "외부 손님", "role": "author"},
-        {"person_id": "U2", "name": "박지은", "role": "mentioned"},
+        {"person_id": "U2", "name": "홍길동", "role": "mentioned"},
     ]
     documents = [key for key, c in value.chunks.items() if c["source_id"] == "drive:doc"]
     assert len(documents) == 3
-    assert all(value.chunk_people[key] == [{"person_id": "U2", "name": "박지은", "role": "author"}] for key in documents)
+    assert all(value.chunk_people[key] == [{"person_id": "U2", "name": "홍길동", "role": "author"}] for key in documents)
 
 
 def test_snapshots_without_a_profile_keep_the_author_name_shape_and_identity():
@@ -142,7 +142,7 @@ def test_a_business_build_sends_the_ontology_examples_and_the_authors_real_name(
     asyncio.run(build(value.snapshot, tmp_path / "generation", Capturing()))
     system, user = prompts[0]
     assert "유형:발주" in system and "한빛정보진흥원" in system and "<Input Text>" in system
-    assert "박지은" in user and "U2" not in user and "jieun" not in user
+    assert "홍길동" in user and "U2" not in user and "gildong" not in user
 
 
 def test_a_thread_roots_mentions_render_in_the_metadata_a_later_chunk_carries():
@@ -153,5 +153,5 @@ def test_a_thread_roots_mentions_render_in_the_metadata_a_later_chunk_carries():
     later = [chunk for chunk in value.chunks.values() if "root_context" in chunk]
     assert later and "<@U2>" in later[0]["root_context"]["text"]
     header = value.render(later[0]).split("\n\n", 1)[0]
-    assert "@박지은 확인" in header and "<@U2>" not in header
+    assert "@홍길동 확인" in header and "<@U2>" not in header
     assert "<@U2>" in value.read(later[0]["chunk_id"])["root_context"]["text"]

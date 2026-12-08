@@ -101,7 +101,7 @@ def test_an_upload_with_a_mismatched_identity_is_rejected(changes):
         graph.snapshot({"revision": "a" * 64, "records": [upload_document() | changes]}, workspace_sources=True)
 
 
-@pytest.mark.parametrize("origin", ("https://192.168.50.10:8443", "https://[::1]:8443", "https://[2001:db8::1]", "https://bizmap.example.test"))
+@pytest.mark.parametrize("origin", ("https://192.168.0.10:8443", "https://[::1]:8443", "https://[2001:db8::1]", "https://bizmap.example.test"))
 def test_an_upload_from_an_ip_or_host_name_origin_is_approved(origin):
     row = upload_document() | {"url": f"{origin}/sources/uploads/{UPLOAD_ID}"}
     assert graph.snapshot({"revision": "a" * 64, "records": [row]}, workspace_sources=True)["principal"] == graph.WORKSPACE_PRINCIPAL
@@ -362,7 +362,7 @@ def test_batch_builds_changed_records_before_newer_new_ones_and_withdraws_later_
 
 def test_a_changed_real_name_counts_toward_the_batch_and_is_not_retained(tmp_path, profile, monkeypatch):
     monkeypatch.setattr(graph, "BATCH_SIZE", 1)
-    people = {"U1": {"name": "김민수", "aliases": []}, "U2": {"name": "박지은", "aliases": []}}
+    people = {"U1": {"name": "김민수", "aliases": []}, "U2": {"name": "홍길동", "aliases": []}}
     authored = {**message(1, "2026-01-03T00:00:00+00:00"), "person_id": "U1"}
     mentioning = message(2, "2026-01-02T00:00:00+00:00", text="<@U1> 확인 부탁해요")
     other = {**message(3, "2026-01-01T00:00:00+00:00"), "person_id": "U2"}

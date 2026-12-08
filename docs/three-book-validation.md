@@ -53,7 +53,7 @@ Source identities, original filenames, author/edition evidence and original hash
 
 ## Deployment and actual MCP status
 
-- Existing endpoint: https://prd.damcocu.synology.me/mcp. Verification uses the existing Codex URL and credential through an actual MCP ClientSession, with no substitute key.
+- Existing endpoint: https://advisor.example.com/mcp. Verification uses the existing Codex URL and credential through an actual MCP ClientSession, with no substitute key.
 - First candidate three-books-b7c503380791bafe built image sha256:d52931b97bcc41a9121eab734a734346b1e5dbbdb4e9d04fa12394c471ff4ea1. Live book listing, each book's TOC/read/continuation, legacy MI 27, and three filtered searches passed; all-pilot-ko/mix then failed its expected-source check. No acceptance file was issued. The failed response IDs were not retained before the assertion, so the precise original cause is unverified. The verifier now records attempts before assertions.
 - Automatic rollback restored /volume1/docker/product-advisor/backups/three-books-b7c503380791bafe-20261122T211201Z. The old MCP tools and legacy section 27 were independently checked afterward; data/rollback-confirmation.json retains that evidence.
 - Deployed release: three-books-12acf0596c563f6f. The NAS hash-verified all 43 staged files and later verified all ten installed runtime files against that inventory. Runtime code commit: 6d1c57a. Built image: sha256:9e2ca02a63303b63666f7b99d09e1f02b489d20aa293f41ac1a0c91083e900d1. The active pointer identifies this release.
@@ -69,7 +69,7 @@ Source identities, original filenames, author/edition evidence and original hash
 Rollback after activation:
 
 ```sh
-ssh -t damcocu 'cd /volume1/docker/product-advisor && bash staging/three-books-12acf0596c563f6f/library-host.sh rollback three-books-12acf0596c563f6f'
+ssh -t advisor-host 'cd /volume1/docker/product-advisor && bash staging/three-books-12acf0596c563f6f/library-host.sh rollback three-books-12acf0596c563f6f'
 ```
 
 ## Deferred and unverified
