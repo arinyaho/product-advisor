@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 from io import StringIO
 import json
 import os
@@ -278,7 +279,7 @@ def answered(content, finish="stop"):
     return httpx.Response(200, json={"choices": [{"finish_reason": finish, "message": {"content": content}}]})
 
 
-def served(tmp_path, monkeypatch, capsys, claim):
+def served(tmp_path, monkeypatch, capsys, claim, parallelism=1):
     settings = tmp_path / "settings"
     settings.mkdir(mode=0o700)
     graph.private_textbooks.write(settings / "settings.json", {**SETTINGS, "chat_key": KEY, "embedding_key": KEY})
@@ -294,6 +295,8 @@ def served(tmp_path, monkeypatch, capsys, claim):
             rows = [f"entity<|#|>{name}<|#|>Project<|#|>{name}은 사업이다." for name in (FORMAL, SHORT) if name in prompt]
             response = (claim(prompt, system) if system.startswith(claims.PROMPT)
                         else answered("\n".join(rows + ["<|COMPLETE|>"])))
+            if inspect.isawaitable(response):
+                response = await response
         response.request = httpx.Request("POST", url)
         return response
 
@@ -303,8 +306,8 @@ def served(tmp_path, monkeypatch, capsys, claim):
 
     def run(command, name, request):
         monkeypatch.setattr(sys, "stdin", StringIO(json.dumps(request, ensure_ascii=False)))
-        args = SimpleNamespace(root=str(tmp_path / "generations" / name), model_settings_root=str(settings), parallelism=1,
-                               workspace_sources=True, command=command)
+        args = SimpleNamespace(root=str(tmp_path / "generations" / name), model_settings_root=str(settings),
+                               parallelism=parallelism, workspace_sources=True, command=command)
         with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
             graph.cli(args)
         return capsys.readouterr().out
@@ -404,6 +407,30 @@ def test_progress_counts_claim_calls_after_ready_and_between_sources(tmp_path, m
     run("build-batch", "generation-1", {"revision": "a" * 64, "records": [DOCUMENT, THREAD]})
     [(ready, after_first)] = between
     assert ready < after_first < model_calls(index / "progress.json")
+
+
+def test_progress_rises_with_each_answered_claim_call_at_parallelism_2(tmp_path, monkeypatch, capsys):
+    index, seen, started, sleep = tmp_path / "generations" / "generation-1" / "index", {}, [], asyncio.sleep
+
+    def reported():
+        return (index / "progress.json").exists() and model_calls(index / "progress.json") > model_calls(index / "ready.json")
+
+    async def claim(prompt, system):
+        started.append(prompt)
+        # The document's call stays in flight until the thread's starts; the thread's answers once the document's is reported.
+        for _ in range(2000):
+            if (reported() if THREAD["text"] in prompt else len(started) == 2):
+                break
+            await sleep(.005)
+        if THREAD["text"] in prompt:
+            seen["ready"], seen["after_first"] = model_calls(index / "ready.json"), model_calls(index / "progress.json")
+        return answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim, parallelism=2)
+    assert json.loads(run("build-batch", "generation-1", {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}))[
+        "claims_remaining"] == 0
+    seen["after_stage"] = model_calls(index / "progress.json")
+    assert seen["ready"] < seen["after_first"] < seen["after_stage"], seen
 
 
 class Stopped(BaseException):
