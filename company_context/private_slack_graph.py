@@ -61,20 +61,9 @@ class FailureDiagnostics:
             self.failure_code = "local_extraction_failed"
 
 
-class KeyedModels(private_textbooks.TextbookModels):
-    def model_headers(self, kind):
-        key = self.config.get(kind + "_key")
-        return {"Authorization": "Bearer " + key} if key else {}
-
-
-class ConfiguredModels(FailureDiagnostics, KeyedModels):
+class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
     def __init__(self, config, **kwargs):
         super().__init__(config, **kwargs)
-        if self.embedding_backup:
-            backup = {key: value for key, value in config.items() if key != "embedding_backup_url"}
-            backup.update(embedding_url=self.embedding_backup.config["embedding_url"],
-                          embedding_key=config.get("embedding_backup_key"))
-            self.embedding_backup = KeyedModels(backup, spend=self.spend)
         self.cooldown_until = 0.0
         self.model_failed = asyncio.Event()
 
@@ -184,7 +173,7 @@ def profile_id(fields):
     return context.digest({"models": fields, "index": index})
 
 
-SEARCH_ROLES = ("embedding", "embedding_backup")
+SEARCH_ROLES = private_textbooks.SEARCH_ROLES
 ANSWER_ROLES = ("chat",) + SEARCH_ROLES
 
 

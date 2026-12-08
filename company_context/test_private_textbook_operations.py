@@ -127,7 +127,7 @@ def test_publication_tries_a_representative_passage(tmp_path, monkeypatch, first
     asyncio.run(run())
 
 
-def test_interrupted_build_removes_candidate_credentials(tmp_path):
+def test_interrupted_build_removes_its_candidate(tmp_path):
     configure_catalog(tmp_path)
     private.write(tmp_path / 'active.json', {'version': 'a' * 32})
     ready = tmp_path / 'build-started'

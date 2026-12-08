@@ -40,8 +40,11 @@ EPUB_MIMETYPE = b"application/epub+zip"
 EPUB_EXTRACT_LIMIT = 80 * 1024 * 1024
 OPENROUTER = "https://openrouter.ai/api/v1"
 MODEL_ROLES = ("chat", "embedding", "embedding_backup")
+SEARCH_ROLES = ("embedding", "embedding_backup")
+REBUILD_FIELDS = ("embedding_url", "embedding_model", "dimensions")
 COMMANDS = ("status", "settings", "upload", "edit-book", "build", "search", "test-connection")
 DEFAULT = {"chat_url": "", "embedding_url": "", "chat_model": "", "embedding_model": "", "dimensions": 0}
+MODEL_FIELDS = (*DEFAULT, "embedding_backup_url")
 OPENROUTER_DEFAULT = {
     "chat_url": OPENROUTER, "embedding_url": OPENROUTER,
     "chat_model": "anthropic/claude-haiku-5.5",
@@ -111,6 +114,58 @@ def active_membership(root, version):
         return None
 
 
+class RebuildRequired(ValueError):
+    pass
+
+
+class SearchKeyMissing(ValueError):
+    pass
+
+
+def generation_fields(generation):
+    try:
+        built = read(generation / "config.json", None)
+    except (OSError, ValueError):
+        return None
+    return built if isinstance(built, dict) else None
+
+
+def openable(generation, models):
+    try:
+        ready = read(generation / "index" / "ready.json", None)
+    except (OSError, ValueError):
+        return False
+    return isinstance(ready, dict) and ready.get("config") == context.index_config(models)
+
+
+def rebuild_required(settings, generation):
+    built = generation_fields(generation)
+    if built is None or any(settings.get(field, "") != built.get(field) for field in REBUILD_FIELDS):
+        return True
+    try:
+        models = TextbookModels({field: built.get(field) for field in MODEL_FIELDS})
+    except ValueError:
+        return True
+    return not openable(generation, models)
+
+
+def search_config(settings, built):
+    if built is None or not built.get("embedding_url"):
+        raise RebuildRequired("The textbook generation records no embedding endpoint")
+    if settings.get("embedding_url", "") != built["embedding_url"]:
+        raise RebuildRequired("The embedding endpoint differs from the one the textbooks were built with")
+    config = {field: built.get(field) for field in MODEL_FIELDS}
+    config["embedding_key"] = (settings.get("embedding_key") or "").strip()
+    if context.is_openrouter(built["embedding_url"]) and not config["embedding_key"]:
+        raise SearchKeyMissing("The embedding endpoint needs an OpenRouter key the settings no longer hold")
+    backup, backup_key = config.get("embedding_backup_url") or "", (settings.get("embedding_backup_key") or "").strip()
+    if backup != (settings.get("embedding_backup_url") or "") or (context.is_openrouter(backup) and not backup_key):
+        config["embedding_backup_url"] = ""
+    else:
+        config["embedding_backup_key"] = backup_key
+    return model_config(config, ())
+
+
 def status(root):
     settings = read(root / 'settings.json', defaults())
     public = {k: settings.get(k, DEFAULT[k]) for k in DEFAULT}
@@ -119,9 +174,11 @@ def status(root):
     public.update({kind + "_key_set": bool(settings.get(kind + "_key")) for kind in MODEL_ROLES})
     version = read(root / "active.json", {}).get("version")
     membership = active_membership(root, version) if version is not None else set()
+    stale = bool(membership) and rebuild_required(settings, root / "generations" / version)
     internal = {"index_records", "index_characters", "epub_index_version", "epub_package_validated"}
     books = [{**{key: value for key, value in book.items() if key not in internal},
-              "indexed": book.get("id") in membership if membership is not None else None}
+              "indexed": book.get("id") in membership if membership is not None else None,
+              "rebuild_required": stale and book.get("id") in membership}
              for book in read(root / "books.json", [])]
     return {
         "books": books, "settings": public,
@@ -129,7 +186,7 @@ def status(root):
     }
 
 
-def model_config(settings, directory):
+def model_config(settings, used=MODEL_ROLES):
     config = {k: settings[k] for k in DEFAULT}
     config["embedding_backup_url"] = settings.get("embedding_backup_url", "")
     if config["embedding_backup_url"] == config["embedding_url"]:
@@ -142,14 +199,11 @@ def model_config(settings, directory):
         key = settings.get(kind + "_key")
         key = key.strip() if isinstance(key, str) else key
         if context.is_openrouter(base):
-            if not key:
+            if kind in used and not key:
                 raise ValueError("Set the OpenRouter key for each selected OpenRouter endpoint")
             config["external_provider"] = "openrouter"
         if key:
-            path = directory / (kind + '.key')
-            path.write_text(key)
-            os.chmod(path, 0o600)
-            config[kind + '_key_file'] = str(path)
+            config[kind + "_key"] = key
     return config
 
 
@@ -210,10 +264,12 @@ class TextbookModels(context.Models):
         if backup := config.get("embedding_backup_url"):
             backup_config = {**config, "embedding_url": allowed(backup)}
             backup_config.pop("embedding_backup_url")
-            backup_config.pop("embedding_key_file", None)
-            if key_file := config.get("embedding_backup_key_file"):
-                backup_config["embedding_key_file"] = key_file
+            backup_config["embedding_key"] = config.get("embedding_backup_key")
             self.embedding_backup = TextbookModels(backup_config, spend=self.spend)
+
+    def model_headers(self, kind):
+        key = self.config.get(kind + "_key")
+        return {"Authorization": "Bearer " + key} if key else {}
 
     async def request(self, kind, endpoint, payload):
         base = allowed(self.config[kind + "_url"])
@@ -239,15 +295,6 @@ class TextbookModels(context.Models):
 
 class ConnectionKeyRequired(ValueError):
     pass
-
-
-class ConnectionTestModels(TextbookModels):
-    def __init__(self, config, key):
-        super().__init__(config, max_calls=1)
-        self.key = key.strip()
-
-    def model_headers(self, kind):
-        return {"Authorization": "Bearer " + self.key} if self.key else {}
 
 
 async def test_connection(root, request):
@@ -277,7 +324,7 @@ async def test_connection(root, request):
     if context.is_openrouter(base):
         config["external_provider"] = "openrouter"
 
-    models = ConnectionTestModels(config, key)
+    models = TextbookModels({**config, kind + "_key": key.strip()}, max_calls=1)
     if kind == "chat":
         await asyncio.wait_for(models.request("chat", "/chat/completions", {
             "model": model,
@@ -612,7 +659,7 @@ async def build(root):
     generation.mkdir(mode=0o700)
     publishing = False
     try:
-        config = model_config(settings, generation)
+        config = model_config(settings)
         budget = build_budget(config)
         models = TextbookModels(config, max_calls=100000, budget=budget, ingestion=True)
         await context.build(snapshot, generation / 'index', models)
@@ -621,9 +668,7 @@ async def build(root):
             await verify_textbook_retrieval(corpus, rag, snapshot["records"])
         finally:
             await context.close_engine(rag)
-        if key_file := config.pop("chat_key_file", None):
-            Path(key_file).unlink()
-        write(generation / 'config.json', config)
+        write(generation / 'config.json', {field: config[field] for field in MODEL_FIELDS})
         write(generation / 'membership.json', {'version': version, 'book_ids': membership_from_snapshot(snapshot)})
         publishing = True
         write(root / 'active.json', {'version': version})
@@ -640,11 +685,12 @@ async def search(root, request):
     if not isinstance(version, str) or len(version) != 32 or any(c not in '0123456789abcdef' for c in version):
         return {'retrieval': {'status': 'not_configured'}, 'results': []}
     generation = root / 'generations' / version
-    config = read(generation / 'config.json', {})
-    for field in ('chat_url', 'embedding_url'):
-        allowed(config[field])
+    settings = read(root / 'settings.json', defaults())
+    models = TextbookModels(search_config(settings, generation_fields(generation)))
+    if not openable(generation, models):
+        raise RebuildRequired("This engine can no longer open the published textbook index")
     titles = {book['id']: book['title'] for book in read(root / 'books.json', [])}
-    corpus, rag = await context.open_index(generation / 'index', TextbookModels(config))
+    corpus, rag = await context.open_index(generation / 'index', models)
     try:
         result = await context.search(corpus, rag, request.get('query', ''), request.get('mode', 'mix'), request.get('k', 5))
         return {
@@ -843,7 +889,10 @@ if __name__ == '__main__':
             else:
                 code = "connection_failed"
         elif command in ('build', 'search') and isinstance(error, ValueError):
-            code = 'invalid_query' if isinstance(error, context.InvalidQuery) else 'not_ready'
+            code = ('invalid_query' if isinstance(error, context.InvalidQuery)
+                    else 'rebuild_required' if isinstance(error, RebuildRequired)
+                    else 'key_missing' if isinstance(error, SearchKeyMissing)
+                    else 'not_ready')
         elif command == 'build':
             code = 'model_or_index_failed'
         else:
