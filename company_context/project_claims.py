@@ -27,10 +27,12 @@ YEAR_MONTH = re.compile(r"(?<![0-9])([0-9]{4})\s*(?:[./-]\s*([0-9]{1,2})(?![0-9]
 # A year of four digits, or of two for 2000 onwards as in 27.6.30, then its month and day, not inside a section number such
 # as 1.10.1.1.
 DATE = re.compile(r"(?<![0-9])(?<![0-9]\.)([0-9]{4}|[0-9]{2})\s*(?:[./-]\s*([0-9]{1,2})\s*[./-]\s*([0-9]{1,2})|년\s*([0-9]{1,2})\s*월\s*([0-9]{1,2})\s*일)(?![0-9]|\.[0-9])")
-SECTION = re.compile(r"\s*[절항조장]")  # What follows a section number, so that 10.1.1절 is no date of a two-digit year.
+# The end of a word written as one token, with at most one particle after it: 절을, but not 조사 or 차기.
+WORD_END = r"(?:을|를|은|는|이|가|의|에서|에|으로|로|과|와|도|만|부터|까지)?(?!\w)"
+SECTION = re.compile(r"\s*[절항조장]" + WORD_END)  # A section number such as 10.1.1절 is no date; 27.6.30 조사 is one.
 YEARLESS = re.compile(r"(?<![0-9/])([0-9]{1,2})\s*(?:월\s*([0-9]{1,2})\s*일|/\s*([0-9]{1,2})(?![0-9/]))")
 # The 연차 a quote states: N차년도, N차연도 or N년차, or a calendar year followed by its 연차 in parentheses, as 2027(2차).
-ORDINAL = re.compile(r"(?<![0-9])([0-9]{1,2})\s*(?:차\s*[연년]도|년\s*차)|(?<![0-9])[0-9]{4}\s*년?\s*\(\s*([0-9]{1,2})\s*차")
+ORDINAL = re.compile(r"(?<![0-9])([0-9]{1,2})\s*(?:차\s*[연년]도|년차|년\s+차" + WORD_END + r")|(?<![0-9])[0-9]{4}\s*년?\s*\(\s*([0-9]{1,2})\s*차")
 NUMERAL = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
 NUMBER = re.compile(rf"(?<![0-9.]){NUMERAL}(?![0-9])")
 UNITED = rf"{NUMERAL}\s*(?:[십백천]\s*[만억조]?|[만억조])"  # A number followed by its units.

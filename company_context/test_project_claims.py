@@ -964,7 +964,12 @@ def test_a_total_budget_is_kept_only_when_the_quote_writes_it_in_원_or_with_its
     (YEAR_ROWS[2], 7, False),
     ("2027년(2차)\t500,000", 2, True),
     ("2027년\t500,000", 2, False),
-), ids=("N차년도", "a year the row does not state", "a calendar year with its 연차", "a calendar year alone"))
+    ("2년 차\t500,000", 2, True),
+    ("2년 차에 500,000원", 2, True),
+    ("26년 차기 사업 예산\t500,000", 26, False),
+    ("26년\t500,000", 26, False),
+), ids=("N차년도", "a year the row does not state", "a calendar year with its 연차", "a calendar year alone",
+        "N년 차 spaced", "N년 차 before a particle", "a two-digit year before 차기", "a two-digit year alone"))
 def test_a_years_budget_is_kept_only_when_its_quote_states_the_연차(tmp_path, profile, row, year, kept):
     document = DOCUMENT | {"text": f"{NAMED}\n{row}"}
     value = {"year": year, "start": None, "end": None, "amount": 500_000}
@@ -1199,8 +1204,12 @@ def test_a_deadline_without_a_year_takes_the_date_of_the_message_that_writes_it(
     ("중간보고서는 3.2 항목 10.1.1 절을 따른다", "2010-01-01", False),
     ("중간보고서는 1.10.1.1 을 따른다", "2010-01-01", False),
     ("중간보고서는 10.1.1.2 를 따른다", "2010-01-01", False),
+    ("중간보고서 27.6.30 조사 결과 제출", "2027-06-30", True),
+    ("중간보고서 27.6.30 장비 납품 완료", "2027-06-30", True),
+    ("중간보고서는 10.1.1절, 3.2항을 따른다", "2010-01-01", False),
 ), ids=("two digits of the year", "four digits of the year", "no year", "a section number before 절",
-        "the last segments of a section number", "the first segments of a section number"))
+        "the last segments of a section number", "the first segments of a section number",
+        "a date before a word starting with 조", "a date before a word starting with 장", "a section number before 절,"))
 def test_a_documents_deadline_needs_a_year_which_two_digits_can_write(tmp_path, profile, quote, date, kept):
     document = DOCUMENT | {"text": f"{NAMED} {quote}", "occurred_at": "2027-05-10T09:00:00+09:00"}
     models, _ = chat(stating((FORMAL, "deadline", {"date": date, "what": "중간보고서"}, quote)))
