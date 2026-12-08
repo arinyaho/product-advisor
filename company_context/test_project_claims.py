@@ -271,47 +271,59 @@ KEY = "synthetic-api-key"
 UNQUOTED = ("내부 단가", "회의 자료")  # DOCUMENT's text outside its quotes, and THREAD's text
 
 
-def test_a_failed_claim_call_publishes_the_batch_and_neither_replies_nor_the_log_hold_a_key_or_unquoted_text(
-        tmp_path, monkeypatch, capsys):
+def answered(content, finish="stop"):
+    return httpx.Response(200, json={"choices": [{"finish_reason": finish, "message": {"content": content}}]})
+
+
+def served(tmp_path, monkeypatch, capsys, claim):
+    """A runner of the command line over a fake HTTP model whose extraction finds FORMAL and SHORT as the text holds
+    them and whose claim calls get `claim(prompt, system)`."""
     settings = tmp_path / "settings"
     settings.mkdir(mode=0o700)
     graph.private_textbooks.write(settings / "settings.json", {**SETTINGS, "chat_key": KEY, "embedding_key": KEY})
-    asked, failing = [], [True]
 
     async def post(url, json, headers):
-        request = httpx.Request("POST", url)
         if url.endswith("/embeddings"):
             vectors = [[1.0] + [0.1] * (SETTINGS["dimensions"] - 1) for _ in json["input"]]
-            return httpx.Response(200, request=request,
-                                  json={"data": [{"index": number, "embedding": vector} for number, vector in enumerate(vectors)]})
-        system = next((message["content"] for message in json["messages"] if message["role"] == "system"), "")
-        prompt = json["messages"][-1]["content"]
-        if not system.startswith(claims.PROMPT):
-            rows = [f"entity<|#|>{name}<|#|>Project<|#|>{name}은 사업이다." for name in (FORMAL, SHORT) if name in prompt]
-            content = "\n".join(rows + ["<|COMPLETE|>"])
-        elif failing[0] and THREAD["text"] in prompt:
-            asked.append("failed")
-            return httpx.Response(503, request=request, json={"error": {
-                "message": prompt + headers["Authorization"], "metadata": {"raw": prompt}}})
+            response = httpx.Response(
+                200, json={"data": [{"index": number, "embedding": vector} for number, vector in enumerate(vectors)]})
         else:
-            asked.append("read")
-            content = JOINED(prompt, system)
-        return httpx.Response(200, request=request,
-                              json={"choices": [{"finish_reason": "stop", "message": {"content": content}}]})
+            system = next((message["content"] for message in json["messages"] if message["role"] == "system"), "")
+            prompt = json["messages"][-1]["content"]
+            rows = [f"entity<|#|>{name}<|#|>Project<|#|>{name}은 사업이다." for name in (FORMAL, SHORT) if name in prompt]
+            response = (claim(prompt, system) if system.startswith(claims.PROMPT)
+                        else answered("\n".join(rows + ["<|COMPLETE|>"])))
+        response.request = httpx.Request("POST", url)
+        return response
 
     client = AsyncMock()
     client.__aenter__.return_value = SimpleNamespace(post=post)
     monkeypatch.setattr(graph.os, "umask", lambda _: None)
-    generations = tmp_path / "generations"
 
     def run(command, name, request):
         monkeypatch.setattr(sys, "stdin", StringIO(json.dumps(request, ensure_ascii=False)))
-        args = SimpleNamespace(root=str(generations / name), model_settings_root=str(settings), parallelism=1,
+        args = SimpleNamespace(root=str(tmp_path / "generations" / name), model_settings_root=str(settings), parallelism=1,
                                workspace_sources=True, command=command)
         with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
             graph.cli(args)
         return capsys.readouterr().out
 
+    return run
+
+
+def test_a_failed_claim_call_publishes_the_batch_and_neither_replies_nor_the_log_hold_a_key_or_unquoted_text(
+        tmp_path, monkeypatch, capsys):
+    asked, failing = [], [True]
+
+    def claim(prompt, system):
+        if failing[0] and THREAD["text"] in prompt:
+            asked.append("failed")
+            return httpx.Response(503, json={"error": {"message": prompt + "Bearer " + KEY, "metadata": {"raw": prompt}}})
+        asked.append("read")
+        return answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    generations = tmp_path / "generations"
     batch = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}
     built = run("build-batch", "generation-1", batch)
     reply = json.loads(built)
@@ -330,6 +342,51 @@ def test_a_failed_claim_call_publishes_the_batch_and_neither_replies_nor_the_log
     reply = json.loads(run("build-batch", "generation-2", batch | {"previous": str(generations / "generation-1")}))
     assert (reply["claims_remaining"], reply["claims_error"], asked[2:]) == (0, None, ["read"])
     assert json.loads(run("projects", "generation-2", {}))["pending_sources"] == 0
+
+
+def unavailable():
+    return httpx.Response(503, json={"error": {"message": "unavailable"}})
+
+
+def test_a_source_whose_read_keeps_failing_leaves_the_other_sources_read(tmp_path, monkeypatch, capsys):
+    reads = []
+
+    def claim(prompt, system):
+        reads.append("thread" if THREAD["text"] in prompt else "document")
+        # THREAD's read always fails and DOCUMENT's fails the first time, after the model client has refused it once.
+        return unavailable() if reads[-1] == "thread" or reads.count("document") == 1 else answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch, previous = {"revision": "a" * 64, "records": [THREAD, DOCUMENT]}, {}
+    for number in range(1, 5):
+        built = json.loads(run("build-batch", f"generation-{number}", batch | previous))
+        previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
+    assert (built["claims_remaining"], built["claims_error"]) == (1, "local_model_http_error")
+    reply = json.loads(run("projects", "generation-4", {}))
+    assert reply["pending_sources"] == 1
+    assert reply["projects"][0]["formal_name"] == shown(DOCUMENT, value=FORMAL, quote=NAMED)
+
+
+def test_a_claim_reply_still_cut_off_after_its_retry_leaves_the_source_unread(tmp_path, monkeypatch, capsys):
+    sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda delay, *args: sleep(min(delay, .01), *args))  # The retry waits 5 seconds.
+    cut = [True]
+
+    def claim(prompt, system):
+        full = JOINED(prompt, system)
+        # Two whole lines and the start of a third, as a reply that reached its token limit.
+        return answered(full.rpartition("\n")[0] + '\n{"chunk": 1, "pro', "length") if cut[0] else answered(full)
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch = {"revision": "a" * 64, "records": [DOCUMENT]}
+    built = json.loads(run("build-batch", "generation-1", batch))
+    assert (built["claims_remaining"], built["claims_error"]) == (1, "local_extraction_failed")
+    reply = json.loads(run("projects", "generation-1", {}))
+    assert (reply["pending_sources"], reply["projects"][0]["formal_name"]) == (1, None)
+    cut[0] = False
+    built = json.loads(run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")}))
+    assert (built["claims_remaining"], built["claims_error"]) == (0, None)
+    assert json.loads(run("projects", "generation-2", {}))["projects"][0]["period"] == shown(DOCUMENT, **WHOLE, quote=PERIOD)
 
 
 def test_an_unreadable_reply_is_recorded_and_not_asked_again(tmp_path, profile):

@@ -8,6 +8,8 @@ import re
 from typing import Literal, NamedTuple, TypedDict
 import unicodedata
 
+from lightrag.utils import TruncatedResponse
+
 from company_context import context, private_textbooks
 
 STAGE_NUMBER = 1
@@ -52,13 +54,28 @@ class Entry(TypedDict):
     claims: list[dict]
 
 
+class Failure(TypedDict):
+    """A source's read that failed, under `stage` from the source's `documents` about its Project `names`, at `failed_at`."""
+    stage: str
+    documents: list[str]
+    names: list[str]
+    failed_at: str
+
+
+class Store(TypedDict):
+    """`claim-responses.json`: each source's latest entry, and its latest read that failed since."""
+    entries: dict[str, Entry]
+    failures: dict[str, Failure]
+
+
 class Claims(TypedDict):
     """`claims.json` of a generation: the stage its build ran and each source's entry."""
     stage: str | None
     sources: dict[str, Entry]
 
 
-FAILED = object()  # What a window whose model call failed answers.
+FAILED = object()  # What a window whose model call failed, or whose reply was still cut off after its retry, answers.
+UNASKED = object()  # What a window answers when the model client already refuses calls after another's failure.
 
 
 def stage():
@@ -88,35 +105,49 @@ async def project_names(corpus, rag, nodes):
     return {source: names for source, names in named.items() if names}
 
 
-def load(store) -> dict[str, Entry]:
-    """The claims store's entries by source; a store that cannot be read counts as empty."""
+def load(store) -> Store:
+    """The claims store; a store that cannot be read counts as empty."""
     try:
-        entries = json.loads(store.read_text())
-    except (OSError, ValueError):
-        return {}
-    return entries if isinstance(entries, dict) else {}
+        held = json.loads(store.read_text())
+        return {"entries": dict(held["entries"]), "failures": dict(held["failures"])}
+    except (OSError, ValueError, TypeError, KeyError):
+        return {"entries": {}, "failures": {}}
 
 
-def save(store, read, requested):
-    """Add the entries just read to the store and drop the sources the request no longer holds."""
+def save(store, read, failed, requested):
+    """Add the entries just read and the reads that failed to the store, and drop the sources the request no longer holds."""
     with os.fdopen(os.open(store.with_name(store.name + ".lock"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        private_textbooks.write(store, {source: entry for source, entry in load(store).items() if source in requested} | read)
+        held = load(store)
+        private_textbooks.write(store, {
+            "entries": {source: entry for source, entry in held["entries"].items() if source in requested} | read,
+            "failures": {source: failure for source, failure in held["failures"].items()
+                         if source in requested and source not in read} | failed})
 
 
 async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> tuple[dict[str, Entry], dict]:
     """Each source's entry for the generation, and the reply's counts (docs/project-claims.md, Stage).
 
     A stored entry counts while the source's documents and Project names are unchanged, and one from another stage stays
-    until the source is read under this one. Sources without an entry of this stage are read in corpus order up to BATCH_CHUNKS chunks,
-    every window of every source sharing the `parallelism` pool."""
+    until the source is read under this one. Sources without an entry of this stage are read up to BATCH_CHUNKS chunks,
+    every window of every source sharing the `parallelism` pool: first those not tried under this stage, in corpus order,
+    then those whose read failed, the longest-failed first, so a source that keeps failing neither keeps the others
+    unread nor goes ahead of a source that failed before it."""
     current = stage()
     named = await project_names(corpus, rag, nodes)
-    stored = load(store)
-    entries = {source: stored[source] for source, names in named.items() if source in stored
-               and stored[source].get("documents") == [corpus.document_ids[source]] and stored[source].get("names") == names}
+    basis = {source: {"documents": [corpus.document_ids[source]], "names": names} for source, names in named.items()}
+
+    def made_now(record, source):
+        """Whether a stored record was made from the source's documents about its Project names as they are now."""
+        return source in basis and all(record.get(field) == value for field, value in basis[source].items())
+
+    held = load(store)
+    entries = {source: entry for source, entry in held["entries"].items() if made_now(entry, source)}
+    failed_at = {source: failure["failed_at"] for source, failure in held["failures"].items()
+                 if made_now(failure, source) and failure.get("stage") == current}
     chosen, chunks = [], 0
-    for source in (source for source in named if entries.get(source, {}).get("stage") != current):
+    for source in sorted((source for source in named if entries.get(source, {}).get("stage") != current),
+                         key=lambda source: failed_at.get(source, "")):
         chunks += len(corpus.source_chunks[source])
         if chosen and chunks > BATCH_CHUNKS:
             break
@@ -126,23 +157,28 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> 
     async def ask(source, window):
         chunk_ids = corpus.source_chunks[source]
         async with limit:
+            if models.failed:
+                return UNASKED
             text = "\n\n".join(f"[chunk {number}]\n{corpus.chunks[chunk_ids[number - 1]]['text']}" for number in window)
             try:
                 reply = await models.extract(text, system_prompt=PROMPT + " " + json.dumps(named[source], ensure_ascii=False))
             except Exception:  # A failed model call leaves the source for a later batch; `claims_error` reports it.
                 return FAILED
-        return parse(reply)
+        # Extraction keeps the whole lines of a reply still cut off after its retry; here they could lack claims and parse.
+        return FAILED if isinstance(reply, TruncatedResponse) else parse(reply)
 
     asks = [(source, window) for source in chosen for window in windows(corpus, corpus.source_chunks[source])]
     replies = {}
     for (source, window), rows in zip(asks, await asyncio.gather(*(ask(*pair) for pair in asks))):
         replies.setdefault(source, []).append((window, rows))
-    read, dropped = {}, 0
+    read, failed, dropped, now = {}, {}, 0, datetime.now(timezone.utc).isoformat()
     for source, answered in replies.items():
         if any(rows is FAILED for _, rows in answered):
+            failed[source] = {"stage": current, **basis[source], "failed_at": now}
             continue
-        entry = {"stage": current, "documents": [corpus.document_ids[source]], "names": named[source], "status": "read",
-                 "claims": []}
+        if any(rows is UNASKED for _, rows in answered):
+            continue
+        entry = {"stage": current, **basis[source], "status": "read", "claims": []}
         if any(rows is None for _, rows in answered):
             entry["status"] = "unreadable"
         else:
@@ -155,13 +191,12 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism) -> 
                     else:
                         dropped += 1
         read[source] = entry
-    save(store, read, requested)
+    save(store, read, failed, requested)
     entries |= read
-    failed = len(read) < len(replies)
     return {source: entries[source] for source in named if source in entries}, {
         "claims_dropped": dropped,
         "claims_remaining": sum(entries.get(source, {}).get("stage") != current for source in named),
-        "claims_error": (models.failure_code or "local_extraction_failed") if failed else None}
+        "claims_error": (models.failure_code or "local_extraction_failed") if len(read) < len(replies) else None}
 
 
 def windows(corpus, chunk_ids):
