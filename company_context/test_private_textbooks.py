@@ -663,7 +663,6 @@ def built_generation(root, version):
     index = root / 'generations' / version / 'index'
     index.mkdir(parents=True)
     private.write(root / 'generations' / version / 'config.json', fields)
-    # A published index records the configuration this engine writes, so search can still open it.
     private.write(index / 'ready.json', {'config': private.context.index_config(private.TextbookModels(fields))})
 
 
@@ -729,11 +728,6 @@ def test_search_checks_the_request_before_it_looks_for_an_active_index(tmp_path,
 
 @contextmanager
 def embedding_server(accepted, failing=()):
-    """A fake OpenAI-compatible embedding endpoint that answers only the Authorization values in accepted.
-
-    It records every request as (path, Authorization) and answers 503 on a path starting with one of
-    failing, which a test may extend while the server runs to take the primary endpoint down.
-    """
     sent = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -775,7 +769,6 @@ def keys_sent(sent):
 
 
 def publish_generation(root, fields):
-    """A generation published by hand, so a test can name an endpoint it must never call."""
     version = 'b' * 32
     root.chmod(0o700)
     (root / 'generations' / version).mkdir(parents=True)
@@ -816,13 +809,11 @@ TEXTBOOK_SETTINGS = {'chat_model': 'chat', 'embedding_model': 'embed', 'dimensio
 
 
 def resolve(change, url):
-    """Parametrised cases name an endpoint as 'other'; the fake server's port is known only at run time."""
     return {field: url.replace('/v1', '/v2') if value == 'other' else value for field, value in change.items()}
 
 
 @pytest.mark.parametrize('change', [{'embedding_model': 'other-embed'}, {'dimensions': 5}])
 def test_a_changed_embedding_model_leaves_the_published_textbooks_searchable(tmp_path, monkeypatch, change):
-    # The published index answers with the embeddings it holds, so only the next build changes what it returns.
     with embedding_server({None}) as (url, sent):
         settings = {'chat_url': url, 'embedding_url': url, **TEXTBOOK_SETTINGS}
         build_textbook(tmp_path, monkeypatch, settings)
@@ -870,7 +861,6 @@ def test_a_rotated_backup_key_never_reaches_the_endpoint_the_generation_names(tm
         assert cli(tmp_path, 'settings', {**settings, 'embedding_backup_url': url.replace('/v1', '/v3'),
                                           'embedding_backup_key': 'rotated'}).returncode == 0
         sent.clear()
-        # The settings name another backup, so the generation's own backup is dropped rather than given the new key.
         unanswered = json.loads(cli(tmp_path, 'search', {'query': 'pilot', 'mode': 'naive'}).stdout)
         assert unanswered['retrieval']['status'] == 'unavailable' and not unanswered['results']
         assert {path for path, _ in sent} == {'/v1/embeddings'}
@@ -914,7 +904,6 @@ def test_status_survives_a_damaged_generation_config(tmp_path, monkeypatch, dama
 
 
 def test_search_ignores_a_key_copy_an_older_generation_holds(tmp_path, monkeypatch):
-    # A generation built before the no-key rule wrote each key to a file beside its index and named the path in config.json.
     with embedding_server({'Bearer current-embed'}) as (url, sent):
         settings = {'chat_url': url, 'embedding_url': url, 'embedding_backup_url': url.replace('/v1', '/v2'),
                     **TEXTBOOK_SETTINGS, 'embedding_key': 'current-embed', 'embedding_backup_key': 'current-backup'}
@@ -935,7 +924,6 @@ def test_search_ignores_a_key_copy_an_older_generation_holds(tmp_path, monkeypat
 
 @pytest.mark.parametrize('change', [{'chat_model': 'other-chat'}, {'chat_url': 'other'}])
 def test_a_chat_setting_change_leaves_textbook_search_working(tmp_path, monkeypatch, change):
-    # The chat endpoint the generation holds refuses every connection, so a search that sent a chat request could not answer.
     with embedding_server({None}) as (url, _):
         settings = {'chat_url': 'http://127.0.0.1:1/v1', 'embedding_url': url, **TEXTBOOK_SETTINGS}
         build_textbook(tmp_path, monkeypatch, settings)

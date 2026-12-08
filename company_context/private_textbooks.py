@@ -115,15 +115,14 @@ def active_membership(root, version):
 
 
 class RebuildRequired(ValueError):
-    """The published textbooks cannot serve the current settings or this engine, so the operator must build them again."""
+    pass
 
 
 class SearchKeyMissing(ValueError):
-    """The primary embedding endpoint is an OpenRouter base and the settings hold no key for it."""
+    pass
 
 
 def generation_fields(generation):
-    """The model fields a generation recorded, or None when its config.json is missing or damaged."""
     try:
         built = read(generation / "config.json", None)
     except (OSError, ValueError):
@@ -132,7 +131,6 @@ def generation_fields(generation):
 
 
 def openable(generation, models):
-    """Whether this engine still writes the index configuration the generation published, so it can open that index."""
     try:
         ready = read(generation / "index" / "ready.json", None)
     except (OSError, ValueError):
@@ -141,7 +139,6 @@ def openable(generation, models):
 
 
 def rebuild_required(settings, generation):
-    """The next build changes what this generation answers, or this engine can no longer open it."""
     built = generation_fields(generation)
     if built is None or any(settings.get(field, "") != built.get(field) for field in REBUILD_FIELDS):
         return True
@@ -153,12 +150,6 @@ def rebuild_required(settings, generation):
 
 
 def search_config(settings, built):
-    """The generation's own model fields carrying only the keys the current settings hold for the same endpoints.
-
-    A role's key travels only while the settings still name that role's endpoint as the generation recorded it,
-    so a rotated key never reaches a host it was not issued for. A primary that moved needs a rebuild; a backup
-    the settings no longer name, or whose OpenRouter key is gone, is simply left out of the search.
-    """
     if built is None or not built.get("embedding_url"):
         raise RebuildRequired("The textbook generation records no embedding endpoint")
     if settings.get("embedding_url", "") != built["embedding_url"]:
@@ -196,7 +187,6 @@ def status(root):
 
 
 def model_config(settings, used=MODEL_ROLES):
-    """Read the model fields and the keys the settings hold now; a generation stores the fields only."""
     config = {k: settings[k] for k in DEFAULT}
     config["embedding_backup_url"] = settings.get("embedding_backup_url", "")
     if config["embedding_backup_url"] == config["embedding_url"]:
@@ -696,8 +686,6 @@ async def search(root, request):
         return {'retrieval': {'status': 'not_configured'}, 'results': []}
     generation = root / 'generations' / version
     settings = read(root / 'settings.json', defaults())
-    # The generation's own model fields decide what is sent; only the current settings supply a key, so a key copy
-    # left in a generation built before the no-key rule reaches nothing.
     models = TextbookModels(search_config(settings, generation_fields(generation)))
     if not openable(generation, models):
         raise RebuildRequired("This engine can no longer open the published textbook index")

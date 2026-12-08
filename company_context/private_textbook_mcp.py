@@ -18,7 +18,6 @@ from company_context import context
 from company_context.mcp_http import authenticated_http_app
 
 SEARCH_TIMEOUT = 110
-# The worker prints an error code from a fixed vocabulary, so the client can be told why without any private detail reaching it.
 WORKER_REFUSALS = {
     'rebuild_required': 'The private textbook index no longer fits the current model settings, so ask the operator to build the textbooks again.',
     'key_missing': 'The private textbook search needs the embedding endpoint API key, which the current model settings no longer hold.',

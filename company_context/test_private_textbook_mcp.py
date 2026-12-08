@@ -133,7 +133,6 @@ def test_search_tool_reports_why_the_worker_refused(tmp_path, monkeypatch, code,
         assert refused['isError']
         reason = refused['content'][0]['text'].lower()
         assert remedy in reason
-        # One remedy per code: a refusal never offers the other two.
         assert sum(other in reason for other in ('build the textbooks again', 'api key', 'not been built')) <= 1
 
 
