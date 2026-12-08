@@ -1,8 +1,12 @@
 import asyncio
+from contextlib import contextmanager
 import json
+import os
 import re
 from pathlib import Path
 from io import StringIO
+import signal
+import stat
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -533,6 +537,71 @@ def test_an_unexpected_failure_answers_its_exception_type_and_logs_frames_withou
     assert re.search(r"^ +\S*private_slack_graph\.py:\d+ in cli$", report, re.MULTILINE)
     assert re.search(r"^ +\S*test_private_slack_graph\.py:\d+ in chained_failure$", report, re.MULTILINE)
     assert log.stat().st_mode & 0o777 == 0o600
+
+
+UNEXPECTED_ANSWER = json.dumps({"error": "slack_graph_failed", "exception": "RuntimeError"}) + "\n"
+
+
+class Blocked(Exception):
+    """A call did not return within its deadline."""
+
+
+@contextmanager
+def deadline(seconds=2):
+    def expire(*_args):
+        raise Blocked
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_a_fifo_in_place_of_the_failure_log_neither_blocks_the_reply_nor_takes_the_report(
+        tmp_path, monkeypatch, capsys):
+    os.mkfifo(tmp_path / graph.FAILURE_LOG)
+    with deadline():
+        assert run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure) == UNEXPECTED_ANSWER
+    assert stat.S_ISFIFO((tmp_path / graph.FAILURE_LOG).stat().st_mode)
+
+
+def test_a_hard_linked_failure_log_is_skipped_and_its_other_name_keeps_its_text(tmp_path, monkeypatch, capsys):
+    other = tmp_path / "other.log"
+    other.write_text("synthetic operator note\n")
+    os.link(other, tmp_path / graph.FAILURE_LOG)
+    assert run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure) == UNEXPECTED_ANSWER
+    assert other.read_text() == "synthetic operator note\n"
+
+
+def test_a_symlinked_failure_log_is_skipped_and_its_target_keeps_its_text(tmp_path, monkeypatch, capsys):
+    target = tmp_path / "target.log"
+    target.write_text("synthetic operator note\n")
+    (tmp_path / graph.FAILURE_LOG).symlink_to(target)
+    assert run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure) == UNEXPECTED_ANSWER
+    assert target.read_text() == "synthetic operator note\n"
+
+
+def test_a_readable_failure_log_becomes_owner_only_and_keeps_its_earlier_entries(tmp_path, monkeypatch, capsys):
+    log = tmp_path / graph.FAILURE_LOG
+    log.write_text("synthetic earlier entry\n")
+    log.chmod(0o644)
+    assert run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure) == UNEXPECTED_ANSWER
+    assert log.read_text().startswith("synthetic earlier entry\n") and "RuntimeError" in log.read_text()
+    assert log.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_failure_log_the_command_cannot_write_still_leaves_the_reply_on_one_line(tmp_path, monkeypatch, capsys):
+    (tmp_path / "graph").mkdir(mode=0o700)
+    tmp_path.chmod(0o500)
+    try:
+        out = run_cli(tmp_path / "graph", monkeypatch, capsys, chained_failure)
+    finally:
+        tmp_path.chmod(0o700)
+    assert out == UNEXPECTED_ANSWER
+    assert not (tmp_path / graph.FAILURE_LOG).exists()
 
 
 def test_a_model_http_failure_answers_its_status_and_logs_the_provider_error_type_without_text(

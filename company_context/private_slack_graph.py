@@ -638,8 +638,13 @@ def record_failure(folder, command, report):
     entry = f"{datetime.now(timezone.utc).isoformat()} {command}\n{report}\n"
     try:
         # ponytail: the log never rotates; add rotation if repeated failures make it grow noticeably.
-        descriptor = os.open(folder / FAILURE_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        descriptor = os.open(folder / FAILURE_LOG,
+                             os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         with open(descriptor, "a", errors="backslashreplace") as log:
+            opened = os.fstat(descriptor)
+            # A FIFO would block the reply and a hard link would carry the report to a name the operator did not open.
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                return
             os.fchmod(descriptor, 0o600)
             log.write(entry)
     except OSError:
