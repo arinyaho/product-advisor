@@ -1833,7 +1833,7 @@ def test_a_reread_that_writes_another_spelling_of_a_value_keeps_its_key(tmp_path
                                 (FORMAL, "org_budget", {"name": "나래랩", "amount": 750_000_000}, narae))(prompt, system))
 
     run = served(tmp_path, monkeypatch, capsys, claim)
-    batch, read = {"revision": "a" * 64, "records": [plan]}, []
+    batch, read = {"revision": "a" * 64, "build": "build-1", "records": [plan]}, []
     for number in (1, 2):
         run("build-batch", f"generation-{number}", batch | ({"previous": str(tmp_path / "generations" / "generation-1")} if number == 2 else {}))
         read.append(json.loads(run("projects", f"generation-{number}", {}))["projects"][0])
@@ -1859,7 +1859,7 @@ def test_a_value_and_a_conflict_list_every_source_that_states_them(tmp_path, mon
                     (FORMAL, "total_budget", 1_300_000_000, agreed), (FORMAL, "total_budget", 1_500_000_000, cover),
                     (FORMAL, "total_budget", 1_500_000_000, proposed), (SHORT, "total_budget", 1_500_000_000, said))
     run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(reply(prompt, system)))
-    run("build-batch", "generation", {"revision": "a" * 64, "records": [thread, proposal, plan]})
+    run("build-batch", "generation", {"revision": "a" * 64, "build": "build-1", "records": [thread, proposal, plan]})
     [project] = json.loads(run("projects", "generation", {}))["projects"]
     assert [(row["attribute"], row["value"], row["quote"], row["url"], row["urls"]) for row in project["conflicts"]] == [
         ("total_budget", 1_500_000_000, cover, proposal["url"], [proposal["url"], thread["url"]])]
@@ -1876,7 +1876,7 @@ def test_records_split_from_one_body_that_state_one_other_value_give_one_conflic
                     (FORMAL, "total_budget", 1_300_000_000, agreed), (SHORT, "total_budget", 1_500_000_000, said),
                     (SHORT, "total_budget", 1_500_000_000, again))
     run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(reply(prompt, system)))
-    run("build-batch", "generation", {"revision": "a" * 64, "records": [first, second, plan]})
+    run("build-batch", "generation", {"revision": "a" * 64, "build": "build-1", "records": [first, second, plan]})
     [project] = json.loads(run("projects", "generation", {}))["projects"]
     assert project["total_budget"]["value"] == 1_300_000_000
     assert [(row["attribute"], row["value"], row["urls"]) for row in project["conflicts"]] == [
@@ -1892,7 +1892,7 @@ def test_sources_stating_one_superseded_value_give_one_conflict_listing_them_all
     reply = stating(*JOINED_CLAIMS, (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, WRITTEN),
                     (FORMAL, "total_budget", 1_300_000_000, agreed), (SHORT, "total_budget", 1_500_000_000, said))
     run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(reply(prompt, system)))
-    run("build-batch", "generation", {"revision": "a" * 64, "records": [*threads, plan]})
+    run("build-batch", "generation", {"revision": "a" * 64, "build": "build-1", "records": [*threads, plan]})
     [project] = json.loads(run("projects", "generation", {}))["projects"]
     newest = threads[::-1]
     assert [(row["attribute"], row["value"], row["url"], row["urls"]) for row in project["conflicts"]] == [
@@ -1911,7 +1911,7 @@ def test_a_researcher_row_filled_from_two_claims_lists_every_source_whose_claims
                     (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, WRITTEN),
                     (FORMAL, "researcher", briefly, summary), (FORMAL, "researcher", listed_person, full))
     run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(reply(prompt, system)))
-    run("build-batch", "generation", {"revision": "a" * 64, "records": [proposal, plan]})
+    run("build-batch", "generation", {"revision": "a" * 64, "build": "build-1", "records": [proposal, plan]})
     [project] = json.loads(run("projects", "generation", {}))["projects"]
     filled = listed_person | {"rate": 30}
     assert [(row["key"], row["url"], row["urls"]) for row in project["researchers"]] == [
