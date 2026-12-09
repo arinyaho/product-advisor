@@ -61,7 +61,7 @@ A claim is one statement about one Project entity, taken from one chunk.
 | `formal_name` | The 사업's full official name as written. | The name is in the quote. |
 | `total_period` | `{"start", "end"}` of the whole 사업. A month without a day takes the first day for the start and the last day for the end. | Period rule and annual rule. |
 | `alias` | Another name the text gives the 사업, as written. | The name is in the quote. |
-| `client` | The ordering or funding body (발주처, 전문기관) as written. | The name is in the quote. |
+| `client` | The ordering or funding body (발주처, 전문기관), or a private deal's buyer, as written. | The name is in the quote. |
 | `sector` | `public` or `private`. | The value is one of the two. |
 | `kind` | `rnd`, `service` (용역) or `sale`. | The value is one of the three. |
 | `total_budget` | The whole 사업's stated budget. | Amount rule. |

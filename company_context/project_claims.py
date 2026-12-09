@@ -79,7 +79,7 @@ Write an amount as a whole number of 원, converting 천원, 만원, 백만원 o
 - formal_name: the project's full official name.
 - total_period: the period of the whole project, as {"start": date, "end": date}. When a date has no day, take the first day of the month for the start and the last day of the month for the end. Never report the period of one year (1차년도, 2년차) or of one stage.
 - alias: another name the text gives the project, such as the short name in "(이하 …)".
-- client: the body that orders or funds the project (발주처, 전문기관).
+- client: the body that orders or funds the project (발주처, 전문기관), or the buyer of a private deal.
 - sector: "public" or "private", only when the quote names a public or private body or program.
 - kind: "rnd" for research and development, "service" for a 용역, "sale" for a sale of goods.
 - total_budget: the whole project's budget as stated (총사업비, 총 연구개발비), an amount.

@@ -35,6 +35,8 @@ def test_a_project_has_a_customer_funder_or_contract_and_the_prompts_name_what_i
         assert word in project, word
     for word in ("ticket", "sprint", "meeting", "file", "repository", "stage or year"):
         assert word in project_claims.PROMPT, word
+    client = next(line for line in project_claims.PROMPT.splitlines() if line.startswith("- client: "))
+    assert "buyer" in client  # A private deal's buyer is its evidence as a funder is an R&D program's.
     shown = [example for example in ontology.PROFILE["entity_extraction_examples"] if all(name in example for name in NOT_PROJECTS)]
     assert shown
     for example in shown:
