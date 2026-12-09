@@ -2165,6 +2165,7 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
     ("PL 보험개발팀 홍가온 책임", "홍가온", "홍가온"),
     ("본 사업 PL 법정훈", "법정훈", "법정훈"),
     ("PL 관련 소송 대응은 홍가온 님이 합니다.", "홍가온", "홍가온"),
+    ("PM: Gaon Na", "Gaon Na", "Gaon Na"),
 ), ids=("PM before the name", "담당 before the name and a title after it", "담당자 before the name", "PM after the name",
         "프로젝트 매니저 after the name", "a handover to the new PM", "a handover written with an arrow",
         "the new PM in place of the old", "PM with 은", "PM with 인", "PM, then the name with 에게", "PM with 을",
@@ -2177,7 +2178,8 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
         "a Slack user id", "미정", "공석", "TBD", "tba in lower case", "PL법", "PL보험", "PL 보험", "PL with 은", "PL with 이",
         "미정 with a note", "미정 with a note in brackets", "현재 공석", "선임 예정", "해당 없음", "미지정", "미배정", "추후 공지",
         "N/A", "TBC", "(PL)보험", "PL(제조물책임)법", "제조물책임(PL)법", "PL법 with 에", "PL and 법 two spaces apart",
-        "PL before 법무팀", "PL before 보험개발팀", "PL before a name starting with 법", "PL before 관련"))
+        "PL before 법무팀", "PL before 보험개발팀", "PL before a name starting with 법", "PL before 관련",
+        "a surname that spells N/A without its slash"))
 def test_a_manager_is_kept_when_the_quote_writes_the_name_and_a_role(quote, name, stated):
     assert kept("manager", name, quote) == stated
 

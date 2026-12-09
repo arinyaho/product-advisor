@@ -65,7 +65,7 @@ MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has alr
 LIABILITY = r"\)?(?:\([^()]*\))?\s*(?:법|보험)(?:에서|에|으로|로)?(?:은|는|이|가|을|를|의|과|와|도)?(?![가-힣])"
 ROLE = re.compile(rf"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:PM|PL(?!{LIABILITY})|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
                   r"|담당자?|(?:사업|총괄)\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
-# A manager value names nobody when any of its words, without punctuation and brackets, is one of these in any case.
+# A manager value names nobody when any of its words, without brackets and the punctuation around it, is one of these in any case.
 UNNAMED = ("미정", "공석", "미지정", "미배정", "없음", "추후", "예정", "TBD", "TBA", "TBC", "N/A")
 NAMED_KIND = re.compile(r"(?P<change_approval>변경\s*(?:승인|협약))|(?P<agreement_plan>협약|계획서)|(?P<proposal>제안서|신청서)")
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
@@ -500,7 +500,7 @@ def text(value, quote):
 
 
 def bare(word):
-    return re.sub(r"\W", "", word).casefold()
+    return re.sub(r"^\W+|\W+$", "", word).casefold()
 
 
 def unnamed(name):
