@@ -468,7 +468,8 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             # models.calls counts a call when it starts; less the calls in flight, it rises as each call is answered.
             private_textbooks.write(written, progress | {"model_calls": models.calls - len(models.active_calls)})
 
-        claimed, counts = await project_claims.extract(corpus, rag, models, nodes, store, requested, parallelism, report)
+        claimed, counts = await project_claims.extract(corpus, rag, models, nodes, store, requested, parallelism, report,
+                                                       request["revision"])
         private_textbooks.write(root / CLAIMS, claimed)
         if counts["claims_error"]:
             record_failure(root, "build-batch",

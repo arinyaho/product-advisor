@@ -481,11 +481,16 @@ def test_a_source_whose_read_keeps_failing_leaves_the_other_sources_read(tmp_pat
     assert reply["projects"][0]["formal_name"] == shown(DOCUMENT, value=FORMAL, quote=NAMED)
 
 
+def after(tmp_path, number):
+    """The next build over generation `number`, with a revision of its own."""
+    return {"revision": str(number + 1) * 64, "previous": str(tmp_path / "generations" / f"generation-{number}")}
+
+
 def failing(source):
     return {"url": source["url"], "title": source["title"]}
 
 
-def test_a_source_whose_read_failed_in_the_last_two_batches_is_named_with_its_failure_until_a_batch_reads_it(
+def test_a_source_whose_read_failed_in_the_last_two_builds_is_named_with_its_failure_until_a_batch_reads_it(
         tmp_path, monkeypatch, capsys):
     reads, refusing = [], {"document": 1, "thread": 2}
 
@@ -493,14 +498,15 @@ def test_a_source_whose_read_failed_in_the_last_two_batches_is_named_with_its_fa
         reads.append("thread" if THREAD["text"] in prompt else "document")
         if refusing[reads[-1]]:
             refusing[reads[-1]] -= 1
-            return answered("", "content_filter")
+            # The document's reply is cut off, so the first batch's two failures differ, as an endpoint's would not.
+            return answered('{"chunk": 1, "pro', "length") if reads[-1] == "document" else answered("", "content_filter")
         return answered(JOINED(prompt, system))
 
     run = served(tmp_path, monkeypatch, capsys, claim)
     batch, previous, named = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}, {}, []
     for number in range(1, 4):
         run("build-batch", f"generation-{number}", batch | previous)
-        previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
+        previous = after(tmp_path, number)
         named.append(json.loads(run("projects", f"generation-{number}", {}))["failed_sources"])
     assert reads == ["document", "thread", "document", "thread", "thread"]
     assert named == [[], [failing(THREAD) | {"error": "claim_reply_refused", "failed_reads": 2}], []]
@@ -573,7 +579,7 @@ def test_a_one_chunk_reply_cut_off_before_its_first_line_fails_only_its_own_sour
     batch = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}
     built = json.loads(run("build-batch", "generation-1", batch))
     assert (sorted(asked), built["claims_remaining"]) == (["document", "thread"], 1)
-    run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")})
+    run("build-batch", "generation-2", batch | after(tmp_path, 1))
     assert asked[2:] == ["document"]
     assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == [
         failing(DOCUMENT) | {"error": "claim_reply_cut_off", "failed_reads": 2}]
@@ -586,7 +592,7 @@ REFUSALS = (
 
 
 @pytest.mark.parametrize("refusal", REFUSALS, ids=("refusal", "content_filter"))
-def test_a_source_the_model_refuses_in_two_batches_is_named_and_the_other_source_is_read(
+def test_a_source_the_model_refuses_in_two_builds_is_named_and_the_other_source_is_read(
         tmp_path, monkeypatch, capsys, refusal):
     asked = []
 
@@ -598,7 +604,7 @@ def test_a_source_the_model_refuses_in_two_batches_is_named_and_the_other_source
     batch = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}
     built = json.loads(run("build-batch", "generation-1", batch))
     assert (sorted(asked), built["claims_remaining"]) == (["document", "thread"], 1)
-    run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")})
+    run("build-batch", "generation-2", batch | after(tmp_path, 1))
     assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == [
         failing(DOCUMENT) | {"error": "claim_reply_refused", "failed_reads": 2}]
 
@@ -625,7 +631,7 @@ def test_a_rejected_request_fails_only_its_source_and_another_sources_retry_afte
     batch = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}
     built = json.loads(run("build-batch", "generation-1", batch))
     assert (calls, built["claims_remaining"]) == (["document", "thread", "document"], 1)
-    run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")})
+    run("build-batch", "generation-2", batch | after(tmp_path, 1))
     assert calls[3:] == ["thread"]
     assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == [
         failing(THREAD) | {"error": "claim_request_rejected", "failed_reads": 2}]
@@ -645,15 +651,15 @@ def test_a_claim_reply_of_one_chunk_cut_off_leaves_the_source_unread_without_ask
     run = served(tmp_path, monkeypatch, capsys, claim)
     batch = {"revision": "a" * 64, "records": [DOCUMENT]}
     built = json.loads(run("build-batch", "generation-1", batch))
-    assert (built["claims_remaining"], built["claims_error"]) == (1, "local_extraction_failed")
+    assert (built["claims_remaining"], built["claims_error"]) == (1, None)
     assert len(asked) == 1
     reply = json.loads(run("projects", "generation-1", {}))
     assert (reply["pending_sources"], reply["projects"][0]["formal_name"], reply["failed_sources"]) == (1, None, [])
-    built = json.loads(run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")}))
+    built = json.loads(run("build-batch", "generation-2", batch | after(tmp_path, 1)))
     assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == [
         {"url": DOCUMENT["url"], "title": DOCUMENT["title"], "error": "claim_reply_cut_off", "failed_reads": 2}]
     cut[0] = False
-    built = json.loads(run("build-batch", "generation-3", batch | {"previous": str(tmp_path / "generations" / "generation-2")}))
+    built = json.loads(run("build-batch", "generation-3", batch | after(tmp_path, 2)))
     assert (built["claims_remaining"], built["claims_error"]) == (0, None)
     reply = json.loads(run("projects", "generation-3", {}))
     assert (reply["projects"][0]["period"], reply["failed_sources"]) == (shown(DOCUMENT, **WHOLE, quote=PERIOD), [])
@@ -667,7 +673,7 @@ def test_a_generation_and_failed_reads_of_an_earlier_stage_name_no_source_and_th
     run = served(tmp_path, monkeypatch, capsys, claim)
     generations, batch, earlier = tmp_path / "generations", {"revision": "a" * 64, "records": [DOCUMENT]}, "0" * 64
     run("build-batch", "generation-1", batch)
-    run("build-batch", "generation-2", batch | {"previous": str(generations / "generation-1")})
+    run("build-batch", "generation-2", batch | after(tmp_path, 1))
     written = generations / "generation-2" / graph.CLAIMS
     graph.private_textbooks.write(written, {"stage": earlier, "sources": json.loads(written.read_text())["sources"]})
     store = generations / graph.CLAIM_STORE
@@ -676,11 +682,78 @@ def test_a_generation_and_failed_reads_of_an_earlier_stage_name_no_source_and_th
         failure["stage"] = earlier
     store.write_text(json.dumps(held, ensure_ascii=False))
     assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == []
-    run("build-batch", "generation-3", batch | {"previous": str(generations / "generation-2")})
+    run("build-batch", "generation-3", batch | after(tmp_path, 2))
     assert json.loads(run("projects", "generation-3", {}))["failed_sources"] == []
-    run("build-batch", "generation-4", batch | {"previous": str(generations / "generation-3")})
+    run("build-batch", "generation-4", batch | after(tmp_path, 3))
     assert json.loads(run("projects", "generation-4", {}))["failed_sources"] == [
         {"url": DOCUMENT["url"], "title": DOCUMENT["title"], "error": "claim_reply_cut_off", "failed_reads": 2}]
+
+
+def test_a_batch_whose_unread_sources_failed_in_themselves_reports_no_claims_error_and_the_next_batch_reads_the_rest(
+        tmp_path, monkeypatch, capsys):
+    asked = []
+
+    def claim(prompt, system):
+        asked.append("thread" if THREAD["text"] in prompt else "document")
+        if asked[-1] == asked[0]:
+            return answered('{"chunk": 1, "project": "' + FORMAL[:5], "length")
+        return answered(JOINED(prompt, system))
+
+    monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}
+    built = json.loads(run("build-batch", "generation-1", batch))
+    assert (len(asked), built["claims_remaining"], built["claims_error"]) == (1, 2, None)
+    built = json.loads(run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")}))
+    assert (sorted(asked), built["claims_remaining"], built["claims_error"]) == (["document", "thread"], 1, None)
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_build_whose_every_claim_call_is_rejected_names_no_source_and_reports_the_endpoint(
+        tmp_path, monkeypatch, capsys, parallelism):
+    def claim(prompt, system):
+        return httpx.Response(400, json={"error": {"message": "unsupported parameter"}})
+
+    run = served(tmp_path, monkeypatch, capsys, claim, parallelism=parallelism)
+    previous = {}
+    for number, revision in enumerate("ab", 1):
+        built = json.loads(run("build-batch", f"generation-{number}",
+                               {"revision": revision * 64, "records": [DOCUMENT, THREAD]} | previous))
+        previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
+        reply = json.loads(run("projects", f"generation-{number}", {}))
+        assert (built["claims_error"], reply["failed_sources"], reply["pending_sources"]) == ("local_model_http_error", [], 2)
+
+
+def test_sources_that_fail_alike_while_another_is_read_each_count_a_failed_read(tmp_path, monkeypatch, capsys):
+    other = other_document(f"{SHORT} 착수 보고서를 올립니다.")
+
+    def claim(prompt, system):
+        return answered(JOINED(prompt, system)) if other["text"] in prompt else answered("", "content_filter")
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    built = json.loads(run("build-batch", "generation-1", {"revision": "a" * 64, "records": [DOCUMENT, THREAD, other]}))
+    assert (built["claims_remaining"], built["claims_error"]) == (2, None)
+    store = json.loads((tmp_path / "generations" / graph.CLAIM_STORE).read_text())
+    assert {source: (failure["error"], failure["failed_reads"]) for source, failure in store["failures"].items()} == {
+        row["source_id"]: ("claim_reply_refused", 1) for row in (DOCUMENT, THREAD)}
+
+
+def test_a_source_is_named_only_after_it_failed_in_two_builds_however_many_batches_each_ran(tmp_path, monkeypatch, capsys):
+    asked = []
+
+    def claim(prompt, system):
+        asked.append("thread" if THREAD["text"] in prompt else "document")
+        return answered("", "content_filter") if asked[-1] == "document" else answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    previous, named = {}, []
+    for number, revision in enumerate("aab", 1):  # Two batches of one build, then the next build.
+        run("build-batch", f"generation-{number}", {"revision": revision * 64, "records": [DOCUMENT, THREAD]} | previous)
+        previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
+        named.append(json.loads(run("projects", f"generation-{number}", {}))["failed_sources"])
+    assert asked.count("document") == 3
+    assert named == [[], [], [failing(DOCUMENT) | {"error": "claim_reply_refused", "failed_reads": 2}]]
+
 
 def model_calls(path):
     return json.loads(path.read_text())["model_calls"]
@@ -927,7 +1000,7 @@ def test_storing_each_finished_source_writes_about_its_entry_not_the_whole_store
     before = written()
     asyncio.run(claims.extract(corpus, SimpleNamespace(full_entities=SimpleNamespace(get_by_ids=get_by_ids)), Models(),
                                [{"id": "P", "entity_type": claims.PROJECT}], store, set(names) | set(json.loads(store.read_text())["entries"]),
-                               8, lambda: None))
+                               8, lambda: None, "a" * 64))
     entry = len(json.dumps(claims.load(store)["entries"][names[0]], ensure_ascii=False).encode())
     assert written() - before <= store.stat().st_size + len(names) * 2 * entry
 
@@ -1477,7 +1550,7 @@ def test_a_chunk_whose_own_reply_passes_the_output_limit_leaves_its_source_unrea
     document, people = researcher_table(3)
     models, sizes = limited(people, 1000)
     root, built = build(tmp_path, "generation", [document], models, profile)
-    assert (built["claims_remaining"], built["claims_error"]) == (1, "local_extraction_failed")
+    assert (built["claims_remaining"], built["claims_error"]) == (1, None)
     assert about(root, models, profile)["researchers"] == []
 
 
@@ -1915,6 +1988,11 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
     ("본 사업 PM: -", "-", None),
     ("PM은 <@U0CCC> 님입니다.", "<@U0CCC>", None),
     ("PM은 <@U0CCC> 님입니다.", "U0CCC", None),
+    ("PM: 미정 (인수인계 중)", "미정", None),
+    ("사업책임자: 공석", "공석", None),
+    ("본 사업 PM: TBD", "TBD", None),
+    ("본 사업 PM: tba", "tba", None),
+    ("PL법 검토는 홍가온 님이 합니다.", "홍가온", None),
 ), ids=("PM before the name", "담당 before the name and a title after it", "담당자 before the name", "PM after the name",
         "프로젝트 매니저 after the name", "a handover to the new PM", "a handover written with an arrow",
         "the new PM in place of the old", "PM with 은", "PM with 인", "PM, then the name with 에게", "PM with 을",
@@ -1924,7 +2002,7 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
         "총괄책임자 with 로서", "프로젝트 매니저 before the copula", "PM in lower case", "project manager",
         "담당 as a verb, left to the model", "a title, not a role", "부 PM", "PM before a time", "PM after a digit",
         "PM before a digit", "a role word as the value", "담당자 as the value", "a value with no letter", "a raw Slack mention",
-        "a Slack user id"))
+        "a Slack user id", "미정", "공석", "TBD", "tba in lower case", "PL before a Hangul syllable"))
 def test_a_manager_is_kept_when_the_quote_writes_the_name_and_a_role(quote, name, stated):
     assert kept("manager", name, quote) == stated
 
