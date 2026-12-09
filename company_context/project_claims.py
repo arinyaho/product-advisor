@@ -424,7 +424,7 @@ def unit(quote, unit_quote, before, texts):
 
 
 def rendered(corpus, text):
-    """Text as entity extraction reads it, with each Slack mention of a known person written as @name."""
+    """Text as entity extraction reads it."""
     return keywords.render_mentions(text, corpus.people)
 
 
@@ -434,8 +434,6 @@ def recorded(row):
 
 
 def written(corpus, source, chunk_id, quote):
-    """When the quote was written: the times of the message spans that hold it whole, or the record's time for a chunk
-    that is no list of messages."""
     row, chunk = corpus.records[source], corpus.chunks[chunk_id]
     if "messages" not in chunk:
         return recorded(row)
@@ -458,8 +456,7 @@ def text(value, quote):
 
 
 def manager(value, quote):
-    """A name the quote starts as a word outside a Slack mention, in a quote that writes a role word anywhere. Which person
-    the sentence gives the role to is the model's reading, which the administrator confirms."""
+    """Which person the sentence gives the role to is the model's reading, which the administrator confirms."""
     name = text(value, quote)
     if (not re.search(rf"(?<!\w){re.escape(name)}", keywords.SLACK_MENTION.sub(" ", quote.text)) or not ROLE.search(quote.text)
             or ROLE.fullmatch(name) or not re.search(r"[A-Za-z가-힣]", name)):
@@ -767,8 +764,7 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
     found.sort(key=lambda claim: DOCUMENTS.index(document(claim, "kind") or "other"))
 
     def stated_at(claim, sources):
-        """When a claim was stated: its source's document date, or else the latest message that holds its quote, or else its
-        record's time. A tie goes to the source listed first, then to the statement later in that source."""
+        """A tie goes to the source listed first, then to the statement later in that source."""
         row, chunk_ids = corpus.records[claim.source_id], corpus.source_chunks[claim.source_id]
         if stated := document(claim, "date"):
             times = [datetime.fromisoformat(stated).replace(tzinfo=timezone.utc)]

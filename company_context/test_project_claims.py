@@ -1862,7 +1862,6 @@ def test_a_quote_no_message_span_holds_ranks_by_the_time_of_its_record(tmp_path,
 
 
 def thread_of(*messages):
-    """A thread whose message spans hold each (time, text) pair in turn."""
     text, spans = "", []
     for number, (at, body) in enumerate(messages, 1):
         block = f"[{at}]\n{body}\n\n"
