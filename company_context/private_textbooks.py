@@ -303,11 +303,12 @@ class ConnectionKeyRequired(ValueError):
 
 
 class ConnectionRefused(RuntimeError):
-    """A model endpoint answered the connection test with an HTTP error status."""
+    """A model endpoint answered the connection test with an HTTP error status. `key_source` says which key the test sent:
+    `entered` for the request's own, `saved` for the saved one, `none` for none."""
 
-    def __init__(self, status):
+    def __init__(self, status, key_source):
         super().__init__("The model endpoint refused the connection test")
-        self.http_status = status
+        self.http_status, self.key_source = status, key_source
 
 
 async def test_connection(root, request):
@@ -350,7 +351,7 @@ async def test_connection(root, request):
     except RuntimeError:
         status = getattr(models, "last_receipt", {}).get("http_status")
         if type(status) is int and status >= 400:
-            raise ConnectionRefused(status) from None
+            raise ConnectionRefused(status, "none" if not key.strip() else "entered" if "key" in request else "saved") from None
         raise
     return {"ok": True, "role": role, "dimensions": int(result.shape[1])}
 
@@ -909,7 +910,7 @@ if __name__ == '__main__':
             else:
                 code = "connection_failed"
                 if isinstance(error, ConnectionRefused):
-                    reply["http_status"] = error.http_status
+                    reply.update(http_status=error.http_status, key_source=error.key_source)
         elif command in ('build', 'search') and isinstance(error, ValueError):
             code = ('invalid_query' if isinstance(error, context.InvalidQuery)
                     else 'rebuild_required' if isinstance(error, RebuildRequired)

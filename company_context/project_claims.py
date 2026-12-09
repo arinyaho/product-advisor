@@ -380,8 +380,12 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         error = ENDPOINT_FAILURES.get(code, "local_extraction_failed")
         logged = {"judged_code": code, "judged_sources": len(judged),
                   **models.source_failure_details.get(SOURCE_CAUSES[code], {})}
+    refused = {}
     if stopped:
-        error, logged = models.failure_code or "local_extraction_failed", (logged or {}) | (models.failure_detail or {})
+        detail = models.failure_detail or {}
+        error, logged = models.failure_code or "local_extraction_failed", (logged or {}) | detail
+        if type(status := detail.get("http_status")) is int and status >= 400:
+            refused = {"claims_http_status": status, "claims_model_role": detail["model_role"]}
     save(store, read, failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
     entries |= read
     failing = failures | failed
@@ -389,7 +393,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             "failures": {source: failing[source] for source in named if source in failing and source not in read}}, {
         "claims_dropped": dropped,
         "claims_remaining": sum(waiting(source, failing) for source in named),
-        "claims_error": error}, {"claims_error": error, **logged} if error else None
+        "claims_error": error, **refused}, {"claims_error": error, **logged} if error else None
 
 
 def windows(corpus, chunk_ids):
