@@ -51,7 +51,6 @@ class FailureDiagnostics:
     def record_receipt(self, receipt):
         super().record_receipt(receipt)
         self.cut_off_replies += bool(receipt.get("cut_off_reply_used"))
-        # A source's own failure leaves the client taking calls, so it is not the failure that stops the batch.
         if (receipt["status"] in ("completed", "chat_retry_cost_reserved") or receipt.get("source_failure")
                 or receipt.get("embedding_backup") == "completed" or self.failure_code):
             return

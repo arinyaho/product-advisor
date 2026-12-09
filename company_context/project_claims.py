@@ -125,7 +125,6 @@ class Claims(TypedDict):
 
 ENDPOINT_FAILED = object()
 UNASKED = object()
-# A read fails for a reason in its source only when the endpoint answered its call; ask returns the failure's code.
 SOURCE_FAILURES = {context.ReplyCutOff: "claim_reply_cut_off", context.ReplyRefused: "claim_reply_refused",
                    context.RequestRejected: "claim_request_rejected"}
 NAMED_FAILURES = 2
@@ -287,7 +286,6 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         answered = [(window, replies[source][number]) for number, window in enumerate(asks[source])]
         errors = [rows for _, rows in answered if isinstance(rows, str)]
         if errors or any(rows is ENDPOINT_FAILED for _, rows in answered):
-            # A call the endpoint failed counts no read against the source but still moves it behind the others.
             held = failures.get(source, {"error": None, "failed_reads": 0})
             failed[source] = {"stage": current, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat(),
                               "error": errors[0] if errors else held["error"],

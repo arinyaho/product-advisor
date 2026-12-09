@@ -349,15 +349,15 @@ class ReplyCutOff(RuntimeError):
 
 
 class ReplyRefused(RuntimeError):
-    """The model answered with no usable content: a refusal, a content filter or an empty reply."""
+    pass
 
 
 class RequestRejected(RuntimeError):
-    """The endpoint rejected the request itself, for its size or its content (HTTP 400, 413 or 422)."""
+    pass
 
 
 class CallRefused(RuntimeError):
-    """The call was never sent: an earlier call failed, or the call limit or budget is spent."""
+    pass
 
 
 class Spend:
@@ -549,8 +549,6 @@ class Models:
         return {"Authorization": "Bearer " + Path(key_file).read_text().strip()} if key_file else {}
 
     async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, *, chat_rate_limit=None, source_call=False):
-        """A source call reads one source: its cut-off reply is not retried, and a failure the source causes (a cut-off or
-        refused reply, a rejected request) fails only that call, so the client goes on taking calls."""
         self.authorize_dispatch()
         reserve = self.price_reservation(kind, payload)
         base = validate_model_url(self.config[kind + "_url"])
@@ -686,7 +684,6 @@ class Models:
                 if recovered is not None:
                     receipt["embedding_backup"] = "completed"
                     return recovered, None
-            # Only raise_for_status raises once an error status is recorded.
             cause = RequestRejected if receipt.get("http_status") in (400, 413, 422) else type(error)
             if source_call and cause in (ReplyCutOff, ReplyRefused, RequestRejected):
                 receipt["source_failure"] = True

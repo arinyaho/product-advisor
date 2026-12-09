@@ -516,7 +516,6 @@ def test_an_endpoint_failure_while_another_sources_call_waits_out_its_limit_name
         tmp_path, monkeypatch, capsys):
     sent, limited, failed = [], [], []
 
-    # Both calls are sent before either is answered, so the thread's call fails while the document's waits out its limit.
     async def claim(prompt, system):
         if THREAD["text"] in prompt:
             sent.append(prompt)
@@ -544,7 +543,7 @@ def test_an_endpoint_outage_over_several_batches_names_no_source(tmp_path, monke
 
     async def claim(prompt, system):
         sent.append(prompt)
-        await until(lambda: len(sent) % parallelism == 0)  # At parallelism 2 both calls are in flight before either fails.
+        await until(lambda: len(sent) % parallelism == 0)
         return unavailable()
 
     run = served(tmp_path, monkeypatch, capsys, claim, parallelism=parallelism)
@@ -614,7 +613,7 @@ def test_a_rejected_request_fails_only_its_source_and_another_sources_retry_afte
             raise httpx.ReadTimeout("timed out")
         return answered(JOINED(prompt, system))
 
-    async def waiting(delay, result=None):  # The timed-out call's retry waits until the thread's call is rejected.
+    async def waiting(delay, result=None):
         await until(lambda: rejected)
 
     monkeypatch.setattr(graph.context.asyncio, "sleep", waiting)
