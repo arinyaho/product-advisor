@@ -677,6 +677,11 @@ def same(value):
     return key(value) if isinstance(value, str) else value
 
 
+def value_key(value):
+    """The value as the engine compares it, so two values share it exactly when they are the same value."""
+    return json.dumps(same(value), ensure_ascii=False, sort_keys=True)
+
+
 def whole(value):
     return tuple(sorted(same(value).items()))
 
@@ -773,10 +778,12 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
         return (max(times, default=datetime.min.replace(tzinfo=timezone.utc)), -sources.index(claim.source_id),
                 chunk_ids.index(claim.chunk_id), normal(rendered(corpus, corpus.chunks[claim.chunk_id]["text"])).rfind(claim.quote))
 
-    def shown(claim, **label):
-        row = corpus.records[claim.source_id]
+    def shown(claim, given, **label):
+        row, stated = corpus.records[claim.source_id], value_key(claim.value)
         return {**label, **(claim.value if isinstance(claim.value, dict) else {"value": claim.value}), "quote": claim.quote,
-                **({"unit_quote": claim.unit_quote} if claim.attribute in AMOUNTS else {}),
+                **({"unit_quote": claim.unit_quote} if claim.attribute in AMOUNTS else {}), "key": stated,
+                "urls": list(dict.fromkeys(corpus.records[other.source_id]["url"] for other in given
+                                           if other.source_id == claim.source_id or value_key(other.value) == stated)),
                 "url": row["url"], "title": row["title"]}
 
     named = await project_names(corpus, rag, nodes)
@@ -803,15 +810,19 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
                 else:
                     keys.add(row_key)
                     rows.append(claim)
-            conflicts += [shown(claim, attribute=attribute) for claim in disagreeing] + [
-                shown(claim, attribute=attribute) for claim in given if claim.source_id != given[0].source_id
-                and all(same(claim.value) != same(row.value) for row in rows)]
-            values = [shown(claim) for claim in rows]
+            disagreeing += [claim for claim in given if claim.source_id != given[0].source_id
+                            and all(same(claim.value) != same(row.value) for row in rows)]
+            once = {}
+            for claim in disagreeing:
+                once.setdefault((value_key(claim.value), claim.source_id), claim)
+            conflicts += [shown(claim, given, attribute=attribute) for claim in once.values()]
+            values = [shown(claim, given) for claim in rows]
             project[field] = values if identity else next(iter(values), None)
         within = set().union(*(held[name] for name in names))
         listed.append(project | {"conflicts": conflicts, "sources": [
             {"url": row["url"], "title": row["title"],
-             "document": {**documents[source].value, "quote": documents[source].quote} if source in documents else None}
+             "document": {**documents[source].value, "quote": documents[source].quote,
+                          "key": value_key(documents[source].value)} if source in documents else None}
             for source, row in corpus.records.items() if source in within and approved(row)]})
     current = stage()
     failing = {source: failure for source, failure in (claimed["failures"] if claimed["stage"] == current else {}).items()
