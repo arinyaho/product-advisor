@@ -108,7 +108,7 @@ class Failure(TypedDict):
     documents: list[str]
     names: list[str]
     failed_at: str
-    error: str
+    error: str | None
     failed_reads: int
 
 
@@ -123,10 +123,11 @@ class Claims(TypedDict):
     failures: dict[str, Failure]
 
 
-FAILED = object()
-CUT_OFF = object()
+ENDPOINT_FAILED = object()
 UNASKED = object()
-CUT_OFF_ERROR = "claim_reply_cut_off"
+# A read fails for a reason in its source only when the endpoint answered its call; ask returns the failure's code.
+SOURCE_FAILURES = {context.ReplyCutOff: "claim_reply_cut_off", context.ReplyRefused: "claim_reply_refused",
+                   context.RequestRejected: "claim_request_rejected"}
 NAMED_FAILURES = 2
 
 
@@ -250,19 +251,24 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             text = "\n\n".join(f"[chunk {number}]\n{corpus.chunks[chunk_ids[number - 1]]['text']}" for number in window)
             try:
                 reply = await models.extract(text, system_prompt=PROMPT + " " + json.dumps(named[source], ensure_ascii=False),
-                                             retry_cut_off=False)
+                                             source_call=True)
+            except tuple(SOURCE_FAILURES) as error:
+                return SOURCE_FAILURES[type(error)]
             except context.CallRefused:
                 return UNASKED
             except Exception:
-                return FAILED
+                return ENDPOINT_FAILED
             finally:
                 try_write(report)
         if not isinstance(reply, TruncatedResponse):
             return parse(reply)
         if len(window) == 1:
-            return CUT_OFF
+            return SOURCE_FAILURES[context.ReplyCutOff]
         halves = await asyncio.gather(ask(source, window[:len(window) // 2]), ask(source, window[len(window) // 2:]))
-        for outcome in (FAILED, CUT_OFF, UNASKED, None):
+        for half in halves:
+            if isinstance(half, str):
+                return half
+        for outcome in (ENDPOINT_FAILED, UNASKED, None):
             if outcome in halves:
                 return outcome
         return halves[0] + halves[1]
@@ -279,12 +285,13 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     def finish(source):
         nonlocal dropped
         answered = [(window, replies[source][number]) for number, window in enumerate(asks[source])]
-        if any(rows is FAILED or rows is CUT_OFF for _, rows in answered):
-            error = ((models.failure_code or "local_extraction_failed") if any(rows is FAILED for _, rows in answered)
-                     else CUT_OFF_ERROR)
-            reads = failures[source]["failed_reads"] + 1 if source in failures else 1
+        errors = [rows for _, rows in answered if isinstance(rows, str)]
+        if errors or any(rows is ENDPOINT_FAILED for _, rows in answered):
+            # A call the endpoint failed counts no read against the source but still moves it behind the others.
+            held = failures.get(source, {"error": None, "failed_reads": 0})
             failed[source] = {"stage": current, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat(),
-                              "error": error, "failed_reads": reads}
+                              "error": errors[0] if errors else held["error"],
+                              "failed_reads": held["failed_reads"] + bool(errors)}
             try_write(record, store, {}, {source: failed[source]})
             return
         if any(rows is UNASKED for _, rows in answered):

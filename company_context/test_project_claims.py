@@ -477,39 +477,44 @@ def test_a_source_whose_read_keeps_failing_leaves_the_other_sources_read(tmp_pat
     assert reply["projects"][0]["formal_name"] == shown(DOCUMENT, value=FORMAL, quote=NAMED)
 
 
+def failing(source):
+    return {"url": source["url"], "title": source["title"]}
+
+
 def test_a_source_whose_read_failed_in_the_last_two_batches_is_named_with_its_failure_until_a_batch_reads_it(
         tmp_path, monkeypatch, capsys):
-    reads, failing = [], {"document": 1, "thread": 2}
+    reads, refusing = [], {"document": 1, "thread": 2}
 
     def claim(prompt, system):
         reads.append("thread" if THREAD["text"] in prompt else "document")
-        if failing[reads[-1]]:
-            failing[reads[-1]] -= 1
-            return unavailable()
+        if refusing[reads[-1]]:
+            refusing[reads[-1]] -= 1
+            return answered("", "content_filter")
         return answered(JOINED(prompt, system))
 
     run = served(tmp_path, monkeypatch, capsys, claim)
     batch, previous, named = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}, {}, []
-    for number in range(1, 5):
+    for number in range(1, 4):
         run("build-batch", f"generation-{number}", batch | previous)
         previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
         named.append(json.loads(run("projects", f"generation-{number}", {}))["failed_sources"])
     assert reads == ["document", "thread", "document", "thread", "thread"]
-    thread = {"url": THREAD["url"], "title": THREAD["title"], "error": "local_model_http_error", "failed_reads": 2}
-    assert named == [[], [], [thread], []]
-    assert json.loads(run("projects", "generation-3", {"exclude": [THREAD["source_id"]]}))["failed_sources"] == []
+    assert named == [[], [failing(THREAD) | {"error": "claim_reply_refused", "failed_reads": 2}], []]
+    assert json.loads(run("projects", "generation-2", {"exclude": [THREAD["source_id"]]}))["failed_sources"] == []
     monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
-    assert json.loads(run("projects", "generation-3", {}))["failed_sources"] == []
+    assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == []
 
 
-def test_a_source_whose_waiting_call_is_refused_after_another_sources_call_failed_is_not_named(tmp_path, monkeypatch, capsys):
+async def until(condition, sleep=asyncio.sleep):
+    for _ in range(1000):
+        if condition():
+            return
+        await sleep(0)
+
+
+def test_an_endpoint_failure_while_another_sources_call_waits_out_its_limit_names_neither_source(
+        tmp_path, monkeypatch, capsys):
     sent, limited, failed = [], [], []
-
-    async def until(condition):
-        for _ in range(1000):
-            if condition():
-                return
-            await asyncio.sleep(0)
 
     # Both calls are sent before either is answered, so the thread's call fails while the document's waits out its limit.
     async def claim(prompt, system):
@@ -528,8 +533,102 @@ def test_a_source_whose_waiting_call_is_refused_after_another_sources_call_faile
         run("build-batch", f"generation-{number}", batch | previous)
         previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
     assert (len(limited), len(failed)) == (2, 2)
+    reply = json.loads(run("projects", "generation-2", {}))
+    assert (reply["failed_sources"], reply["pending_sources"]) == ([], 2)
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+@pytest.mark.parametrize("count", (2, 3))
+def test_an_endpoint_outage_over_several_batches_names_no_source(tmp_path, monkeypatch, capsys, parallelism, count):
+    sent = []
+
+    async def claim(prompt, system):
+        sent.append(prompt)
+        await until(lambda: len(sent) % parallelism == 0)  # At parallelism 2 both calls are in flight before either fails.
+        return unavailable()
+
+    run = served(tmp_path, monkeypatch, capsys, claim, parallelism=parallelism)
+    batch, previous = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}, {}
+    for number in range(1, count + 1):
+        built = json.loads(run("build-batch", f"generation-{number}", batch | previous))
+        previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
+        reply = json.loads(run("projects", f"generation-{number}", {}))
+        assert (built["claims_error"], reply["failed_sources"], reply["pending_sources"]) == ("local_model_http_error", [], 2)
+    assert len(sent) == count * parallelism
+
+
+def test_a_one_chunk_reply_cut_off_before_its_first_line_fails_only_its_own_source(tmp_path, monkeypatch, capsys):
+    asked = []
+
+    def claim(prompt, system):
+        asked.append("thread" if THREAD["text"] in prompt else "document")
+        if asked[-1] == "document":
+            return answered('{"chunk": 1, "project": "' + FORMAL[:5], "length")
+        return answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}
+    built = json.loads(run("build-batch", "generation-1", batch))
+    assert (sorted(asked), built["claims_remaining"]) == (["document", "thread"], 1)
+    run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")})
+    assert asked[2:] == ["document"]
     assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == [
-        {"url": THREAD["url"], "title": THREAD["title"], "error": "local_model_http_error", "failed_reads": 2}]
+        failing(DOCUMENT) | {"error": "claim_reply_cut_off", "failed_reads": 2}]
+
+
+REFUSALS = (
+    lambda: httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": None, "refusal": "No."}}]}),
+    lambda: answered("", "content_filter"),
+)
+
+
+@pytest.mark.parametrize("refusal", REFUSALS, ids=("refusal", "content_filter"))
+def test_a_source_the_model_refuses_in_two_batches_is_named_and_the_other_source_is_read(
+        tmp_path, monkeypatch, capsys, refusal):
+    asked = []
+
+    def claim(prompt, system):
+        asked.append("thread" if THREAD["text"] in prompt else "document")
+        return refusal() if asked[-1] == "document" else answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}
+    built = json.loads(run("build-batch", "generation-1", batch))
+    assert (sorted(asked), built["claims_remaining"]) == (["document", "thread"], 1)
+    run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")})
+    assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == [
+        failing(DOCUMENT) | {"error": "claim_reply_refused", "failed_reads": 2}]
+
+
+def test_a_rejected_request_fails_only_its_source_and_another_sources_retry_after_a_timeout_is_sent(
+        tmp_path, monkeypatch, capsys):
+    calls, rejected = [], []
+
+    async def claim(prompt, system):
+        calls.append("thread" if THREAD["text"] in prompt else "document")
+        if calls[-1] == "thread":
+            await until(lambda: "document" in calls)
+            rejected.append(prompt)
+            return httpx.Response(400, json={"error": {"message": "bad request"}})
+        if calls.count("document") == 1:
+            raise httpx.ReadTimeout("timed out")
+        return answered(JOINED(prompt, system))
+
+    async def waiting(delay, result=None):  # The timed-out call's retry waits until the thread's call is rejected.
+        await until(lambda: rejected)
+
+    monkeypatch.setattr(graph.context.asyncio, "sleep", waiting)
+    run = served(tmp_path, monkeypatch, capsys, claim, parallelism=2)
+    batch = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}
+    built = json.loads(run("build-batch", "generation-1", batch))
+    assert (calls, built["claims_remaining"]) == (["document", "thread", "document"], 1)
+    run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")})
+    assert calls[3:] == ["thread"]
+    assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == [
+        failing(THREAD) | {"error": "claim_request_rejected", "failed_reads": 2}]
+    store = json.loads((tmp_path / "generations" / graph.CLAIM_STORE).read_text())
+    assert {source: failure["error"] for source, failure in store["failures"].items()} == {
+        THREAD["source_id"]: "claim_request_rejected"}
 
 
 def test_a_claim_reply_of_one_chunk_cut_off_leaves_the_source_unread_without_asking_it_again(tmp_path, monkeypatch, capsys):
