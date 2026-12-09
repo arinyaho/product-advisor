@@ -251,6 +251,8 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             try:
                 reply = await models.extract(text, system_prompt=PROMPT + " " + json.dumps(named[source], ensure_ascii=False),
                                              retry_cut_off=False)
+            except context.CallRefused:
+                return UNASKED
             except Exception:
                 return FAILED
             finally:

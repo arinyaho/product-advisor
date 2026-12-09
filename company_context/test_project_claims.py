@@ -502,6 +502,36 @@ def test_a_source_whose_read_failed_in_the_last_two_batches_is_named_with_its_fa
     assert json.loads(run("projects", "generation-3", {}))["failed_sources"] == []
 
 
+def test_a_source_whose_waiting_call_is_refused_after_another_sources_call_failed_is_not_named(tmp_path, monkeypatch, capsys):
+    sent, limited, failed = [], [], []
+
+    async def until(condition):
+        for _ in range(1000):
+            if condition():
+                return
+            await asyncio.sleep(0)
+
+    # Both calls are sent before either is answered, so the thread's call fails while the document's waits out its limit.
+    async def claim(prompt, system):
+        if THREAD["text"] in prompt:
+            sent.append(prompt)
+            await until(lambda: len(limited) == len(sent))
+            failed.append(prompt)
+            return unavailable()
+        await until(lambda: len(sent) > len(limited))
+        limited.append(prompt)
+        return httpx.Response(429, headers={"Retry-After": "30"}, json={"error": {"message": "limited"}})
+
+    run = served(tmp_path, monkeypatch, capsys, claim, parallelism=2)
+    batch, previous = {"revision": "a" * 64, "records": [DOCUMENT, THREAD]}, {}
+    for number in (1, 2):
+        run("build-batch", f"generation-{number}", batch | previous)
+        previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
+    assert (len(limited), len(failed)) == (2, 2)
+    assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == [
+        {"url": THREAD["url"], "title": THREAD["title"], "error": "local_model_http_error", "failed_reads": 2}]
+
+
 def test_a_claim_reply_of_one_chunk_cut_off_leaves_the_source_unread_without_asking_it_again(tmp_path, monkeypatch, capsys):
     cut, asked = [True], []
 

@@ -347,6 +347,10 @@ class ReplyCutOff(RuntimeError):
     pass
 
 
+class CallRefused(RuntimeError):
+    """The call was never sent: an earlier call failed, or the call limit or budget is spent."""
+
+
 class Spend:
     def __init__(self, budget):
         self.cost, self.budget = 0.0, budget
@@ -449,7 +453,7 @@ class Models:
         with self.ledger() as stream:
             self.restore_receipts(stream)
             if self.failed or self.calls >= self.max_calls or self.spend.cost + amount > self.spend.budget:
-                raise RuntimeError("Model call limit reached or a previous request failed; no automatic replay")
+                raise CallRefused("Model call limit reached or a previous request failed; no automatic replay")
             self.calls += 1
             self.spend.cost += amount
             receipt = {"call": self.calls, "model": model, "endpoint": endpoint, "status": "pending_cost_unknown", "charged_or_estimated_usd": amount}
