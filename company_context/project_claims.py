@@ -65,7 +65,6 @@ MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has alr
 LIABILITY = r"\)?(?:\([^()]*\))?\s*(?:법|보험)(?:에서|에|으로|로)?(?:은|는|이|가|을|를|의|과|와|도)?(?![가-힣])"
 ROLE = re.compile(rf"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:PM|PL(?!{LIABILITY})|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
                   r"|담당자?|(?:사업|총괄)\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
-# A manager value names nobody when any of its words, without brackets and the punctuation around it, is one of these in any case.
 UNNAMED = ("미정", "공석", "미지정", "미배정", "없음", "추후", "예정", "TBD", "TBA", "TBC", "N/A")
 NAMED_KIND = re.compile(r"(?P<change_approval>변경\s*(?:승인|협약))|(?P<agreement_plan>협약|계획서)|(?P<proposal>제안서|신청서)")
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
@@ -137,7 +136,7 @@ ENDPOINT_FAILED = object()
 UNASKED = object()
 SOURCE_FAILURES = {context.ReplyCutOff: "claim_reply_cut_off", context.ReplyRefused: "claim_reply_refused",
                    context.RequestRejected: "claim_request_rejected"}
-SOURCE_CAUSES = {code: cause.__name__ for cause, code in SOURCE_FAILURES.items()}  # As a call's receipt names its failure.
+SOURCE_CAUSES = {code: cause.__name__ for cause, code in SOURCE_FAILURES.items()}
 # The code a batch reports when every call it sent failed alike, which points at the endpoint rather than the sources.
 ENDPOINT_FAILURES = {"claim_request_rejected": "local_model_http_error"}
 NAMED_FAILURES = 2
@@ -250,7 +249,6 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
                 if made_now(failure, source) and failure.get("stage") == current}
 
     def waiting(source, failing):
-        """Whether the build can still read the source: it has no entry of this stage and did not fail in itself in the build."""
         return entries.get(source, {}).get("stage") != current and failing.get(source, {}).get("build") != build
 
     chosen, chunks = [], 0
@@ -262,7 +260,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             break
         chosen.append(source)
     limit = asyncio.Semaphore(parallelism)
-    replied = False  # Whether any claim call got a whole reply.
+    replied = False
 
     async def ask(source, window):
         nonlocal replied
@@ -299,7 +297,6 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
 
     asks = {source: list(windows(corpus, corpus.source_chunks[source])) for source in chosen}
     replies, read, failed, dropped = {source: {} for source in chosen}, {}, {}, 0
-    # The sources an endpoint failure or a refused call left unread, and the code of each source that failed in itself.
     stopped, in_source = set(), {}
 
     def failure(source, error):
@@ -325,7 +322,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         if errors:
             in_source[source] = errors[0]
         if errors or any(rows is ENDPOINT_FAILED for _, rows in answered):
-            # Kept for the stage's last save, after the endpoint judgment, so a stopped batch never stores a failure it uncounts.
+            # Saved only by the stage's last save, since the endpoint judgment below may drop it.
             failed[source] = failure(source, errors[0] if errors else None)
             return
         if source in stopped:
@@ -353,12 +350,11 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
 
     await asyncio.gather(*(answer(source, number) for source in chosen for number in range(len(asks[source]))))
     error, logged = None, None
-    # A source that failed in itself in an earlier build is judged on its own, so two such sources, the only ones left
-    # unread once the others are read, still count their reads; the sources with no such failure tell an endpoint apart.
+    # Only sources with no earlier failed read can point at the endpoint, so two sources that keep failing alone still count.
     fresh = {source: code for source, code in in_source.items() if not failures.get(source, {}).get("failed_reads")}
     if not replied and len(fresh) > 1 and len(set(fresh.values())) == 1:
-        # Every call failed alike over several fresh sources, as a misconfigured endpoint fails them, so no source that
-        # failed so is recorded, also when another call stopped the batch at the endpoint.
+        # No reply and several fresh sources failing alike is how a misconfigured endpoint fails, so none of those sources
+        # is recorded, even when the batch also stopped at the endpoint.
         code = next(iter(fresh.values()))
         judged = {source for source, value in in_source.items() if value == code}
         failed = {source: value for source, value in failed.items() if source not in judged}

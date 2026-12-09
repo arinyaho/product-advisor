@@ -483,7 +483,6 @@ def test_a_source_whose_read_keeps_failing_leaves_the_other_sources_read(tmp_pat
 
 
 def after(tmp_path, number):
-    """The next build over generation `number`."""
     return {"build": f"build-{number + 1}", "previous": str(tmp_path / "generations" / f"generation-{number}")}
 
 
@@ -839,7 +838,7 @@ def test_a_source_is_named_only_after_it_failed_in_two_builds_however_many_batch
 
     run = served(tmp_path, monkeypatch, capsys, claim)
     previous, named = {}, []
-    for number, build_id in enumerate("aab", 1):  # Two batches of one build, then the next build.
+    for number, build_id in enumerate("aab", 1):
         run("build-batch", f"generation-{number}",
             {"revision": "a" * 64, "build": f"build-{build_id}", "records": [DOCUMENT, THREAD]} | previous)
         previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
