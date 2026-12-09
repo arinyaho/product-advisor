@@ -40,7 +40,7 @@ RESPONSE_STORE = "extraction-responses.json"
 FAILURE_LOG = "graph-failures.log"
 CLAIMS = "claims.json"
 CLAIM_STORE = "claim-responses.json"
-NO_CLAIMS = {"stage": None, "sources": {}}
+NO_CLAIMS = {"stage": None, "sources": {}, "failures": {}}
 
 
 class FailureDiagnostics:
@@ -51,7 +51,8 @@ class FailureDiagnostics:
     def record_receipt(self, receipt):
         super().record_receipt(receipt)
         self.cut_off_replies += bool(receipt.get("cut_off_reply_used"))
-        if (receipt["status"] in ("completed", "chat_retry_cost_reserved")
+        # A source failure leaves the client taking calls, so the batch reports the endpoint failure that stopped it, if any.
+        if (receipt["status"] in ("completed", "chat_retry_cost_reserved") or receipt.get("source_failure")
                 or receipt.get("embedding_backup") == "completed" or self.failure_code):
             return
         status, error = receipt.get("http_status"), receipt.get("error_type")
@@ -467,8 +468,8 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             # models.calls counts a call when it starts; less the calls in flight, it rises as each call is answered.
             private_textbooks.write(written, progress | {"model_calls": models.calls - len(models.active_calls)})
 
-        sources, counts = await project_claims.extract(corpus, rag, models, nodes, store, requested, parallelism, report)
-        private_textbooks.write(root / CLAIMS, {"stage": project_claims.stage(), "sources": sources})
+        claimed, counts = await project_claims.extract(corpus, rag, models, nodes, store, requested, parallelism, report)
+        private_textbooks.write(root / CLAIMS, claimed)
         if counts["claims_error"]:
             record_failure(root, "build-batch",
                            json.dumps({"claims_error": counts["claims_error"], **(models.failure_detail or {})}))

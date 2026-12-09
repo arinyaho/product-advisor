@@ -42,6 +42,7 @@ CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
     "end_turn", "max_tokens", "stop_sequence", "tool_use", "safety",
     "internal_server_error", "server_error", "overloaded_error",
 }
+CHAT_REFUSALS = {"content_filter", "refusal", "safety"}
 CHAT_TIMEOUTS = {"ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout"}
 CHUNK_CHARACTERS = 1600
 PROGRESS_SECONDS = 3
@@ -347,6 +348,18 @@ class ReplyCutOff(RuntimeError):
     pass
 
 
+class ReplyRefused(RuntimeError):
+    pass
+
+
+class RequestRejected(RuntimeError):
+    pass
+
+
+class CallRefused(RuntimeError):
+    pass
+
+
 class Spend:
     def __init__(self, budget):
         self.cost, self.budget = 0.0, budget
@@ -426,6 +439,7 @@ class Models:
         self.spend.cost = sum(row["charged_or_estimated_usd"] for row in latest.values())
         self.failed = self.failed or any(
             row["status"] != "completed"
+            and not row.get("source_failure")
             and row["call"] not in reserved_retries
             and not (row["status"] == "pending_cost_unknown" and row["call"] in self.active_calls)
             and not (row["status"] == "reviewed_failure_cost_reserved" and row.get("operator_review"))
@@ -449,7 +463,7 @@ class Models:
         with self.ledger() as stream:
             self.restore_receipts(stream)
             if self.failed or self.calls >= self.max_calls or self.spend.cost + amount > self.spend.budget:
-                raise RuntimeError("Model call limit reached or a previous request failed; no automatic replay")
+                raise CallRefused("Model call limit reached or a previous request failed; no automatic replay")
             self.calls += 1
             self.spend.cost += amount
             receipt = {"call": self.calls, "model": model, "endpoint": endpoint, "status": "pending_cost_unknown", "charged_or_estimated_usd": amount}
@@ -491,7 +505,7 @@ class Models:
         if kind == "chat": payload["provider"]["require_parameters"] = True
         return amount + prices["request"] + .000001
 
-    async def request(self, kind, endpoint, payload, *, retry_cut_off=True):
+    async def request(self, kind, endpoint, payload, *, source_call=False):
         fallback = self.embedding_fallback_url if kind == "embedding" and self.authorize else None
         if self.ingestion and (kind == "chat" or self.authorize and self.config.get("external_provider") == "openrouter"):
             if kind == "embedding":
@@ -500,12 +514,12 @@ class Models:
             else:
                 backoffs = (5,)
             for backoff in backoffs:
-                output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback, retry_cut_off=retry_cut_off)
+                output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback, source_call=source_call)
                 if delay is None:
                     return output
                 fallback = None
                 await asyncio.sleep(delay)
-        output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback)
+        output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback, source_call=source_call)
         return output
 
     def authorize_dispatch(self):
@@ -534,7 +548,7 @@ class Models:
         key_file = self.config.get(kind + "_key_file")
         return {"Authorization": "Bearer " + Path(key_file).read_text().strip()} if key_file else {}
 
-    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, *, chat_rate_limit=None, retry_cut_off=True):
+    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, *, chat_rate_limit=None, source_call=False):
         self.authorize_dispatch()
         reserve = self.price_reservation(kind, payload)
         base = validate_model_url(self.config[kind + "_url"])
@@ -634,7 +648,7 @@ class Models:
                     ):
                         failure = "Internal extraction was empty or truncated"
                         if (response.status_code == 200 and backoff is not None and retryable_chat_reply(receipt)
-                                and (retry_cut_off or receipt["finish_reason"] != "length")):
+                                and not (source_call and receipt["finish_reason"] == "length")):
                             self.spend.cost += reserve - cost
                             receipt.update(status="chat_retry_cost_reserved", charged_or_estimated_usd=reserve)
                             return None, backoff
@@ -645,7 +659,13 @@ class Models:
                             print(f"Model call {receipt['call']} was cut off; its complete lines were returned",
                                   file=sys.stderr)
                             return TruncatedResponse(complete_lines), None
-                        raise ReplyCutOff(failure) if receipt["finish_reason"] == "length" else ValueError(failure)
+                        if receipt["finish_reason"] == "length":
+                            raise ReplyCutOff(failure)
+                        reasons = {receipt["finish_reason"], receipt["native_finish_reason"]}
+                        if (receipt["refusal_present"] or reasons & CHAT_REFUSALS
+                                or receipt["finish_reason"] == "stop" and not receipt["has_content"]):
+                            raise ReplyRefused(failure)
+                        raise ValueError(failure)
                 else:
                     output = self.embedding_array(result, payload["input"])
                 receipt["status"] = "completed"
@@ -664,16 +684,20 @@ class Models:
                 if recovered is not None:
                     receipt["embedding_backup"] = "completed"
                     return recovered, None
+            cause = RequestRejected if receipt.get("http_status") in (400, 413, 422) else type(error)
+            if source_call and cause in (ReplyCutOff, ReplyRefused, RequestRejected):
+                receipt["source_failure"] = True
+                raise cause(failure) from None
             self.failed = True
-            raise (ReplyCutOff if isinstance(error, ReplyCutOff) else RuntimeError)(failure) from None
+            raise (ReplyCutOff if cause is ReplyCutOff else RuntimeError)(failure) from None
         finally:
             self.record_receipt(receipt)
 
-    async def extract(self, prompt, system_prompt=None, history_messages=None, *, retry_cut_off=True, **kwargs):
+    async def extract(self, prompt, system_prompt=None, history_messages=None, *, source_call=False, **kwargs):
         messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + (history_messages or []) + [{"role": "user", "content": prompt}]
         model = self.config["chat_model"]
         payload = {"model": model, "messages": messages, **extraction_options(self.config)}
-        return await self.request("chat", "/chat/completions", payload, retry_cut_off=retry_cut_off)
+        return await self.request("chat", "/chat/completions", payload, source_call=source_call)
 
     async def embed(self, texts):
         return await self.request("embedding", "/embeddings", {"model": self.config["embedding_model"], "input": texts})

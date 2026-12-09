@@ -7,7 +7,7 @@ import json
 import httpx
 import pytest
 
-from company_context.context import Models
+from company_context.context import Models, ReplyRefused
 
 
 def config():
@@ -540,3 +540,19 @@ def test_a_graph_build_asks_once_more_when_an_extraction_times_out(monkeypatch, 
         with pytest.raises(RuntimeError):
             asyncio.run(model.extract("synthetic input"))
     assert (len(calls), waits, model.failed) == (2, [5], result is None)
+
+
+def test_a_source_call_answered_empty_after_its_retry_fails_only_that_call(monkeypatch, tmp_path):
+    async def post(self, url, **kwargs):
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"choices": [{"finish_reason": "stop", "message": {"content": ""}}]})
+    async def wait(seconds):
+        pass
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(asyncio, "sleep", wait)
+    async def run():
+        provider = Models(config(), receipts=tmp_path / "receipts.jsonl", ingestion=True)
+        with pytest.raises(ReplyRefused):
+            await provider.extract("synthetic input", source_call=True)
+        assert not provider.failed
+        assert not Models(config(), receipts=tmp_path / "receipts.jsonl").failed
+    asyncio.run(run())
