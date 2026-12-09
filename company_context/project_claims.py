@@ -342,7 +342,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
 
     async def answer(source, number):
         replies[source][number] = await ask(source, asks[source][number])
-        # Nothing between the reply and here yields, so a batch stopped at any call has stored every source answered before it.
+        # Nothing between the reply and here yields, so a batch stopped at any call has stored every source read before it.
         if len(replies[source]) == len(asks[source]):
             finish(source)
 
