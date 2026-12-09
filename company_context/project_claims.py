@@ -699,7 +699,7 @@ def fields(value, quote, **checks):
 CHECKS = {
     "formal_name": text, "total_period": total_period, "alias": text, "client": real_name, "sector": one_of(*SECTORS),
     "kind": one_of(*KINDS), "total_budget": amount,
-    "org_budget": lambda value, quote: fields(value, quote, name=text, amount=amount),
+    "org_budget": lambda value, quote: fields(value, quote, name=real_name, amount=amount),
     "annual_budget": annual_budget,
     "deadline": lambda value, quote: fields(value, quote, date=lambda value, quote: day(value, quote, due=True), what=text),
     "participant_org": lambda value, quote: fields(value, quote, name=real_name, role=one_of(*ORGANIZATION_ROLES)),
@@ -718,6 +718,29 @@ async def entity_sources(corpus, rag, nodes):
                    for chunk in {*node.get("source_id", "").split("<SEP>"), *(row or {}).get("chunk_ids", [])}
                    if chunk in corpus.native_chunks}
             for (name, node), row in zip(held.items(), tracked)}
+
+
+def resolved(claims, names):
+    """Files the claims one source states under a generic name under the one 사업 that source gives that name as an alias or
+    formal name, as 가온 열지도 구축사업(이하 본 사업) does, and drops them when the source gives it to none or to several.
+    `names` are the Project names the source holds."""
+    given = {}
+    for claim in claims:
+        if claim.attribute not in ("formal_name", "alias") or generic(claim.project) == generic(claim.value):
+            continue
+        if generic(claim.value):
+            given.setdefault(name_key(claim.value), set()).add(claim.project)
+        else:
+            given.setdefault(name_key(claim.project), set()).update(
+                name for name in names if not generic(name) and name_key(name) == name_key(claim.value))
+    kept = []
+    for claim in claims:
+        projects = given.get(name_key(claim.project), ())
+        if not generic(claim.project):
+            kept.append(claim)
+        elif len({name_key(name) for name in projects}) == 1:
+            kept.append(claim._replace(project=min(projects)))  # Names of one spelling are one 사업.
+    return kept
 
 
 def groups(names, claims, named):
@@ -830,8 +853,10 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
         value = corpus.records[claim.source_id]["updated_at"]
         return context.timestamp(value) if value else datetime.min.replace(tzinfo=timezone.utc)
 
-    found = sorted((Claim(**row) for entry in entries.values() for row in entry["claims"]
-                    if row["project"] in held and approved(corpus.records[row["source_id"]])), key=updated, reverse=True)
+    named = await project_names(corpus, rag, nodes)
+    found = sorted((claim for source, entry in entries.items()
+                    for claim in resolved([Claim(**row) for row in entry["claims"]], named.get(source, ()))
+                    if claim.project in held and approved(corpus.records[source])), key=updated, reverse=True)
     stating = {}
     for claim in found:
         if claim.attribute == "document" and corpus.records[claim.source_id]["source_type"] in DOCUMENT_TYPES:
@@ -867,7 +892,6 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
                 **({"unit_quote": claim.unit_quote} if claim.attribute in AMOUNTS else {}), "key": stated,
                 "urls": list(by_key[stated]), "url": row["url"], "title": row["title"]}
 
-    named = await project_names(corpus, rag, nodes)
     listed = []
     for names in groups(held, found, named):
         stated = [claim for claim in found if claim.project in names]

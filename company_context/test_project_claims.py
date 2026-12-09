@@ -1231,7 +1231,8 @@ def test_a_generic_name_with_a_client_is_not_listed(tmp_path, profile, name):
 @pytest.mark.parametrize(("attribute", "value", "quote"), (
     ("client", "미정", "발주처: 미정 (추후 공고)"), ("client", "없음", "발주처: 없음, 내부 검토용"),
     ("client", "TBD", "ABC-1234 client: TBD"), ("participant_org", {"name": "TBD", "role": "주관"}, "주관기관: TBD 로 둔다"),
-    ("participant_org", {"name": "미정", "role": "수요처"}, "수요처: 미정 (협의 중)"), ("total_budget", 0, "총사업비: 0원")))
+    ("participant_org", {"name": "미정", "role": "수요처"}, "수요처: 미정 (협의 중)"), ("total_budget", 0, "총사업비: 0원"),
+    ("org_budget", {"name": "미정", "amount": 100_000_000}, "| 미정 | 1억원 |")))
 def test_a_client_participant_or_budget_that_names_none_is_no_evidence(tmp_path, profile, attribute, value, quote):
     document = DOCUMENT | {"text": f"{FORMAL} 안내. {quote}"}
     models, _ = chat(stating((FORMAL, attribute, value, quote)), entities=((FORMAL, FORMAL, "Project"),))
@@ -1303,6 +1304,31 @@ def test_projects_that_call_themselves_본_사업_and_본_과제_stay_apart_and_
     root, _ = build(tmp_path, "generation", [DOCUMENT | {"text": first}, other_document(second),
                                              THREAD | {"text": meeting}], models, profile)
     assert [project["names"] for project in listed(root, models, profile)["projects"]] == [["스마트공장 구축"], ["의료 영상 판독"]]
+
+
+@pytest.mark.parametrize("given", (
+    ("가온 열지도 구축사업", "alias", "본 사업"), ("가온 열지도 구축사업", "formal_name", "본 사업"),
+    ("본 사업", "formal_name", "가온 열지도 구축사업")))
+def test_a_claim_under_본_사업_belongs_to_the_one_사업_its_own_source_calls_본_사업(tmp_path, profile, given):
+    named = "가온 열지도 구축사업(이하 '본 사업'이라 한다)의 수행 계획을 정한다."
+    ordered = "본 사업의 발주처는 누리시청이다."
+    document = DOCUMENT | {"text": f"{named} {ordered}"}
+    models, _ = chat(stating((*given, named), ("본 사업", "client", "누리시청", ordered)),
+                     entities=(("가온 열지도", "가온 열지도 구축사업", "Project"), ("본 사업", "본 사업", "Project")))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    assert [(project["names"], project["client"]) for project in listed(root, models, profile)["projects"]] == [
+        (["가온 열지도 구축사업"], shown(document, value="누리시청", quote=ordered))]
+
+
+def test_a_claim_under_본_사업_is_dropped_when_its_source_calls_two_사업_본_사업(tmp_path, profile):
+    named = "가온 열지도 구축사업(이하 '본 사업')과 나래 플랫폼 과제(이하 '본 사업')를 함께 다룬다."
+    ordered = "본 사업의 발주처는 누리시청이다."
+    models, _ = chat(stating(("가온 열지도 구축사업", "alias", "본 사업", named), ("나래 플랫폼 과제", "alias", "본 사업", named),
+                             ("본 사업", "client", "누리시청", ordered)),
+                     entities=(("가온 열지도", "가온 열지도 구축사업", "Project"), ("나래 플랫폼", "나래 플랫폼 과제", "Project"),
+                               ("본 사업", "본 사업", "Project")))
+    root, _ = build(tmp_path, "generation", [DOCUMENT | {"text": f"{named} {ordered}"}], models, profile)
+    assert listed(root, models, profile)["projects"] == []
 
 
 @pytest.mark.parametrize("written", (f"「{FORMAL}」", f"『{FORMAL}』", f"《{FORMAL}》", f"㈜{FORMAL}", f"（주）{FORMAL}"))
