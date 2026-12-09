@@ -14,7 +14,7 @@ from lightrag.utils import TruncatedResponse
 
 from company_context import context, keywords
 
-STAGE_NUMBER = 5
+STAGE_NUMBER = 6
 BATCH_CHUNKS = 3000
 WINDOW_CHARACTERS = 24_000
 MAX_NAMES = 50
@@ -59,10 +59,13 @@ DOCUMENT_TYPES = ("docs", "upload", "notion")
 MESSAGE_TYPES = ("slack", "user_update")
 FENCE = re.compile(r"```[A-Za-z]*")
 MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has already folded ㈜ and （주） to (주).
-# A word that names the person who runs a 사업, anywhere in a quote: PM, PL or project manager in any case but not 부PM, PMO
-# or a time or code such as PM 2시 and PM2.5, and the Korean titles but not a bare 매니저.
-ROLE = re.compile(r"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:P[ML]|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
+# A word that names the person who runs a 사업, anywhere in a quote: PM, PL or project manager in any case but not 부PM, PMO,
+# a time or code such as PM 2시 and PM2.5, or PL meaning product liability: PL, (PL) or PL(제조물책임), then 법 or 보험 ending
+# the word (PL법, PL 보험, PL법에), and the Korean titles but not a bare 매니저.
+LIABILITY = r"\)?(?:\([^()]*\))?\s*(?:법|보험)(?:에서|에|으로|로)?(?:은|는|이|가|을|를|의|과|와|도)?(?![가-힣])"
+ROLE = re.compile(rf"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:PM|PL(?!{LIABILITY})|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
                   r"|담당자?|(?:사업|총괄)\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
+UNNAMED = ("미정", "공석", "미지정", "미배정", "없음", "추후", "예정", "TBD", "TBA", "TBC", "N/A")
 NAMED_KIND = re.compile(r"(?P<change_approval>변경\s*(?:승인|협약))|(?P<agreement_plan>협약|계획서)|(?P<proposal>제안서|신청서)")
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 PROJECT = "project"  # LightRAG stores entity types in lower case.
@@ -115,6 +118,7 @@ class Failure(TypedDict):
     failed_at: str
     error: str | None
     failed_reads: int
+    build: str | None
 
 
 class Store(TypedDict):
@@ -132,6 +136,9 @@ ENDPOINT_FAILED = object()
 UNASKED = object()
 SOURCE_FAILURES = {context.ReplyCutOff: "claim_reply_cut_off", context.ReplyRefused: "claim_reply_refused",
                    context.RequestRejected: "claim_request_rejected"}
+SOURCE_CAUSES = {code: cause.__name__ for cause, code in SOURCE_FAILURES.items()}
+# The code a batch reports when every call it sent failed alike, which points at the endpoint rather than the sources.
+ENDPOINT_FAILURES = {"claim_request_rejected": "local_model_http_error"}
 NAMED_FAILURES = 2
 
 
@@ -140,7 +147,7 @@ def stage():
                 CURRENCY, YEAR, FENCE, MARKS, ROLE, NAMED_KIND)
     return context.digest({"number": STAGE_NUMBER, "prompt": PROMPT, "window": WINDOW_CHARACTERS, "names": MAX_NAMES,
                            "checks": [MIN_QUOTE, *(pattern.pattern for pattern in patterns), SCALES, AMOUNTS, SECTORS, KINDS,
-                                      ORGANIZATION_ROLES, RESEARCHER_ROLES, DOCUMENTS, MESSAGE_TYPES]})
+                                      ORGANIZATION_ROLES, RESEARCHER_ROLES, DOCUMENTS, MESSAGE_TYPES, UNNAMED]})
 
 
 def normal(text):
@@ -225,7 +232,10 @@ def save(store, read, failed, requested):
         journal(store).unlink(missing_ok=True)
 
 
-async def extract(corpus, rag, models, nodes, store, requested, parallelism, report) -> tuple[Claims, dict]:
+async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build) -> tuple[Claims, dict, dict | None]:
+    """Reads the claims of the sources not yet read under this stage. `build` is the caller's id for the build, the same in
+    each of its batches, so a source that failed in itself is not asked again in that build and counts one failed read.
+    Returns the claims, the reply's counts, and, when `claims_error` is set, what the failure log records of it."""
     current = stage()
     named = await project_names(corpus, rag, nodes)
     basis = {source: {"documents": [corpus.document_ids[source]], "names": names} for source, names in named.items()}
@@ -237,17 +247,23 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     entries = {source: entry for source, entry in held["entries"].items() if made_now(entry, source)}
     failures = {source: failure for source, failure in held["failures"].items()
                 if made_now(failure, source) and failure.get("stage") == current}
+
+    def waiting(source, failing):
+        return entries.get(source, {}).get("stage") != current and failing.get(source, {}).get("build") != build
+
     chosen, chunks = [], 0
     # Untried sources first, then the longest-failed, so one that keeps failing neither starves the others nor jumps the queue.
-    for source in sorted((source for source in named if entries.get(source, {}).get("stage") != current),
+    for source in sorted((source for source in named if waiting(source, failures)),
                          key=lambda source: failures.get(source, {}).get("failed_at", "")):
         chunks += len(corpus.source_chunks[source])
         if chosen and chunks > BATCH_CHUNKS:
             break
         chosen.append(source)
     limit = asyncio.Semaphore(parallelism)
+    replied = False
 
     async def ask(source, window):
+        nonlocal replied
         chunk_ids = corpus.source_chunks[source]
         async with limit:
             if models.failed:
@@ -266,6 +282,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             finally:
                 try_write(report)
         if not isinstance(reply, TruncatedResponse):
+            replied = True
             return parse(reply)
         if len(window) == 1:
             return SOURCE_FAILURES[context.ReplyCutOff]
@@ -280,6 +297,15 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
 
     asks = {source: list(windows(corpus, corpus.source_chunks[source])) for source in chosen}
     replies, read, failed, dropped = {source: {} for source in chosen}, {}, {}, 0
+    stopped, in_source = set(), {}
+
+    def failure(source, error):
+        """A read that failed in the source counts, once per build since the build does not choose the source again; an
+        endpoint failure, with no error, counts none, but its time still moves the source behind the untried ones."""
+        held = failures.get(source, {"error": None, "failed_reads": 0, "build": None})
+        return {"stage": current, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat(),
+                "error": error or held["error"], "failed_reads": held["failed_reads"] + (error is not None),
+                "build": build if error else held["build"]}
 
     def try_write(write, *args):
         try:
@@ -291,15 +317,15 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         nonlocal dropped
         answered = [(window, replies[source][number]) for number, window in enumerate(asks[source])]
         errors = [rows for _, rows in answered if isinstance(rows, str)]
+        if any(rows is ENDPOINT_FAILED or rows is UNASKED for _, rows in answered):
+            stopped.add(source)
+        if errors:
+            in_source[source] = errors[0]
         if errors or any(rows is ENDPOINT_FAILED for _, rows in answered):
-            # An endpoint failure counts no read against the source, but its time still moves the source behind the untried ones.
-            held = failures.get(source, {"error": None, "failed_reads": 0})
-            failed[source] = {"stage": current, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat(),
-                              "error": errors[0] if errors else held["error"],
-                              "failed_reads": held["failed_reads"] + bool(errors)}
-            try_write(record, store, {}, {source: failed[source]})
+            # Saved only by the stage's last save, since the endpoint judgment below may drop it.
+            failed[source] = failure(source, errors[0] if errors else None)
             return
-        if any(rows is UNASKED for _, rows in answered):
+        if source in stopped:
             return
         entry = {"stage": current, **basis[source], "status": "read", "claims": []}
         if any(rows is None for _, rows in answered):
@@ -318,19 +344,33 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
 
     async def answer(source, number):
         replies[source][number] = await ask(source, asks[source][number])
-        # Nothing between the reply and here yields, so a batch stopped at any call has stored every source answered before it.
+        # Nothing between the reply and here yields, so a batch stopped at any call has stored every source read before it.
         if len(replies[source]) == len(asks[source]):
             finish(source)
 
     await asyncio.gather(*(answer(source, number) for source in chosen for number in range(len(asks[source]))))
+    error, logged = None, None
+    # Only sources with no earlier failed read can point at the endpoint, so two sources that keep failing alone still count.
+    fresh = {source: code for source, code in in_source.items() if not failures.get(source, {}).get("failed_reads")}
+    if not replied and len(fresh) > 1 and len(set(fresh.values())) == 1:
+        # No reply and several fresh sources failing alike is how a misconfigured endpoint fails, so none of those sources
+        # is recorded, even when the batch also stopped at the endpoint.
+        code = next(iter(fresh.values()))
+        judged = {source for source, value in in_source.items() if value == code}
+        failed = {source: value for source, value in failed.items() if source not in judged}
+        error = ENDPOINT_FAILURES.get(code, "local_extraction_failed")
+        logged = {"judged_code": code, "judged_sources": len(judged),
+                  **models.source_failure_details.get(SOURCE_CAUSES[code], {})}
+    if stopped:
+        error, logged = models.failure_code or "local_extraction_failed", (logged or {}) | (models.failure_detail or {})
     save(store, read, failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
     entries |= read
     failing = failures | failed
     return {"stage": current, "sources": {source: entries[source] for source in named if source in entries},
             "failures": {source: failing[source] for source in named if source in failing and source not in read}}, {
         "claims_dropped": dropped,
-        "claims_remaining": sum(entries.get(source, {}).get("stage") != current for source in named),
-        "claims_error": (models.failure_code or "local_extraction_failed") if len(read) < len(chosen) else None}
+        "claims_remaining": sum(waiting(source, failing) for source in named),
+        "claims_error": error}, {"claims_error": error, **logged} if error else None
 
 
 def windows(corpus, chunk_ids):
@@ -455,11 +495,19 @@ def text(value, quote):
     return value
 
 
+def bare(word):
+    return re.sub(r"^\W+|\W+$", "", word).casefold()
+
+
+def unnamed(name):
+    return not {bare(word) for word in re.split(r"[\s()\[\]{}<>]+", name)}.isdisjoint(map(bare, UNNAMED))
+
+
 def manager(value, quote):
     """Which person the sentence gives the role to is the model's reading, which the administrator confirms."""
     name = text(value, quote)
     if (not re.search(rf"(?<!\w){re.escape(name)}", keywords.SLACK_MENTION.sub(" ", quote.text)) or not ROLE.search(quote.text)
-            or ROLE.fullmatch(name) or not re.search(r"[A-Za-z가-힣]", name)):
+            or ROLE.fullmatch(name) or not re.search(r"[A-Za-z가-힣]", name) or unnamed(name)):
         raise Unstated
     return name
 

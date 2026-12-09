@@ -244,7 +244,7 @@ def test_a_previous_generation_without_a_profile_id_is_invalid_for_build_batch(t
     previous = tmp_path / "previous"
     (previous / "index").mkdir(parents=True, mode=0o700)
     graph.private_textbooks.write(previous / "ready.json", {})
-    request = {"revision": "a" * 64, "records": [record()], "previous": str(previous)}
+    request = {"revision": "a" * 64, "build": "build-a", "records": [record()], "previous": str(previous)}
     with patch.object(graph, "previous_index", return_value=(previous / "index", {})):
         with pytest.raises(graph.ModelSettingsFailure) as refused:
             asyncio.run(graph.build_batch(tmp_path / "next", request, profile=profile))
@@ -307,7 +307,7 @@ def test_batch_reuses_verified_generation_and_preserves_unchanged_record_identit
             patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, rag))), \
             patch.object(graph.context, "close_engine", new_callable=AsyncMock), \
             patch.object(graph.context, "save_responses"):
-        result = asyncio.run(graph.build_batch(candidate, {"revision": "a" * 64,
+        result = asyncio.run(graph.build_batch(candidate, {"revision": "a" * 64, "build": "build-a",
                              "records": [refreshed, edited, added], "previous": str(previous)}, profile=profile))
     assert build.await_args.args[0]["records"] == [original, edited, added]
     assert build.await_args.kwargs["previous"] == previous / "index"
@@ -319,6 +319,7 @@ def test_batch_reuses_verified_generation_and_preserves_unchanged_record_identit
 
 def planned_batch(candidate, request, profile, workspace_sources=False):
     candidate.mkdir(mode=0o700)
+    request = {"build": "build-1", **request}
     seen = {}
 
     async def build(source, index, models, *, previous, parallelism, **_):
@@ -472,7 +473,7 @@ def test_batch_rejects_unverified_previous_generation(tmp_path, kind, profile):
         previous.chmod(0o755)
     with patch.object(graph.context, "build", new_callable=AsyncMock) as build:
         with pytest.raises(ValueError):
-            asyncio.run(graph.build_batch(candidate, {"revision": "a" * 64,
+            asyncio.run(graph.build_batch(candidate, {"revision": "a" * 64, "build": "build-a",
                                  "records": [record()], "previous": str(previous)}, profile=profile))
     build.assert_not_awaited()
     assert not (candidate / "index").exists()
@@ -490,7 +491,7 @@ def test_failed_batch_does_not_touch_previous_generation(tmp_path, profile):
 
     with patch.object(graph.context, "build", side_effect=fail):
         with pytest.raises(RuntimeError):
-            asyncio.run(graph.build_batch(candidate, {"revision": "a" * 64,
+            asyncio.run(graph.build_batch(candidate, {"revision": "a" * 64, "build": "build-a",
                                  "records": [record()], "previous": str(previous)}, parallelism=2, profile=profile))
     assert (previous / "ready.json").is_file()
     assert (previous / "index" / "snapshot.json").read_bytes() == before
@@ -792,7 +793,7 @@ def test_resaved_settings_keep_a_built_generation_searchable(tmp_path):
     fields = graph.approved_model_fields(settings)
     graph.private_textbooks.write(generation / "ready.json", {"profile_id": profile[0]})
     graph.private_textbooks.write(generation / "model-config.json", fields)
-    request = {"revision": "a" * 64, "records": [record()], "profile_id": profile[0]}
+    request = {"revision": "a" * 64, "build": "build-a", "records": [record()], "profile_id": profile[0]}
     for saved in (settings, {**settings, "chat_key": "rotated"}):
         graph.private_textbooks.write(root / "settings.json", saved)
         graph.require_profile(request, graph.configured_profile(root))
@@ -811,7 +812,7 @@ def test_a_rotated_key_reaches_a_built_generation_and_no_key_is_copied_into_it(t
     settings = {**SETTINGS, "embedding_key": "old-key"}
     graph.private_textbooks.write(settings_root / "settings.json", settings)
     profile = graph.configured_profile(settings_root)
-    request = {"revision": "a" * 64, "records": [record()], "profile_id": profile[0]}
+    request = {"revision": "a" * 64, "build": "build-a", "records": [record()], "profile_id": profile[0]}
     valid = {"old-key"}
     sent = []
 
@@ -858,7 +859,7 @@ def test_build_pins_profile_and_search_uses_frozen_models(tmp_path):
     settings = {**SETTINGS, "embedding_key": "synthetic-embedding"}
     graph.private_textbooks.write(settings_file, settings)
     profile = graph.configured_profile(settings_root)
-    request = {"revision": "a" * 64, "records": [record()], "profile_id": profile[0]}
+    request = {"revision": "a" * 64, "build": "build-a", "records": [record()], "profile_id": profile[0]}
     graph_store = SimpleNamespace(get_all_nodes=AsyncMock(return_value=[]), get_all_edges=AsyncMock(return_value=[]))
     rag = SimpleNamespace(chunk_entity_relation_graph=graph_store)
     corpus = SimpleNamespace(records={"slack:1": record()}, chunks=[1], principal=graph.SLACK_PRINCIPAL)
@@ -1017,11 +1018,11 @@ def test_native_batch_reopens_previous_and_extracts_only_new_source(tmp_path, pr
         previous, candidate = tmp_path / "batch-1", tmp_path / "batch-2"
         previous.mkdir(mode=0o700)
         candidate.mkdir(mode=0o700)
-        first = await graph.build_batch(previous, {"revision": "a" * 64, "records": [original]}, profile=profile)
+        first = await graph.build_batch(previous, {"revision": "a" * 64, "build": "build-a", "records": [original]}, profile=profile)
         assert first["source_count"] == 1
         assert any(original["text"] in prompt for prompt in prompts)
         prompts.clear()
-        second = await graph.build_batch(candidate, {"revision": "b" * 64,
+        second = await graph.build_batch(candidate, {"revision": "b" * 64, "build": "build-b",
                                          "records": [refreshed, added], "previous": str(previous)}, profile=profile)
         assert second["source_count"] == 2
         assert any(added["text"] in prompt for prompt in prompts)
@@ -1062,10 +1063,10 @@ def test_parallel_batch_appends_to_a_serial_generation_with_searchable_provenanc
         previous, candidate = tmp_path / "previous", tmp_path / "candidate"
         previous.mkdir(mode=0o700)
         candidate.mkdir(mode=0o700)
-        await graph.build_batch(previous, {"revision": "a" * 64, "records": rows[:1]}, profile=profile)
+        await graph.build_batch(previous, {"revision": "a" * 64, "build": "build-a", "records": rows[:1]}, profile=profile)
         seen.clear()
         result = await graph.build_batch(candidate, {
-            "revision": "b" * 64, "records": rows, "previous": str(previous),
+            "revision": "b" * 64, "build": "build-b", "records": rows, "previous": str(previous),
         }, parallelism=2, profile=profile)
         assert result["source_count"] == 3
         assert peak == 2
@@ -1093,19 +1094,19 @@ def test_workspace_generations_append_and_search_without_crossing_the_slack_scop
         for path in (slack_only, previous, candidate, rejected):
             path.mkdir(mode=0o700)
         await graph.build(slack_only, {"revision": "a" * 64, "records": [slack]}, profile=profile)
-        await graph.build_batch(previous, {"revision": "b" * 64, "records": [slack, drive]},
+        await graph.build_batch(previous, {"revision": "b" * 64, "build": "build-b", "records": [slack, drive]},
                                 workspace_sources=True, profile=profile)
         with pytest.raises(ValueError, match="snapshot differs"):
             await graph.build_batch(rejected, {
-                "revision": "c" * 64, "records": [slack, drive], "previous": str(slack_only),
+                "revision": "c" * 64, "build": "build-c", "records": [slack, drive], "previous": str(slack_only),
             }, workspace_sources=True, profile=profile)
         with pytest.raises(ValueError, match="snapshot differs"):
             await graph.build_batch(rejected, {
-                "revision": "c" * 64, "records": [slack], "previous": str(previous),
+                "revision": "c" * 64, "build": "build-c", "records": [slack], "previous": str(previous),
             }, profile=profile)
         assert not (rejected / "index").exists()
         summary = await graph.build_batch(candidate, {
-            "revision": "d" * 64, "records": [slack, drive, notion], "previous": str(previous),
+            "revision": "d" * 64, "build": "build-d", "records": [slack, drive, notion], "previous": str(previous),
         }, workspace_sources=True, parallelism=2, profile=profile)
         assert summary["source_count"] == 3
         for path, rows in ((previous, [slack, drive]), (candidate, [slack, drive, notion])):
@@ -1171,9 +1172,9 @@ def run_marker_batches(tmp_path, first, second, profile, parallelism=1):
         previous, candidate = tmp_path / "batch-1", tmp_path / "batch-2"
         previous.mkdir(mode=0o700)
         candidate.mkdir(mode=0o700)
-        await graph.build_batch(previous, {"revision": "a" * 64, "records": first}, parallelism=parallelism, profile=profile)
+        await graph.build_batch(previous, {"revision": "a" * 64, "build": "build-a", "records": first}, parallelism=parallelism, profile=profile)
         MarkerModels.prompts.clear()
-        summary = await graph.build_batch(candidate, {"revision": "b" * 64, "records": second,
+        summary = await graph.build_batch(candidate, {"revision": "b" * 64, "build": "build-b", "records": second,
                                                       "previous": str(previous)}, parallelism=parallelism, profile=profile)
         assert summary["source_count"] == len(second)
         reply = await graph.search(candidate, {"query": "Vendor update"}, profile=profile)
@@ -1224,7 +1225,7 @@ def generation(tmp_path, name, records, profile, previous=None, parallelism=1, m
     """Build `records` as the sibling generation `name`, over `previous` when given."""
     root = tmp_path / name
     root.mkdir(mode=0o700)
-    request = {"revision": "a" * 64, "records": records, **({"previous": str(previous)} if previous else {})}
+    request = {"revision": "a" * 64, "build": "build-a", "records": records, **({"previous": str(previous)} if previous else {})}
     with patch.object(graph, "ConfiguredModels", models):
         asyncio.run(graph.build_batch(root, request, parallelism=parallelism, profile=profile))
     return root
@@ -1537,7 +1538,7 @@ def test_serial_build_reports_model_calls_while_one_source_is_still_running(tmp_
 
     large = {**record(), "text": " ".join(f"Paragraph {n} describes the pilot evaluation." for n in range(300))}
     with patch.object(graph, "ConfiguredModels", Models):
-        asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "records": [large]}, profile=profile))
+        asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "records": [large]}, profile=profile))
     running = [row["model_calls"] for row in seen if row["completed_sources"] == 0]
     assert len(set(running)) >= 2 and running == sorted(running)
     assert all(row["total_sources"] == 1 for row in seen)

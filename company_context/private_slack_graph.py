@@ -43,21 +43,31 @@ CLAIM_STORE = "claim-responses.json"
 NO_CLAIMS = {"stage": None, "sources": {}, "failures": {}}
 
 
+def failure_detail(receipt):
+    return {field: receipt[field] for field in ("endpoint", "model", "http_status", "error_type", "failure_metadata")
+            if field in receipt}
+
+
 class FailureDiagnostics:
     failure_code = None
     failure_detail = None
     cut_off_replies = 0
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.source_failure_details = {}
+
     def record_receipt(self, receipt):
         super().record_receipt(receipt)
         self.cut_off_replies += bool(receipt.get("cut_off_reply_used"))
+        if receipt.get("source_failure"):
+            self.source_failure_details.setdefault(receipt["source_failure"], failure_detail(receipt))
         # A source failure leaves the client taking calls, so the batch reports the endpoint failure that stopped it, if any.
         if (receipt["status"] in ("completed", "chat_retry_cost_reserved") or receipt.get("source_failure")
                 or receipt.get("embedding_backup") == "completed" or self.failure_code):
             return
         status, error = receipt.get("http_status"), receipt.get("error_type")
-        self.failure_detail = {field: receipt[field] for field in (
-            "endpoint", "model", "http_status", "error_type", "failure_metadata") if field in receipt}
+        self.failure_detail = failure_detail(receipt)
         if error in ("ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout"):
             self.failure_code = "local_model_timeout"
         elif status == 429:
@@ -432,6 +442,9 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
     read_claims = request.get("read_claims", True)
     if type(read_claims) is not bool:
         raise ValueError("read_claims must be true or false")
+    build_id = request.get("build")
+    if not isinstance(build_id, str) or not 0 < len(build_id) <= 128 or not build_id.isprintable():
+        raise ValueError("Invalid build")
     source = snapshot(request, workspace_sources=workspace_sources)
     previous = prior = None
     if "previous" in request:
@@ -468,11 +481,11 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             # models.calls counts a call when it starts; less the calls in flight, it rises as each call is answered.
             private_textbooks.write(written, progress | {"model_calls": models.calls - len(models.active_calls)})
 
-        claimed, counts = await project_claims.extract(corpus, rag, models, nodes, store, requested, parallelism, report)
+        claimed, counts, failure = await project_claims.extract(corpus, rag, models, nodes, store, requested, parallelism,
+                                                                report, build_id)
         private_textbooks.write(root / CLAIMS, claimed)
-        if counts["claims_error"]:
-            record_failure(root, "build-batch",
-                           json.dumps({"claims_error": counts["claims_error"], **(models.failure_detail or {})}))
+        if failure:
+            record_failure(root, "build-batch", json.dumps(failure))
         return {"claim_stage": project_claims.stage(), **counts}
 
     async def skip(*_):
