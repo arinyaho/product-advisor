@@ -439,6 +439,7 @@ class Models:
         self.spend.cost = sum(row["charged_or_estimated_usd"] for row in latest.values())
         self.failed = self.failed or any(
             row["status"] != "completed"
+            and not row.get("source_failure")
             and row["call"] not in reserved_retries
             and not (row["status"] == "pending_cost_unknown" and row["call"] in self.active_calls)
             and not (row["status"] == "reviewed_failure_cost_reserved" and row.get("operator_review"))
@@ -518,7 +519,7 @@ class Models:
                     return output
                 fallback = None
                 await asyncio.sleep(delay)
-        output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback)
+        output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback, source_call=source_call)
         return output
 
     def authorize_dispatch(self):
