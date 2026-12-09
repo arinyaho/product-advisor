@@ -23,8 +23,9 @@ class ExampleRelation(NamedTuple):
     description: str
 
 
+GENERIC_WORDS = ("PoC", "BMT", "MOU")
 ENTITY_TYPES = {
-    "Project": "A business engagement with a customer or funder and a period: an R&D program, a commercial deal or a contracted task (사업, 과제, 과업). Named by its established short name",
+    "Project": "A business engagement with a customer, funder or contract: an R&D program with its funder (과제), a contracted service or task (용역, 과업) or a private deal with a buyer (사업). Named by its established short name. Not a project: a ticket, task, sprint, meeting, document or file, product, repository, team, a bare generic word (" + ", ".join(GENERIC_WORDS) + "), or a stage or year of a project (1단계, 1차년도), which goes in its project's description",
     "Organization": "A customer, partner, agency, institution or company, and the company's own departments and teams",
     "Person": "A named individual, by full name",
     "Requirement": "A capability, condition or performance target imposed from outside by a customer, RFP, contract, program or regulation. Named as a short noun phrase without the project name or numbers; target values go in the description. Internal to-dos are not requirements",
@@ -110,6 +111,23 @@ EXAMPLES = [
             ExampleRelation("스마트팩토리 문서 관리 사업", "DocuHub", "확장", "버전 관리", "사업이 DocuHub에 버전 관리 기능을 추가한다."),
             ExampleRelation("이영희", "스마트팩토리 문서 관리 사업", "담당", "책임자", "이영희 수석이 사업 책임자이다."),
             ExampleRelation("누리시청", "가온소프트", OTHER, "협력", "누리시청과 가온소프트는 2025년에도 협력했다."),
+        ],
+    },
+    {
+        "metadata": {"author": None, "record_kind": "source", "source_type": "slack", "title": "#열지도-사업 thread 2026-10-05T09:00:00+09:00",
+                     "url": CHANNEL + "30000000", "messages": [
+                         {"author": "박지훈", "occurred_at": "2026-10-05T09:00:00+09:00", "url": CHANNEL + "30000000"},
+                         {"author": "박지훈", "occurred_at": "2026-10-05T09:03:00+09:00", "url": CHANNEL + "33000000"}]},
+        "text": "[2026-10-05T09:00:00+09:00] 누리시청이 발주한 가온 열지도 구축 사업이 2단계에 들어갑니다. Sprint 12 Daily Scrum에서 ABC-1234 작업을 정리했습니다.\n"
+                "[2026-10-05T09:03:00+09:00] 2단계 착수 보고서는 착수보고_열지도_vF.pptx이고, 코드는 gaon/heatmap 저장소에 있습니다.",
+        "entities": [
+            ExampleEntity("가온 열지도 구축 사업", "Project", "누리시청이 발주한 사업이며 2단계에 들어갔다. 코드는 gaon/heatmap 저장소에 있다."),
+            ExampleEntity("누리시청", "Organization", "가온 열지도 구축 사업을 발주했다."),
+            ExampleEntity("착수보고_열지도_vF.pptx", "Document", "가온 열지도 구축 사업 2단계의 착수 보고서 파일이다."),
+        ],
+        "relations": [
+            ExampleRelation("누리시청", "가온 열지도 구축 사업", "발주", "", "누리시청이 사업을 발주했다."),
+            ExampleRelation("착수보고_열지도_vF.pptx", "가온 열지도 구축 사업", "근거", "착수 보고서", "착수 보고서가 사업 2단계의 착수를 보고한다."),
         ],
     },
 ]

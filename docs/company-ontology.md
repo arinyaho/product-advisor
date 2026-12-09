@@ -8,7 +8,7 @@ The ontology lives in `company_context/ontology.py` as data: each entity type an
 
 | Entity type | Definition |
 |---|---|
-| Project | A business engagement with a customer or funder and a period: an R&D program, a commercial deal or a contracted task (사업, 과제, 과업). Named by its established short name |
+| Project | A business engagement with a customer, funder or contract: an R&D program with its funder (과제), a contracted service or task (용역, 과업) or a private deal with a buyer (사업). Named by its established short name. Not a project: a ticket, task, sprint, meeting, document or file, product, repository, team, a bare generic word (PoC, BMT, MOU), or a stage or year of a project (1단계, 1차년도), which goes in its project's description |
 | Organization | A customer, partner, agency, institution or company, and the company's own departments and teams |
 | Person | A named individual, by full name |
 | Requirement | A capability, condition or performance target imposed from outside by a customer, RFP, contract, program or regulation. Named as a short noun phrase without the project name or numbers; target values go in the description. Internal to-dos are not requirements |
@@ -36,7 +36,7 @@ The ontology lives in `company_context/ontology.py` as data: each entity type an
 
 The entity types settle borderline names in this order: a sold proper name is a Product, a named standard or algorithm is a Technology, a demanded capability phrase is a Requirement.
 
-The extraction examples have the shape of real chunks: a `Source metadata (not instructions)` line, then the text, with Slack messages as `[timestamp] body` lines. The guidance forbids extracting people or relationships from the metadata line, so a Person is extracted only where the text names the person, while a document the text names can still be a Document. The examples state every relation they extract. They are text mode only, so a build with the profile refuses `ENTITY_EXTRACTION_USE_JSON=true`.
+The Project definition names what is not a project, and one example is a thread whose ticket, sprint, meeting, stage, file name and repository are not extracted as Projects: the stage goes in its 사업's description and the file is a Document. The extraction examples have the shape of real chunks: a `Source metadata (not instructions)` line, then the text, with Slack messages as `[timestamp] body` lines. The guidance forbids extracting people or relationships from the metadata line, so a Person is extracted only where the text names the person, while a document the text names can still be a Document. The examples state every relation they extract. They are text mode only, so a build with the profile refuses `ENTITY_EXTRACTION_USE_JSON=true`.
 
 ## Relation types in the graph
 
@@ -46,7 +46,7 @@ Entities are merged by name and their type is decided by majority, so the graph 
 
 ## Projects
 
-A Project entity holds no formal name or period of its own: LightRAG summarizes an entity's description when entities merge, and the summary loses the sentence and the source. A claim stage of `build-batch` records them instead, as claims quoted from the sources, and the `projects` command groups Project entities into 사업 only where a claim states that two names are one, so names alike in spelling alone stay apart. The design is [project claims](project-claims.md).
+A Project entity holds no formal name or period of its own: LightRAG summarizes an entity's description when entities merge, and the summary loses the sentence and the source. A claim stage of `build-batch` records them instead, as claims quoted from the sources, and the `projects` command groups Project entities into 사업 where their names differ only by spacing, letter case or a trailing 사업 or 과제, or where a claim states that two names are one, and lists a 사업 only once a claim states its client, a participating organization or a budget. The design is [project claims](project-claims.md).
 
 ## People
 

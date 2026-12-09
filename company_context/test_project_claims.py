@@ -72,7 +72,11 @@ def stating(*stated):
     return reply
 
 
-JOINED_CLAIMS = ((FORMAL, "formal_name", FORMAL, NAMED), (FORMAL, "total_period", WHOLE, PERIOD), (FORMAL, "alias", SHORT, NAMED))
+FUNDED = (FORMAL, "participant_org", {"name": "가온소프트", "role": "주관"}, NAMED)
+HOSTED = f"{SHORT}는 가온소프트가 주관한다."
+HOSTED_FUNDED = (SHORT, "participant_org", {"name": "가온소프트", "role": "주관"}, HOSTED)
+JOINED_CLAIMS = (FUNDED, (FORMAL, "formal_name", FORMAL, NAMED), (FORMAL, "total_period", WHOLE, PERIOD),
+                 (FORMAL, "alias", SHORT, NAMED))
 JOINED = stating(*JOINED_CLAIMS)
 
 
@@ -121,22 +125,23 @@ def test_a_document_and_a_thread_naming_it_by_its_stated_short_name_give_one_pro
         "claim_stage": claims.stage(), "stage_current": True, "pending_sources": 0, "unreadable_sources": 0, "failed_sources": [],
         "projects": [unstated(sorted([FORMAL, SHORT]), DOCUMENT, THREAD) | {
             "formal_name": shown(DOCUMENT, value=FORMAL, quote=NAMED), "period": shown(DOCUMENT, **WHOLE, quote=PERIOD),
-            "aliases": [shown(DOCUMENT, value=SHORT, quote=NAMED)]}]}
+            "aliases": [shown(DOCUMENT, value=SHORT, quote=NAMED)],
+            "participant_orgs": [shown(DOCUMENT, name="가온소프트", role="주관", quote=NAMED)]}]}
 
 
 def test_a_period_on_a_page_that_does_not_name_the_project_is_found(tmp_path, profile):
-    document = DOCUMENT | {"text": f"{FORMAL} 공고문".ljust(graph.context.CHUNK_CHARACTERS) + PERIOD}
-    models, sent = chat(stating((FORMAL, "total_period", WHOLE, PERIOD)))
+    document = DOCUMENT | {"text": f"{NAMED} 공고문".ljust(graph.context.CHUNK_CHARACTERS) + PERIOD}
+    models, sent = chat(stating(FUNDED, (FORMAL, "total_period", WHOLE, PERIOD)))
     root, _ = build(tmp_path, "generation", [document], models, profile)
     assert listed(root, models, profile)["projects"][0]["period"] == shown(document, **WHOLE, quote=PERIOD)
     assert len(sent["claims"]) == 1
 
 
-def test_a_project_whose_sources_state_no_formal_name_or_period_has_them_null(tmp_path, profile):
+def test_a_project_whose_sources_state_no_client_funder_or_contract_is_not_listed(tmp_path, profile):
     models, _ = chat(stating())
     root, _ = build(tmp_path, "generation", [THREAD], models, profile)
     assert listed(root, models, profile) == {"claim_stage": claims.stage(), "stage_current": True, "pending_sources": 0,
-                                            "unreadable_sources": 0, "failed_sources": [], "projects": [unstated([SHORT], THREAD)]}
+                                            "unreadable_sources": 0, "failed_sources": [], "projects": []}
 
 
 FIRST_YEAR = {"start": "2026-04-01", "end": "2026-12-31"}
@@ -155,7 +160,7 @@ FIRST_YEAR = {"start": "2026-04-01", "end": "2026-12-31"}
 ))
 def test_a_period_of_one_year_is_not_a_total_period(tmp_path, profile, quote, value, kept):
     document = DOCUMENT | {"text": f"{NAMED} {quote}"}
-    models, _ = chat(stating((FORMAL, "total_period", value, quote)))
+    models, _ = chat(stating(FUNDED, (FORMAL, "total_period", value, quote)))
     root, built = build(tmp_path, "generation", [document], models, profile)
     periods = [project["period"] for project in listed(root, models, profile)["projects"] if FORMAL in project["names"]]
     assert periods == [shown(document, **value, quote=quote) if kept else None]
@@ -171,7 +176,7 @@ def test_a_period_of_one_year_is_not_a_total_period(tmp_path, profile, quote, va
 ))
 def test_a_total_period_needs_the_year_and_month_of_each_end_as_a_pair_in_its_quote(tmp_path, profile, quote, kept):
     document = DOCUMENT | {"text": f"{NAMED} {quote}"}
-    models, _ = chat(stating((FORMAL, "total_period", WHOLE, quote)))
+    models, _ = chat(stating(FUNDED, (FORMAL, "total_period", WHOLE, quote)))
     root, built = build(tmp_path, "generation", [document], models, profile)
     periods = [project["period"] for project in listed(root, models, profile)["projects"] if FORMAL in project["names"]]
     assert periods == [shown(document, **WHOLE, quote=unicodedata.normalize("NFKC", quote)) if kept else None]
@@ -204,16 +209,20 @@ def test_a_total_period_needs_the_year_and_month_of_each_end_as_a_pair_in_its_qu
         "deadline subject not in the quote", "document kind outside its values"))
 def test_a_claim_that_fails_a_check_is_dropped(tmp_path, profile, claim):
     stated = {"chunk": 1, "project": FORMAL, "attribute": "formal_name", "value": FORMAL, "quote": NAMED} | claim
-    models, _ = chat(lambda window, system_prompt: json.dumps(stated, ensure_ascii=False))
+    models, _ = chat(lambda window, system_prompt: "\n".join([json.dumps(stated, ensure_ascii=False),
+                                                               stating(FUNDED)(window, system_prompt)]))
     root, built = build(tmp_path, "generation", [DOCUMENT], models, profile)
     assert built["claims_dropped"] == 1
-    assert listed(root, models, profile)["projects"] == [unstated([FORMAL], DOCUMENT), unstated([SHORT], DOCUMENT)]
+    assert listed(root, models, profile)["projects"] == [unstated([FORMAL], DOCUMENT) | {
+        "participant_orgs": [shown(DOCUMENT, name="가온소프트", role="주관", quote=NAMED)]}]
 
 
 def test_an_excluded_document_contributes_no_value_and_a_project_only_it_names_leaves(tmp_path, profile):
-    models, _ = chat(stating(*JOINED_CLAIMS, (SHORT, "formal_name", FORMAL, NAMED)))
-    root, _ = build(tmp_path, "generation", [DOCUMENT, THREAD], models, profile)
-    assert listed(root, models, profile, exclude=[DOCUMENT["source_id"]])["projects"] == [unstated([SHORT], THREAD)]
+    thread = THREAD | {"text": f"{THREAD['text']} {HOSTED}"}
+    models, _ = chat(stating(*JOINED_CLAIMS, (SHORT, "formal_name", FORMAL, NAMED), HOSTED_FUNDED))
+    root, _ = build(tmp_path, "generation", [DOCUMENT, thread], models, profile)
+    assert listed(root, models, profile, exclude=[DOCUMENT["source_id"]])["projects"] == [unstated([SHORT], thread) | {
+        "participant_orgs": [shown(thread, name="가온소프트", role="주관", quote=HOSTED)]}]
 
 
 @pytest.mark.parametrize(("constant", "changed"), (("STAGE_NUMBER", claims.STAGE_NUMBER + 1), ("PROMPT", claims.PROMPT + "\n")))
@@ -292,7 +301,7 @@ def test_a_build_batch_that_does_not_read_claims_shows_no_quote_from_text_an_edi
     second, _ = build(tmp_path, "generation-2", [edited], models, profile, previous=first, read_claims=False)
     assert listed(second, models, profile) == {"claim_stage": None, "stage_current": True, "pending_sources": 1,
                                                "unreadable_sources": 0, "failed_sources": [],
-                                               "projects": [unstated([FORMAL], edited), unstated([SHORT], edited)]}
+                                               "projects": []}
 
 
 @pytest.mark.parametrize("value", ("false", 0, None))
@@ -654,7 +663,7 @@ def test_a_claim_reply_of_one_chunk_cut_off_leaves_the_source_unread_without_ask
     assert (built["claims_remaining"], built["claims_error"]) == (0, None)
     assert len(asked) == 1
     reply = json.loads(run("projects", "generation-1", {}))
-    assert (reply["pending_sources"], reply["projects"][0]["formal_name"], reply["failed_sources"]) == (1, None, [])
+    assert (reply["pending_sources"], reply["projects"], reply["failed_sources"]) == (1, [], [])
     built = json.loads(run("build-batch", "generation-2", batch | after(tmp_path, 1)))
     assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == [
         {"url": DOCUMENT["url"], "title": DOCUMENT["title"], "error": "claim_reply_cut_off", "failed_reads": 2}]
@@ -1163,9 +1172,72 @@ def test_an_unreadable_reply_is_recorded_and_not_asked_again(tmp_path, profile):
 
 
 def test_two_projects_whose_claims_state_the_same_formal_name_are_one_project(tmp_path, profile):
-    models, _ = chat(stating((FORMAL, "formal_name", FORMAL, NAMED), (SHORT, "formal_name", FORMAL, NAMED)))
+    models, _ = chat(stating(FUNDED, (FORMAL, "formal_name", FORMAL, NAMED), (SHORT, "formal_name", FORMAL, NAMED)))
     root, _ = build(tmp_path, "generation", [DOCUMENT], models, profile)
     assert [project["names"] for project in listed(root, models, profile)["projects"]] == [sorted([FORMAL, SHORT])]
+
+
+ORDERED = "발주처: 미래기술진흥원"
+EVIDENCE = {"client": ("미래기술진흥원", ORDERED),
+            "participant_org": ({"name": "가온소프트", "role": "주관"}, "주관기관: 가온소프트"),
+            "total_budget": (1_500_000_000, "총사업비: 15억원"),
+            "org_budget": ({"name": "가온소프트", "amount": 900_000_000}, "가온소프트 연구개발비: 9억원"),
+            "annual_budget": ({"year": 1, "start": None, "end": None, "amount": 500_000_000}, "1차년도 연구개발비: 5억원")}
+
+
+@pytest.mark.parametrize("attribute", sorted(EVIDENCE))
+def test_a_project_is_listed_once_a_source_states_its_client_a_participant_or_a_budget(tmp_path, profile, attribute):
+    value, quote = EVIDENCE[attribute]
+    document = DOCUMENT | {"text": f"{FORMAL} 안내. {quote}"}
+    models, _ = chat(stating((FORMAL, attribute, value, quote)), entities=((FORMAL, FORMAL, "Project"),))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    assert [project["names"] for project in listed(root, models, profile)["projects"]] == [[FORMAL]]
+
+
+def test_a_ticket_sprint_meeting_stage_or_file_with_no_client_participant_or_budget_is_not_listed(tmp_path, profile):
+    stage, period = "2단계", "2단계: 2027.01 ~ 2028.12"
+    manager, due = "ABC-1234 담당: 홍가온", "Sprint 12 회고 기한: 2027.03.31"
+    names = ("ABC-1234", "Sprint 12", "Daily Scrum", stage, "착수보고_열지도_vF", "gaon/heatmap")
+    document = DOCUMENT | {"text": f"{FORMAL} 안내. {ORDERED} {period} {manager} {due} Daily Scrum 착수보고_열지도_vF gaon/heatmap"}
+    models, _ = chat(stating((FORMAL, "client", "미래기술진흥원", ORDERED),
+                             (stage, "total_period", {"start": "2027-01-01", "end": "2028-12-31"}, period),
+                             (stage, "formal_name", stage, period), ("ABC-1234", "manager", "홍가온", manager),
+                             ("Sprint 12", "deadline", {"date": "2027-03-31", "what": "Sprint 12 회고"}, due)),
+                     entities=((FORMAL, FORMAL, "Project"), *((name, name, "Project") for name in names)))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    assert [project["names"] for project in listed(root, models, profile)["projects"]] == [[FORMAL]]
+
+
+def test_names_that_differ_only_by_spacing_case_or_a_trailing_사업_or_과제_are_one_project(tmp_path, profile):
+    one, contract = ("가온 열지도 구축", "가온 열지도 구축 사업", "가온열지도구축 과제"), "가온 열지도 구축 계약"
+    cased = ("Nuri PoC", "NURI PoC")
+    names = (*one, contract, *cased)
+    document = DOCUMENT | {"text": " / ".join(names) + f" {ORDERED}"}
+    models, _ = chat(stating(*((name, "client", "미래기술진흥원", ORDERED) for name in names)),
+                     entities=tuple((name, name, "Project") for name in names))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    assert sorted(project["names"] for project in listed(root, models, profile)["projects"]) == sorted(
+        [sorted(one), [contract], sorted(cased)])
+
+
+@pytest.mark.parametrize("name", ("사업", "과제", "PoC", "BMT", "MOU 사업", "본 사업", "본 과제", "해당 사업", "상기 과제", "이번 용역"))
+def test_a_generic_name_with_a_client_is_not_listed(tmp_path, profile, name):
+    quote = f"{name} 발주처: 미래기술진흥원"
+    models, _ = chat(stating((name, "client", "미래기술진흥원", quote)), entities=((name, name, "Project"),))
+    root, _ = build(tmp_path, "generation", [DOCUMENT | {"text": quote}], models, profile)
+    assert listed(root, models, profile)["projects"] == []
+
+
+@pytest.mark.parametrize(("attribute", "value", "quote"), (
+    ("client", "미정", "발주처: 미정 (추후 공고)"), ("client", "없음", "발주처: 없음, 내부 검토용"),
+    ("client", "TBD", "ABC-1234 client: TBD"), ("participant_org", {"name": "TBD", "role": "주관"}, "주관기관: TBD 로 둔다"),
+    ("participant_org", {"name": "미정", "role": "수요처"}, "수요처: 미정 (협의 중)"), ("total_budget", 0, "총사업비: 0원"),
+    ("org_budget", {"name": "미정", "amount": 100_000_000}, "| 미정 | 1억원 |")))
+def test_a_client_participant_or_budget_that_names_none_is_no_evidence(tmp_path, profile, attribute, value, quote):
+    document = DOCUMENT | {"text": f"{FORMAL} 안내. {quote}"}
+    models, _ = chat(stating((FORMAL, attribute, value, quote)), entities=((FORMAL, FORMAL, "Project"),))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    assert listed(root, models, profile)["projects"] == []
 
 
 def other_document(text, identity="Other_File-34"):
@@ -1177,10 +1249,12 @@ def other_document(text, identity="Other_File-34"):
 def test_a_source_cannot_join_or_rename_a_project_it_does_not_name(tmp_path, profile):
     poc = "신규 챗봇 PoC"
     renamed = f"{poc}(이하 제조문서)의 정식 명칭은 사내 챗봇 실증사업이다."
-    later = "총 사업기간: 2030.01.01 ~ 2030.12.31"
+    later, led = "총 사업기간: 2030.01.01 ~ 2030.12.31", f"{poc}는 나래랩이 주관한다."
     named = DOCUMENT | {"text": f"{NAMED} {PERIOD}"}
-    other = other_document(f"{renamed} {later}")
+    other = other_document(f"{renamed} {later} {led}")
     models, _ = chat(stating((SHORT, "formal_name", FORMAL, NAMED), (SHORT, "total_period", WHOLE, PERIOD),
+                             (SHORT, "participant_org", {"name": "가온소프트", "role": "주관"}, NAMED),
+                             (poc, "participant_org", {"name": "나래랩", "role": "주관"}, led),
                              (poc, "alias", "제조문서", renamed), (poc, "formal_name", "사내 챗봇 실증사업", renamed),
                              (poc, "total_period", {"start": "2030-01-01", "end": "2030-12-31"}, later)),
                      entities=((SHORT, SHORT, "Project"), (poc, poc, "Project")))
@@ -1191,24 +1265,78 @@ def test_a_source_cannot_join_or_rename_a_project_it_does_not_name(tmp_path, pro
         shown(named, value=FORMAL, quote=NAMED), shown(named, **WHOLE, quote=PERIOD))
 
 
-def test_projects_that_each_call_themselves_본_사업_stay_apart(tmp_path, profile):
+@pytest.mark.parametrize("names_both", (False, True))
+def test_a_formal_name_joins_a_project_of_that_name_only_when_its_own_source_names_it(tmp_path, profile, names_both):
+    ordered, renamed = "가온 열지도 구축은 누리시청이 발주한다.", "잡담 PoC의 정식 명칭은 가온 열지도 구축이다. 주관기관은 나래랩이다."
+    models, _ = chat(stating(("가온 열지도 구축", "client", "누리시청", ordered),
+                             ("잡담 PoC", "formal_name", "가온 열지도 구축", renamed),
+                             ("잡담 PoC", "participant_org", {"name": "나래랩", "role": "주관"}, renamed)),
+                     entities=(("가온 열지도 구축은", "가온 열지도 구축", "Project"), ("잡담 PoC", "잡담 PoC", "Project")))
+    other = other_document(f"{renamed} {ordered}" if names_both else renamed)
+    root, _ = build(tmp_path, "generation", [DOCUMENT | {"text": ordered}, other], models, profile)
+    assert [project["names"] for project in listed(root, models, profile)["projects"]] == (
+        [["가온 열지도 구축", "잡담 PoC"]] if names_both else [["가온 열지도 구축"], ["잡담 PoC"]])
+
+
+def test_projects_that_each_call_their_project_사업_or_과제_do_not_join_through_a_project_named_과제(tmp_path, profile):
+    first = "가온 열지도 구축 사업(이하 '사업'이라 한다)은 누리시청이 발주한다. 세부 과제는 따로 정한다."
+    second = "나래 플랫폼 과제(이하 '과제'라 한다)는 미래기술진흥원이 지원한다."
+    models, _ = chat(stating(("가온 열지도 구축 사업", "alias", "사업", first), ("가온 열지도 구축 사업", "client", "누리시청", first),
+                             ("나래 플랫폼 과제", "alias", "과제", second), ("나래 플랫폼 과제", "client", "미래기술진흥원", second)),
+                     entities=tuple((name, name, "Project") for name in ("가온 열지도 구축 사업", "나래 플랫폼 과제", "과제")))
+    root, _ = build(tmp_path, "generation", [DOCUMENT | {"text": first}, other_document(second)], models, profile)
+    assert [project["names"] for project in listed(root, models, profile)["projects"]] == [
+        ["가온 열지도 구축 사업"], ["나래 플랫폼 과제"]]
+
+
+@pytest.mark.parametrize("formal", (False, True))
+def test_projects_that_call_themselves_본_사업_and_본_과제_stay_apart_and_neither_word_is_listed(tmp_path, profile, formal):
     first = "스마트공장 구축사업(이하 본 사업)은 가온소프트가 주관한다."
     second = "의료 영상 판독 개발과제(이하 본 과제)는 나래랩이 주관한다."
-    models, _ = chat(stating(("스마트공장 구축", "alias", "본 사업", first), ("의료 영상 판독", "alias", "본 과제", second)),
+    meeting = "본 사업 관련 회의 자료를 공유합니다. 주관기관은 다온랩입니다."
+    attribute = "formal_name" if formal else "alias"
+    models, _ = chat(stating(("스마트공장 구축", attribute, "본 사업", first), ("의료 영상 판독", attribute, "본 과제", second),
+                             ("스마트공장 구축", "participant_org", {"name": "가온소프트", "role": "주관"}, first),
+                             ("의료 영상 판독", "participant_org", {"name": "나래랩", "role": "주관"}, second),
+                             ("본 사업", "participant_org", {"name": "다온랩", "role": "주관"}, meeting)),
                      entities=(("스마트공장", "스마트공장 구축", "Project"), ("의료 영상", "의료 영상 판독", "Project"),
-                               ("본 사업 관련", "본 사업", "Project")))
+                               ("본 사업", "본 사업", "Project"), ("본 과제", "본 과제", "Project")))
     root, _ = build(tmp_path, "generation", [DOCUMENT | {"text": first}, other_document(second),
-                                             THREAD | {"text": "본 사업 관련 회의 자료를 공유합니다."}], models, profile)
-    assert [project["names"] for project in listed(root, models, profile)["projects"]] == [
-        ["본 사업"], ["스마트공장 구축"], ["의료 영상 판독"]]
+                                             THREAD | {"text": meeting}], models, profile)
+    assert [project["names"] for project in listed(root, models, profile)["projects"]] == [["스마트공장 구축"], ["의료 영상 판독"]]
+
+
+@pytest.mark.parametrize("given", (
+    ("가온 열지도 구축사업", "alias", "본 사업"), ("가온 열지도 구축사업", "formal_name", "본 사업"),
+    ("본 사업", "formal_name", "가온 열지도 구축사업")))
+def test_a_claim_under_본_사업_belongs_to_the_one_사업_its_own_source_calls_본_사업(tmp_path, profile, given):
+    named = "가온 열지도 구축사업(이하 '본 사업'이라 한다)의 수행 계획을 정한다."
+    ordered = "본 사업의 발주처는 누리시청이다."
+    document = DOCUMENT | {"text": f"{named} {ordered}"}
+    models, _ = chat(stating((*given, named), ("본 사업", "client", "누리시청", ordered)),
+                     entities=(("가온 열지도", "가온 열지도 구축사업", "Project"), ("본 사업", "본 사업", "Project")))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    assert [(project["names"], project["client"]) for project in listed(root, models, profile)["projects"]] == [
+        (["가온 열지도 구축사업"], shown(document, value="누리시청", quote=ordered))]
+
+
+def test_a_claim_under_본_사업_is_dropped_when_its_source_calls_two_사업_본_사업(tmp_path, profile):
+    named = "가온 열지도 구축사업(이하 '본 사업')과 나래 플랫폼 과제(이하 '본 사업')를 함께 다룬다."
+    ordered = "본 사업의 발주처는 누리시청이다."
+    models, _ = chat(stating(("가온 열지도 구축사업", "alias", "본 사업", named), ("나래 플랫폼 과제", "alias", "본 사업", named),
+                             ("본 사업", "client", "누리시청", ordered)),
+                     entities=(("가온 열지도", "가온 열지도 구축사업", "Project"), ("나래 플랫폼", "나래 플랫폼 과제", "Project"),
+                               ("본 사업", "본 사업", "Project")))
+    root, _ = build(tmp_path, "generation", [DOCUMENT | {"text": f"{named} {ordered}"}], models, profile)
+    assert listed(root, models, profile)["projects"] == []
 
 
 @pytest.mark.parametrize("written", (f"「{FORMAL}」", f"『{FORMAL}』", f"《{FORMAL}》", f"㈜{FORMAL}", f"（주）{FORMAL}"))
 def test_formal_names_written_with_brackets_or_a_company_mark_are_the_same_name(tmp_path, profile, written):
     quote = f"{written} 공고문입니다."
-    document = DOCUMENT | {"text": f"{quote} {FORMAL} 안내."}
+    document = DOCUMENT | {"text": f"{quote} {FORMAL} 안내. {NAMED}"}
     thread = THREAD | {"text": f"{SHORT} 관련: {FORMAL} 착수 회의"}
-    models, _ = chat(stating((FORMAL, "formal_name", written, quote), (SHORT, "formal_name", FORMAL, thread["text"])))
+    models, _ = chat(stating(FUNDED, (FORMAL, "formal_name", written, quote), (SHORT, "formal_name", FORMAL, thread["text"])))
     root, _ = build(tmp_path, "generation", [document, thread], models, profile)
     assert [(project["names"], project["conflicts"]) for project in listed(root, models, profile)["projects"]] == [
         (sorted([FORMAL, SHORT]), [])]
@@ -1218,7 +1346,7 @@ def test_a_formal_name_that_differs_only_in_its_suffix_is_a_conflict(tmp_path, p
     other = "제조 문서 검색 플랫폼 개발과제"
     said = f"{other}(이하 {SHORT}) 착수 회의를 합니다."
     thread = THREAD | {"text": said}
-    models, _ = chat(stating((FORMAL, "formal_name", FORMAL, NAMED), (FORMAL, "alias", SHORT, NAMED),
+    models, _ = chat(stating(FUNDED, (FORMAL, "formal_name", FORMAL, NAMED), (FORMAL, "alias", SHORT, NAMED),
                              (SHORT, "formal_name", other, said)))
     root, _ = build(tmp_path, "generation", [DOCUMENT, thread], models, profile)
     [project] = listed(root, models, profile)["projects"]
@@ -1229,7 +1357,8 @@ def test_a_formal_name_that_differs_only_in_its_suffix_is_a_conflict(tmp_path, p
 def test_a_project_name_the_reply_writes_in_another_unicode_form_is_the_listed_one(tmp_path, profile):
     decomposed = unicodedata.normalize("NFD", FORMAL)
     stated = {"chunk": 1, "project": FORMAL, "attribute": "formal_name", "value": FORMAL, "quote": NAMED}
-    models, _ = chat(lambda window, system_prompt: json.dumps(stated, ensure_ascii=False),
+    funded = stated | {"attribute": "participant_org", "value": {"name": "가온소프트", "role": "주관"}}
+    models, _ = chat(lambda window, system_prompt: "\n".join(json.dumps(row, ensure_ascii=False) for row in (stated, funded)),
                      entities=((FORMAL, decomposed, "Project"),))
     root, built = build(tmp_path, "generation", [DOCUMENT], models, profile)
     assert built["claims_dropped"] == 0
@@ -1257,10 +1386,11 @@ def test_an_edited_source_is_read_again(tmp_path, profile):
 
 def test_a_source_is_read_again_when_it_comes_to_name_another_project(tmp_path, profile):
     beta = "베타 플랫폼"
-    stated = f"{beta}의 정식 명칭은 베타 데이터 플랫폼 구축사업이다."
-    document = DOCUMENT | {"text": f"{NAMED} {stated}"}
+    stated, led = f"{beta}의 정식 명칭은 베타 데이터 플랫폼 구축사업이다.", f"{beta}은 나래랩이 주관한다."
+    document = DOCUMENT | {"text": f"{NAMED} {stated} {led}"}
     # The document's extraction finds 베타 플랫폼 as a Product; two later threads find it as a Project, as the merged entity becomes.
-    models, _ = chat(stating((FORMAL, "formal_name", FORMAL, NAMED), (beta, "formal_name", "베타 데이터 플랫폼 구축사업", stated)),
+    models, _ = chat(stating((FORMAL, "formal_name", FORMAL, NAMED), (beta, "formal_name", "베타 데이터 플랫폼 구축사업", stated),
+                             (beta, "participant_org", {"name": "나래랩", "role": "주관"}, led)),
                      entities=((FORMAL, FORMAL, "Project"), (stated, beta, "Product"), (f"{beta} 과제", beta, "Project")))
     first, _ = build(tmp_path, "generation-1", [document], models, profile)
     threads = [THREAD | {"source_id": f"slack:{number}", "url": f"https://example.slack.com/archives/C123/p12{number}",
@@ -1319,7 +1449,7 @@ def test_a_plan_with_a_budget_table_in_천원_gives_its_total_each_organizations
 ), ids=("converted by the stated unit", "in 원 beside a unit the window states", "converted without a unit",
         "unconverted beside a unit", "unit not in the window", "unit quote without a unit", "an empty unit quote is none"))
 def test_a_table_number_is_converted_only_by_a_unit_its_window_states(tmp_path, profile, amount, unit_quote, kept):
-    models, _ = chat(stating((FORMAL, "org_budget", {"name": "가온소프트", "amount": amount}, GAON, unit_quote)))
+    models, _ = chat(stating(FUNDED, (FORMAL, "org_budget", {"name": "가온소프트", "amount": amount}, GAON, unit_quote)))
     root, built = build(tmp_path, "generation", [PLAN], models, profile)
     assert about(root, models, profile)["org_budgets"] == (
         [shown(PLAN, name="가온소프트", amount=amount, quote=flat(GAON), unit_quote=unit_quote or None)] if kept else [])
@@ -1351,7 +1481,7 @@ def test_a_table_number_is_converted_only_by_a_unit_its_window_states(tmp_path, 
 ))
 def test_a_total_budget_is_kept_only_when_the_quote_writes_it_in_원_or_with_its_unit(tmp_path, profile, quote, value, kept):
     document = DOCUMENT | {"text": f"{NAMED} {quote}"}
-    models, _ = chat(stating((FORMAL, "total_budget", value, quote)))
+    models, _ = chat(stating(FUNDED, (FORMAL, "total_budget", value, quote)))
     root, built = build(tmp_path, "generation", [document], models, profile)
     assert about(root, models, profile)["total_budget"] == (
         shown(document, value=value, quote=quote, unit_quote=None) if kept else None)
@@ -1372,7 +1502,7 @@ def test_a_total_budget_is_kept_only_when_the_quote_writes_it_in_원_or_with_its
 def test_a_years_budget_is_kept_only_when_its_quote_states_the_연차(tmp_path, profile, row, year, kept):
     document = DOCUMENT | {"text": f"{NAMED}\n{row}"}
     value = {"year": year, "start": None, "end": None, "amount": 500_000}
-    models, _ = chat(stating((FORMAL, "annual_budget", value, row)))
+    models, _ = chat(stating(FUNDED, (FORMAL, "annual_budget", value, row)))
     root, built = build(tmp_path, "generation", [document], models, profile)
     assert about(root, models, profile)["annual_budgets"] == (
         [shown(document, **value, quote=flat(row), unit_quote=None)] if kept else [])
@@ -1388,10 +1518,11 @@ def test_a_years_budget_is_kept_only_when_its_quote_states_the_연차(tmp_path, 
 ), ids=("organization amount", "year amount", "rate", "rate only in a date", "rate over 100"))
 def test_an_amount_or_rate_the_quote_does_not_state_is_dropped(tmp_path, profile, attribute, value, quote):
     document = PLAN | {"text": f"{PLAN['text']}0"}
-    models, _ = chat(stating((FORMAL, attribute, value, quote)))
+    models, _ = chat(stating(FUNDED, (FORMAL, attribute, value, quote)))
     root, built = build(tmp_path, "generation", [document], models, profile)
     assert built["claims_dropped"] == 1
-    assert about(root, models, profile) == unstated([FORMAL], document)
+    assert about(root, models, profile) == unstated([FORMAL], document) | {
+        "participant_orgs": [shown(document, name="가온소프트", role="주관", quote=NAMED)]}
 
 
 def test_a_researcher_table_gives_one_researcher_per_row_with_role_rate_and_period(tmp_path, profile):
@@ -1399,7 +1530,7 @@ def test_a_researcher_table_gives_one_researcher_per_row_with_role_rate_and_peri
               {"name": "이나래", "org": "가온소프트", "role": "참여", "rate": 50, "start": "2026-04-01", "end": "2026-12-31"},
               {"name": "박다솜", "org": "나래랩", "role": "참여", "rate": 20, "start": "2027-01-01", "end": "2028-12-31"}]
     rows = (LEAD, *MEMBERS)
-    models, _ = chat(stating(*((FORMAL, "researcher", person, row) for person, row in zip(people, rows))))
+    models, _ = chat(stating(FUNDED, *((FORMAL, "researcher", person, row) for person, row in zip(people, rows))))
     root, built = build(tmp_path, "generation", [PLAN], models, profile)
     assert built["claims_dropped"] == 0
     assert about(root, models, profile)["researchers"] == [shown(PLAN, **person, quote=flat(row)) for person, row in zip(people, rows)]
@@ -1438,9 +1569,9 @@ def test_a_proposal_and_an_agreement_plan_giving_one_researcher_two_rates_are_to
     submitted, written = SUBMITTED, WRITTEN
     proposed, agreed = LEAD.replace("\t30", "\t40"), LEAD
     proposal = DOCUMENT | {"text": f"{FORMAL} 사업 제안서\n{submitted}\n{proposed}", "updated_at": "2026-12-05T00:00:00+00:00"}
-    plan = other_document(f"{FORMAL} 협약 사업계획서\n{written}\n{agreed}")
+    plan = other_document(f"{NAMED}\n{FORMAL} 협약 사업계획서\n{written}\n{agreed}")
     person = {"name": "김가온", "org": "가온소프트", "role": "책임", "start": "2026-04-01", "end": "2028-12-31"}
-    models, _ = chat(stating((FORMAL, "document", {"kind": "proposal", "date": "2026-07-15"}, submitted),
+    models, _ = chat(stating(FUNDED, (FORMAL, "document", {"kind": "proposal", "date": "2026-07-15"}, submitted),
                              (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, written),
                              (FORMAL, "researcher", person | {"rate": 40}, proposed), (FORMAL, "researcher", person | {"rate": 30}, agreed)))
     root, _ = build(tmp_path, "generation", [proposal, plan], models, profile)
@@ -1501,13 +1632,13 @@ def test_the_highest_ranked_source_keeps_all_its_rows_of_a_key_and_lower_sources
               "3\t김가온\t나래랩\t참여연구원\t2027-01-01~2028-12-31\t10")
     reports = ("연차보고서 제출: 2027.02.28", "연차보고서 제출: 2028.02.28")
     proposal = DOCUMENT | {"text": f"{FORMAL} 사업 제안서\n{submitted}\n{proposed}"}
-    plan = other_document("\n".join([f"{FORMAL} 협약 사업계획서", written, *agreed, *reports]))
+    plan = other_document("\n".join([NAMED, f"{FORMAL} 협약 사업계획서", written, *agreed, *reports]))
     lead = {"name": "김가온", "org": "가온소프트", "role": "책임"}
     people = [lead | {"rate": 30, "start": "2026-04-01", "end": "2026-12-31"},
               lead | {"rate": 20, "start": "2027-01-01", "end": "2028-12-31"},
               {"name": "김가온", "org": "나래랩", "role": "참여", "rate": 10, "start": "2027-01-01", "end": "2028-12-31"}]
     due = [{"date": "2027-02-28", "what": "연차보고서"}, {"date": "2028-02-28", "what": "연차보고서"}]
-    models, _ = chat(stating((FORMAL, "document", {"kind": "proposal", "date": "2026-07-15"}, submitted),
+    models, _ = chat(stating(FUNDED, (FORMAL, "document", {"kind": "proposal", "date": "2026-07-15"}, submitted),
                              (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, written),
                              (FORMAL, "researcher", lead | {"rate": 40, "start": "2026-04-01", "end": "2028-12-31"}, proposed),
                              *((FORMAL, "researcher", person, row) for person, row in zip(people, agreed)),
@@ -1546,7 +1677,7 @@ def test_a_researcher_table_without_an_organization_column_gives_one_researcher_
     document = DOCUMENT | {"text": "\n".join([NAMED, "투입인력", "번호\t성명\t역할\t참여율(%)", *rows])}
     people = [{"name": "김가온", "org": None, "role": "책임", "rate": 30, "start": None, "end": None},
               {"name": "이나래", "org": None, "role": "참여", "rate": 50, "start": None, "end": None}]
-    models, _ = chat(stating(*((FORMAL, "researcher", person, row) for person, row in zip(people, rows))))
+    models, _ = chat(stating(FUNDED, *((FORMAL, "researcher", person, row) for person, row in zip(people, rows))))
     root, built = build(tmp_path, "generation", [document], models, profile)
     assert built["claims_dropped"] == 0
     assert about(root, models, profile)["researchers"] == [shown(document, **person, quote=flat(row))
@@ -1578,22 +1709,22 @@ DUE = "중간보고서는 6월 30일까지 제출해 주세요."
     ("2027-06-30T09:00:00+09:00", "2026-06-30", "2027-06-30"),
 ), ids=("later this year", "passed this year", "on the day, whatever year the reply writes"))
 def test_a_threads_deadline_without_a_year_takes_the_first_such_day_from_its_message(tmp_path, profile, written, claimed, date):
-    thread = THREAD | {"text": f"{SHORT} {DUE}", "occurred_at": written}
-    models, _ = chat(stating((SHORT, "deadline", {"date": claimed, "what": "중간보고서"}, DUE)))
+    thread = THREAD | {"text": f"{SHORT} {DUE} {HOSTED}", "occurred_at": written}
+    models, _ = chat(stating(HOSTED_FUNDED, (SHORT, "deadline", {"date": claimed, "what": "중간보고서"}, DUE)))
     root, built = build(tmp_path, "generation", [thread], models, profile)
     assert built["claims_dropped"] == 0
     assert about(root, models, profile, SHORT)["deadlines"] == [shown(thread, date=date, what="중간보고서", quote=DUE)]
 
 
 def test_a_deadline_without_a_year_takes_the_date_of_the_message_that_writes_it(tmp_path, profile):
-    first, second = f"[2027-05-10T00:00:00+00:00]\n{SHORT} 착수 회의를 합니다.\n\n", f"[2027-07-02T00:00:00+00:00]\n{DUE}\n\n"
+    first, second = f"[2027-05-10T00:00:00+00:00]\n{SHORT} 착수 회의를 합니다. {HOSTED}\n\n", f"[2027-07-02T00:00:00+00:00]\n{DUE}\n\n"
     spans = [{"ts": ts, "author": "가온", "person_id": None, "url": f"{THREAD['url']}{number}", "occurred_at": at, "updated_at": None,
               "start": start, "end": start + len(text)}
              for number, (ts, at, start, text) in enumerate((("1.0", "2027-05-10T00:00:00+00:00", 0, first),
                                                               ("2.0", "2027-07-02T00:00:00+00:00", len(first), second)))]
     thread = THREAD | {"text": first + second, "occurred_at": spans[0]["occurred_at"], "message_spans": spans,
                        "chunking": "slack-messages-v1"}
-    models, _ = chat(stating((SHORT, "deadline", {"date": "2027-06-30", "what": "중간보고서"}, DUE)))
+    models, _ = chat(stating(HOSTED_FUNDED, (SHORT, "deadline", {"date": "2027-06-30", "what": "중간보고서"}, DUE)))
     root, _ = build(tmp_path, "generation", [thread], models, profile)
     assert about(root, models, profile, SHORT)["deadlines"] == [shown(thread, date="2028-06-30", what="중간보고서", quote=DUE)]
 
@@ -1613,7 +1744,7 @@ def test_a_deadline_without_a_year_takes_the_date_of_the_message_that_writes_it(
         "a date before a word starting with 조", "a date before a word starting with 장", "a section number before 절,"))
 def test_a_documents_deadline_needs_a_year_which_two_digits_can_write(tmp_path, profile, quote, date, kept):
     document = DOCUMENT | {"text": f"{NAMED} {quote}", "occurred_at": "2027-05-10T09:00:00+09:00"}
-    models, _ = chat(stating((FORMAL, "deadline", {"date": date, "what": "중간보고서"}, quote)))
+    models, _ = chat(stating(FUNDED, (FORMAL, "deadline", {"date": date, "what": "중간보고서"}, quote)))
     root, built = build(tmp_path, "generation", [document], models, profile)
     assert about(root, models, profile)["deadlines"] == ([shown(document, date=date, what="중간보고서", quote=quote)]
                                                          if kept else [])
@@ -1637,7 +1768,8 @@ def test_a_month_and_day_without_a_year_count_from_a_message_forward_when_due_an
     assert (claim and claim.value) == kept
 
 
-@pytest.mark.parametrize("name", sorted(name for name, value in vars(claims).items() if isinstance(value, re.Pattern)))
+@pytest.mark.parametrize("name", sorted(name for name, value in vars(claims).items()
+                                         if isinstance(value, re.Pattern) and name != "GENERIC"))  # Only `projects` uses it.
 def test_every_pattern_a_check_uses_is_in_the_stage_digest(monkeypatch, name):
     before = claims.stage()
     monkeypatch.setattr(claims, name, re.compile(getattr(claims, name).pattern + "|changed"))
@@ -1651,6 +1783,7 @@ ENCODING = tiktoken.get_encoding("o200k_base")
 def researcher_table(pages):
     people, chunks = [], []
     for page in range(pages):
+        title = f"{NAMED if page == 0 else FORMAL} 참여연구원 현황 ({page + 1}쪽)"
         rows = ["번호\t성명\t소속기관\t직위\t역할\t참여기간\t참여율(%)"] if page == 0 else []
         while True:
             number = len(people) + 1
@@ -1659,16 +1792,16 @@ def researcher_table(pages):
             name = "김이박최정강조윤장임"[number % 10] + ("가온", "나래", "다솜", "라온", "마루", "바다", "사랑", "아라")[number // 10 % 8]
             org = ("가온소프트", "나래랩", "한빛대학교 산학협력단")[number % 3]
             row = f"{number}\t{name}\t{org}\t선임연구원\t참여연구원\t{start}~{end}\t{rate}"
-            if len("\n".join([f"{FORMAL} 참여연구원 현황 ({page + 1}쪽)", *rows, row])) >= graph.context.CHUNK_CHARACTERS:
+            if len("\n".join([title, *rows, row])) >= graph.context.CHUNK_CHARACTERS:
                 break
             rows.append(row)
             people.append(({"name": name, "org": org, "role": "참여", "rate": rate, "start": iso(start), "end": iso(end)}, row))
-        chunks.append("\n".join([f"{FORMAL} 참여연구원 현황 ({page + 1}쪽)", *rows]).ljust(graph.context.CHUNK_CHARACTERS))
+        chunks.append("\n".join([title, *rows]).ljust(graph.context.CHUNK_CHARACTERS))
     return DOCUMENT | {"text": "".join(chunks)}, people
 
 
-def limited(people, limit):
-    replies, sizes = stating(*((FORMAL, "researcher", person, row) for person, row in people)), []
+def limited(people, limit, *stated):
+    replies, sizes = stating(FUNDED, *stated, *((FORMAL, "researcher", person, row) for person, row in people)), []
 
     def reply(window, system_prompt):
         full = replies(window, system_prompt)
@@ -1696,10 +1829,12 @@ def test_a_window_whose_reply_passes_the_output_limit_is_read_again_in_halves(tm
 
 def test_a_chunk_whose_own_reply_passes_the_output_limit_leaves_its_source_unread(tmp_path, profile):
     document, people = researcher_table(3)
-    models, sizes = limited(people, 1000)
-    root, built = build(tmp_path, "generation", [document], models, profile)
+    ordered = other_document(f"{FORMAL} 안내. {ORDERED}")
+    models, sizes = limited(people, 1000, (FORMAL, "client", "미래기술진흥원", ORDERED))
+    root, built = build(tmp_path, "generation", [document, ordered], models, profile)
     assert (built["claims_remaining"], built["claims_error"]) == (0, None)
-    assert about(root, models, profile)["researchers"] == []
+    project = about(root, models, profile)
+    assert (project["client"]["url"], project["researchers"], project["participant_orgs"]) == (ordered["url"], [], [])
 
 
 def kept_in(texts, attribute, value, quote, unit_quote=None, chunk=1):
@@ -1755,8 +1890,8 @@ def crossing():
     (900_000, None, []),
 ), ids=("converted by a header in the chunk before", "not in 원 below a header in the chunk before"))
 def test_a_row_takes_the_unit_a_header_in_another_chunk_of_its_window_states(tmp_path, profile, amount, unit_quote, amounts):
-    models, _ = chat(stating((FORMAL, "org_budget", {"name": "가온소프트", "amount": amount}, GAON_ROW,
-                              *((unit_quote,) if unit_quote else ()))))
+    models, _ = chat(stating(FUNDED, (FORMAL, "org_budget", {"name": "가온소프트", "amount": amount}, GAON_ROW,
+                                      *((unit_quote,) if unit_quote else ()))))
     root, _ = build(tmp_path, "generation", [crossing()], models, profile)
     assert [row["amount"] for row in about(root, models, profile)["org_budgets"]] == amounts
 
@@ -1828,7 +1963,8 @@ def test_a_total_period_is_kept_beside_a_years_after_any_total_period_phrase_or_
 def test_a_line_separator_inside_a_quote_leaves_the_reply_readable(tmp_path, profile):
     quote = f"{FORMAL} (이하 {SHORT})은 가온소프트가 주관한다."
     document = DOCUMENT | {"text": quote}
-    models, _ = chat(stating((FORMAL, "formal_name", FORMAL, quote)))
+    models, _ = chat(stating((FORMAL, "formal_name", FORMAL, quote),
+                             (FORMAL, "participant_org", {"name": "가온소프트", "role": "주관"}, quote)))
     root, _ = build(tmp_path, "generation", [document], models, profile)
     assert listed(root, models, profile)["unreadable_sources"] == 0
     assert about(root, models, profile)["formal_name"] == shown(document, value=FORMAL, quote=flat(quote))
@@ -1837,10 +1973,10 @@ def test_a_line_separator_inside_a_quote_leaves_the_reply_readable(tmp_path, pro
 def test_a_researcher_the_later_document_lists_otherwise_or_not_at_all_is_a_conflict(tmp_path, profile):
     proposed, left, agreed = "1\t김가온\t가온소프트\t연구책임자\t40", "2\t이나래\t가온소프트\t참여연구원\t50", "1\t김가온\t연구책임자\t30"
     proposal = DOCUMENT | {"text": f"{FORMAL} 사업 제안서\n{SUBMITTED}\n{proposed}\n{left}"}
-    plan = other_document(f"{FORMAL} 협약 사업계획서\n{WRITTEN}\n투입인력\n{agreed}")
+    plan = other_document(f"{NAMED}\n{FORMAL} 협약 사업계획서\n{WRITTEN}\n투입인력\n{agreed}")
     lead = {"name": "김가온", "role": "책임", "start": None, "end": None}
     member = {"name": "이나래", "org": "가온소프트", "role": "참여", "rate": 50, "start": None, "end": None}
-    models, _ = chat(stating((FORMAL, "document", {"kind": "proposal", "date": "2026-07-15"}, SUBMITTED),
+    models, _ = chat(stating(FUNDED, (FORMAL, "document", {"kind": "proposal", "date": "2026-07-15"}, SUBMITTED),
                              (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, WRITTEN),
                              (FORMAL, "researcher", lead | {"org": "가온소프트", "rate": 40}, proposed),
                              (FORMAL, "researcher", member, left), (FORMAL, "researcher", lead | {"org": None, "rate": 30}, agreed)))
@@ -2019,8 +2155,8 @@ def test_one_sources_row_of_a_researcher_without_an_organization_joins_the_one_r
                      {"name": "정나래", "org": "가온소프트", "role": "참여", "rate": 50},
                      {"name": "박다솜", "org": "가온소프트", "role": "참여", "rate": 10},
                      {"name": "박다솜", "org": "나래랩", "role": "참여", "rate": 10}]
-    models, _ = chat(stating(*((FORMAL, "researcher", person | unstated_period, row)
-                               for person, row in zip(briefly + listed_people, summary + full))))
+    models, _ = chat(stating(FUNDED, *((FORMAL, "researcher", person | unstated_period, row)
+                                       for person, row in zip(briefly + listed_people, summary + full))))
     root, built = build(tmp_path, "generation", [document], models, profile)
     project = about(root, models, profile)
     assert built["claims_dropped"] == 0
@@ -2067,7 +2203,7 @@ def test_one_sources_yearly_rows_without_an_organization_give_one_row_each_with_
     person = {"name": "김가온", "role": "참여", "rate": 30}
     document = DOCUMENT | {"text": "\n".join([NAMED, listed_row, *yearly])}
     stated = [(FORMAL, "researcher", person | {"org": None} | period, row) for period, row in zip(periods, yearly)]
-    models, _ = chat(stating((FORMAL, "researcher", person | {"org": "가온소프트", "start": None, "end": None}, listed_row),
+    models, _ = chat(stating(FUNDED, (FORMAL, "researcher", person | {"org": "가온소프트", "start": None, "end": None}, listed_row),
                              *(stated[::-1] if reverse else stated)))
     root, _ = build(tmp_path, "generation", [document], models, profile)
     project = about(root, models, profile)
@@ -2204,14 +2340,14 @@ def test_the_latest_statement_of_a_manager_gives_the_value_whatever_the_kind_of_
 
 
 def test_a_later_message_of_one_thread_hands_the_manager_over(tmp_path, profile):
-    first, second = f"[2027-05-10T00:00:00+00:00]\n{SHORT} PM: 홍가온\n\n", f"[2027-07-02T00:00:00+00:00]\n{HANDED}\n\n"
+    first, second = f"[2027-05-10T00:00:00+00:00]\n{HOSTED}\n{SHORT} PM: 홍가온\n\n", f"[2027-07-02T00:00:00+00:00]\n{HANDED}\n\n"
     spans = [{"ts": ts, "author": "가온", "person_id": None, "url": f"{THREAD['url']}{number}", "occurred_at": at, "updated_at": None,
               "start": start, "end": start + len(text)}
              for number, (ts, at, start, text) in enumerate((("1.0", "2027-05-10T00:00:00+00:00", 0, first),
                                                               ("2.0", "2027-07-02T00:00:00+00:00", len(first), second)))]
     thread = THREAD | {"text": first + second, "occurred_at": spans[0]["occurred_at"], "message_spans": spans,
                        "chunking": "slack-messages-v1"}
-    models, _ = chat(stating((SHORT, "manager", "홍가온", f"{SHORT} PM: 홍가온"), (SHORT, "manager", "이나래", HANDED)))
+    models, _ = chat(stating(HOSTED_FUNDED, (SHORT, "manager", "홍가온", f"{SHORT} PM: 홍가온"), (SHORT, "manager", "이나래", HANDED)))
     root, _ = build(tmp_path, "generation", [thread], models, profile)
     project = about(root, models, profile, SHORT)
     assert project["manager"] == shown(thread, value="이나래", quote=HANDED)
@@ -2247,8 +2383,8 @@ def thread_of(*messages):
 
 def test_a_deadline_quote_no_single_message_holds_states_no_date(tmp_path, profile):
     root_at, reply_at, due = "2026-12-28T00:00:00+00:00", "2027-01-04T00:00:00+00:00", "결과보고서는 12월 31일까지 제출해 주세요."
-    thread = thread_of((root_at, f"{SHORT} 결과보고 일정 안내"), (reply_at, due))
-    models, _ = chat(stating((SHORT, "deadline", {"date": "2027-12-31", "what": "결과보고서"},
+    thread = thread_of((root_at, f"{HOSTED}\n{SHORT} 결과보고 일정 안내"), (reply_at, due))
+    models, _ = chat(stating(HOSTED_FUNDED, (SHORT, "deadline", {"date": "2027-12-31", "what": "결과보고서"},
                               f"{SHORT} 결과보고 일정 안내\n\n[{reply_at}]\n{due}")))
     root, built = build(tmp_path, "generation", [thread], models, profile)
     assert built["claims_dropped"] == 1
@@ -2264,8 +2400,8 @@ def test_a_deadline_quote_no_single_message_holds_states_no_date(tmp_path, profi
      (("홍가온", "PM은 홍가온 님이 맡습니다."), ("이나래", "PM은 이나래 님이 맡습니다.")), "이나래", "홍가온"),
 ), ids=("handed back in the first words", "a deputy promoted in words the deputy's message holds"))
 def test_a_manager_quote_several_messages_hold_counts_from_the_latest(tmp_path, profile, messages, stated, current, earlier):
-    thread, quoted = thread_of(*messages), dict(stated)
-    models, _ = chat(stating(*((SHORT, "manager", name, quote) for name, quote in stated)))
+    thread, quoted = thread_of((messages[0][0], f"{HOSTED}\n{messages[0][1]}"), *messages[1:]), dict(stated)
+    models, _ = chat(stating(HOSTED_FUNDED, *((SHORT, "manager", name, quote) for name, quote in stated)))
     root, _ = build(tmp_path, "generation", [thread], models, profile)
     project = about(root, models, profile, SHORT)
     assert project["manager"] == shown(thread, value=current, quote=quoted[current])

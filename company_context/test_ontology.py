@@ -9,7 +9,7 @@ from unittest import mock
 from lightrag.prompt import PROMPTS
 import pytest
 
-from company_context import ontology
+from company_context import ontology, project_claims
 from company_context.context import EXTRACTION_PROFILES, close_engine, engine, index_config
 
 
@@ -22,6 +22,27 @@ def test_guidance_names_every_type_relation_and_the_borderline_order():
     assert "유형:기타" in guidance
     line = next(line for line in guidance.splitlines() if line.startswith("Borderline"))
     assert line.index("Product") < line.index("Technology") < line.index("Requirement")
+
+
+NOT_PROJECTS = ("ABC-1234", "Sprint 12", "Daily Scrum", "2단계", "_vF", "gaon/heatmap")
+
+
+def test_a_project_has_a_customer_funder_or_contract_and_the_prompts_name_what_is_not_one():
+    guidance = ontology.PROFILE["entity_types_guidance"]
+    project = next(line for line in guidance.splitlines() if line.startswith("- Project: "))
+    for word in ("customer", "funder", "contract", "ticket", "sprint", "meeting", "file", "product", "repository", "team",
+                 "stage or year"):
+        assert word in project, word
+    for word in ("ticket", "sprint", "meeting", "file", "repository", "stage or year"):
+        assert word in project_claims.PROMPT, word
+    client = next(line for line in project_claims.PROMPT.splitlines() if line.startswith("- client: "))
+    assert "buyer" in client  # A private deal's buyer is its evidence as a funder is an R&D program's.
+    shown = [example for example in ontology.PROFILE["entity_extraction_examples"] if all(name in example for name in NOT_PROJECTS)]
+    assert shown
+    for example in shown:
+        rows = [line.split("{tuple_delimiter}") for line in example.splitlines() if line.startswith("entity{tuple_delimiter}")]
+        projects = [row[1] for row in rows if row[2] == "Project"]
+        assert projects and not any(name in project for name in NOT_PROJECTS for project in projects)
 
 
 def test_every_example_relation_reads_back_as_its_directed_type():
