@@ -60,8 +60,8 @@ MESSAGE_TYPES = ("slack", "user_update")
 FENCE = re.compile(r"```[A-Za-z]*")
 MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has already folded ㈜ and （주） to (주).
 # A word that names the person who runs a 사업, anywhere in a quote: PM, PL or project manager in any case but not 부PM, PMO,
-# PL법 or a time or code such as PM 2시 and PM2.5, and the Korean titles but not a bare 매니저.
-ROLE = re.compile(r"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:PM|PL(?![가-힣])|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
+# product liability (PL법, PL 보험) or a time or code such as PM 2시 and PM2.5, and the Korean titles but not a bare 매니저.
+ROLE = re.compile(r"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:PM|PL(?!\s?(?:법|보험))|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
                   r"|담당자?|(?:사업|총괄)\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
 UNNAMED = ("미정", "공석", "tbd", "tba")  # Manager values that name nobody, compared in lower case.
 NAMED_KIND = re.compile(r"(?P<change_approval>변경\s*(?:승인|협약))|(?P<agreement_plan>협약|계획서)|(?P<proposal>제안서|신청서)")
@@ -343,12 +343,16 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
 
     await asyncio.gather(*(answer(source, number) for source in chosen for number in range(len(asks[source]))))
     error = None
+    # A source that failed in itself in an earlier build is judged on its own, so two such sources, the only ones left
+    # unread once the others are read, still count their reads; the sources with no such failure tell an endpoint apart.
+    fresh = {source: code for source, code in in_source.items()
+             if not (failures.get(source, {}).get("failed_reads") and failures[source]["revision"] != revision)}
     if stopped:
         error = models.failure_code or "local_extraction_failed"
-    elif not replied and len(in_source) > 1 and len(set(in_source.values())) == 1:
-        # Every call failed alike over several sources, as a misconfigured endpoint fails them, so none counts a read.
-        error = ENDPOINT_FAILURES.get(next(iter(in_source.values())), "local_extraction_failed")
-        failed |= {source: failure(source, None) for source in in_source}
+    elif not replied and len(fresh) > 1 and len(set(fresh.values())) == 1:
+        # Every call failed alike over several fresh sources, as a misconfigured endpoint fails them, so none counts a read.
+        error = ENDPOINT_FAILURES.get(next(iter(fresh.values())), "local_extraction_failed")
+        failed |= {source: failure(source, None) for source in fresh}
     save(store, read, failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
     entries |= read
     failing = failures | failed

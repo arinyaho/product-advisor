@@ -738,6 +738,27 @@ def test_sources_that_fail_alike_while_another_is_read_each_count_a_failed_read(
         row["source_id"]: ("claim_reply_refused", 1) for row in (DOCUMENT, THREAD)}
 
 
+def test_two_sources_left_unread_that_fail_alike_in_each_later_build_are_named_once_they_failed_in_two_builds(
+        tmp_path, monkeypatch, capsys):
+    other = other_document(f"{SHORT} 착수 보고서를 올립니다.")
+    asked = []
+
+    def claim(prompt, system):
+        asked.append(next(row["title"] for row in (other, DOCUMENT, THREAD) if row["text"] in prompt))
+        return answered(JOINED(prompt, system)) if other["text"] in prompt else answered('{"chunk": 1, "pro', "length")
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch, previous, outcomes = {"records": [DOCUMENT, THREAD, other]}, {"revision": "a" * 64}, []
+    for number in range(1, 4):
+        built = json.loads(run("build-batch", f"generation-{number}", batch | previous))
+        previous = after(tmp_path, number)
+        outcomes.append((built["claims_error"], json.loads(run("projects", f"generation-{number}", {}))["failed_sources"]))
+    assert sorted(asked[3:]) == sorted([DOCUMENT["title"], THREAD["title"]] * 2)
+    assert outcomes == [(None, [])] + [
+        (None, [failing(row) | {"error": "claim_reply_cut_off", "failed_reads": reads} for row in (DOCUMENT, THREAD)])
+        for reads in (2, 3)]
+
+
 def test_a_source_is_named_only_after_it_failed_in_two_builds_however_many_batches_each_ran(tmp_path, monkeypatch, capsys):
     asked = []
 
@@ -1993,6 +2014,10 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
     ("본 사업 PM: TBD", "TBD", None),
     ("본 사업 PM: tba", "tba", None),
     ("PL법 검토는 홍가온 님이 합니다.", "홍가온", None),
+    ("PL보험 갱신은 홍가온 님이 챙깁니다.", "홍가온", None),
+    ("PL 보험 갱신은 홍가온 님이 챙깁니다.", "홍가온", None),
+    ("PL은 홍가온 매니저입니다.", "홍가온", "홍가온"),
+    ("PL이 홍가온 님으로 바뀌었습니다.", "홍가온", "홍가온"),
 ), ids=("PM before the name", "담당 before the name and a title after it", "담당자 before the name", "PM after the name",
         "프로젝트 매니저 after the name", "a handover to the new PM", "a handover written with an arrow",
         "the new PM in place of the old", "PM with 은", "PM with 인", "PM, then the name with 에게", "PM with 을",
@@ -2002,7 +2027,7 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
         "총괄책임자 with 로서", "프로젝트 매니저 before the copula", "PM in lower case", "project manager",
         "담당 as a verb, left to the model", "a title, not a role", "부 PM", "PM before a time", "PM after a digit",
         "PM before a digit", "a role word as the value", "담당자 as the value", "a value with no letter", "a raw Slack mention",
-        "a Slack user id", "미정", "공석", "TBD", "tba in lower case", "PL before a Hangul syllable"))
+        "a Slack user id", "미정", "공석", "TBD", "tba in lower case", "PL법", "PL보험", "PL 보험", "PL with 은", "PL with 이"))
 def test_a_manager_is_kept_when_the_quote_writes_the_name_and_a_role(quote, name, stated):
     assert kept("manager", name, quote) == stated
 
