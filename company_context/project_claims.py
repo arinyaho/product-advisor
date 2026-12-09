@@ -168,7 +168,6 @@ def key(name):
 
 
 def name_key(name):
-    """Names that differ only by spacing, letter case or a trailing 사업 or 과제 name one 사업."""
     stated = key(name).casefold()
     return next((stated.removesuffix(suffix) for suffix in SUFFIXES if stated.endswith(suffix)), stated)
 
@@ -523,7 +522,6 @@ def unnamed(name):
 
 
 def real_name(value, quote):
-    """A name its quote writes that is no placeholder (발주처: 미정 names no client)."""
     name = text(value, quote)
     if unnamed(name):
         raise Unstated

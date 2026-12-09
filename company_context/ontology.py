@@ -23,7 +23,7 @@ class ExampleRelation(NamedTuple):
     description: str
 
 
-GENERIC_WORDS = ("PoC", "BMT", "MOU")  # Words that name a kind of engagement, never one Project.
+GENERIC_WORDS = ("PoC", "BMT", "MOU")
 ENTITY_TYPES = {
     "Project": "A business engagement with a customer, funder or contract: an R&D program with its funder (과제), a contracted service or task (용역, 과업) or a private deal with a buyer (사업). Named by its established short name. Not a project: a ticket, task, sprint, meeting, document or file, product, repository, team, a bare generic word (" + ", ".join(GENERIC_WORDS) + "), or a stage or year of a project (1단계, 1차년도), which goes in its project's description",
     "Organization": "A customer, partner, agency, institution or company, and the company's own departments and teams",
