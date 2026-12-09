@@ -56,7 +56,7 @@ A claim is one statement about one Project entity, taken from one chunk.
 | `attribute` | One of the attributes below. |
 | `value` | The value the attribute's row gives. Dates are `YYYY-MM-DD` and amounts are whole 원. |
 | `quote` | The sentence or table row, copied from the chunk, that states the value. |
-| `unit_quote` | For an amount whose unit the quote does not write, the header or cell text that states it, as `(단위: 천원)`: the unit statement nearest before the quote, in its chunk or an earlier chunk of the same window, or of the same half for a window asked again in halves; otherwise null. |
+| `unit_quote` | For an amount whose unit the quote does not write, the header or cell text that states it, as `(단위: 천원)`: the unit statement nearest before the quote, in its chunk or an earlier chunk of the same window; otherwise null. |
 
 | Attribute | Value | Kept when |
 |---|---|---|
@@ -115,7 +115,7 @@ A split pays for the cut-off call, whose whole window was sent and whose output 
 | `NONE` | The window has no claims. |
 | A line that is only a Markdown code fence (```` ``` ````, ```` ```json ````) | Skipped, since chat models often wrap JSON lines in one. |
 | Anything else | The source's entry has `status` `unreadable` and no claims, so no batch asks again under this read digest and `projects` reports it. |
-| A reply of a window of several chunks cut off at the output limit | The two halves are asked, and the window's result is a half's failure in the source, the endpoint's failure or the call the client refused, in that order, or else the replies of both, each checked against its own half's chunks. |
+| A reply of a window of several chunks cut off at the output limit | The two halves are asked, and the window's result is a half's failure in the source, the endpoint's failure or the call the client refused, in that order, or else the replies of both, each checked against the whole window. |
 | A reply of one chunk cut off at the output limit, a refusal, a content filter or an empty reply after its retry, or HTTP 400, 413 or 422 | The read failed in the source: the source keeps the entry it had, if any, the store records the failed read with its code, and the build does not ask the source again, as described under Failure. |
 | Any other HTTP failure, a timeout after its retry, or a connection error | The endpoint failed: the source keeps the entry it had, if any, counts in `claims_remaining`, and no read is counted against it, as described under Failure. |
 
@@ -137,7 +137,7 @@ The stage digest, which `profile` returns as `claim_stage`, is the sha256 of the
 
 ### Storage
 
-`claim-responses.json` and `claims.json` are 0600 and written through a temporary file and a rename. An entry is `{"read": "<read digest>", "documents": ["doc-…"], "names": ["<Project name>", …], "replies": [{"window": [1, 2], "reply": "<reply>"}], "stage": "<stage digest>", "status": "read", "claims": [ … ]}`, where `names` is the list the model was given and `replies` holds each window's reply, or each half's for a window asked again in halves, with the chunk numbers it was given. `claims.json` holds entries without `replies`.
+`claim-responses.json` and `claims.json` are 0600 and written through a temporary file and a rename. An entry is `{"read": "<read digest>", "documents": ["doc-…"], "names": ["<Project name>", …], "replies": [{"window": [1, 2], "reply": "<reply>"}], "stage": "<stage digest>", "status": "read", "claims": [ … ]}`, where `names` is the list the model was given and `replies` holds each window's reply, or each half's for a window asked again in halves, with the window's chunk numbers. `claims.json` holds entries without `replies`.
 
 `claim-responses.json`, in the directory that holds `--root` beside `extraction-responses.json`, holds `{"entries": {"<source_id>": <entry>}, "failures": {"<source_id>": <failure>}}`. `entries` holds each requested source's latest entry and serves a source only when the entry's document IDs and Project names are the source's. `failures` holds each requested source whose latest read or call failed after that entry, as `{"read": "<read digest>", "documents": ["doc-…"], "names": [ … ], "failed_at": "<ISO time>", "error": "<code>", "failed_reads": 2, "build": "<build id>"}`, where `failed_reads` counts builds, `build` is the build whose failed read counted last, and `error` and `build` are `null` and `failed_reads` 0 while only the endpoint has failed its calls, and orders the next batch and counts toward the next failed read only while the read digest, document IDs and names are the source's.
 

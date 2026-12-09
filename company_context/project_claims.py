@@ -344,7 +344,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
                 try_write(report)
         if not isinstance(reply, TruncatedResponse):
             replied = True
-            return [{"window": window, "reply": reply}]
+            return [reply]
         if len(window) == 1:
             return SOURCE_FAILURES[context.ReplyCutOff]
         halves = await asyncio.gather(ask(source, window[:len(window) // 2]), ask(source, window[len(window) // 2:]))
@@ -387,8 +387,9 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             return
         if source in stopped:
             return
-        read[source] = check({"read": reading, **basis[source], "replies": [part for parts in answered for part in parts]},
-                             source)
+        # A half's reply is checked against its whole window, as one reply of the window would be.
+        read[source] = check({"read": reading, **basis[source], "replies": [
+            {"window": window, "reply": reply} for window, texts in zip(asks[source], answered) for reply in texts]}, source)
         try_write(record, store, {source: read[source]}, {})
 
     async def answer(source, number):
