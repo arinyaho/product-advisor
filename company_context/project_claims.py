@@ -778,13 +778,13 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
         return (max(times, default=datetime.min.replace(tzinfo=timezone.utc)), -sources.index(claim.source_id),
                 chunk_ids.index(claim.chunk_id), normal(rendered(corpus, corpus.chunks[claim.chunk_id]["text"])).rfind(claim.quote))
 
-    def shown(claim, given, **label):
+    def shown(claim, stating, **label):
+        """`stating` maps each key to the urls of the sources stating a value of it, first-ranked first."""
         row, stated = corpus.records[claim.source_id], value_key(claim.value)
+        urls = stating.get(stated, [])
         return {**label, **(claim.value if isinstance(claim.value, dict) else {"value": claim.value}), "quote": claim.quote,
                 **({"unit_quote": claim.unit_quote} if claim.attribute in AMOUNTS else {}), "key": stated,
-                "urls": list(dict.fromkeys(corpus.records[other.source_id]["url"] for other in given
-                                           if other.source_id == claim.source_id or value_key(other.value) == stated)),
-                "url": row["url"], "title": row["title"]}
+                "urls": urls if row["url"] in urls else [row["url"], *urls], "url": row["url"], "title": row["title"]}
 
     named = await project_names(corpus, rag, nodes)
     listed = []
@@ -812,11 +812,16 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
                     rows.append(claim)
             disagreeing += [claim for claim in given if claim.source_id != given[0].source_id
                             and all(same(claim.value) != same(row.value) for row in rows)]
+            stating = {}
+            for claim in given:
+                urls = stating.setdefault(value_key(claim.value), [])
+                if (url := corpus.records[claim.source_id]["url"]) not in urls:
+                    urls.append(url)
             once = {}
-            for claim in disagreeing:
-                once.setdefault((value_key(claim.value), claim.source_id), claim)
-            conflicts += [shown(claim, given, attribute=attribute) for claim in once.values()]
-            values = [shown(claim, given) for claim in rows]
+            for claim in disagreeing:  # Records split from one body share its url, and a review is stored by url.
+                once.setdefault((value_key(claim.value), corpus.records[claim.source_id]["url"]), claim)
+            conflicts += [shown(claim, stating, attribute=attribute) for claim in once.values()]
+            values = [shown(claim, stating) for claim in rows]
             project[field] = values if identity else next(iter(values), None)
         within = set().union(*(held[name] for name in names))
         listed.append(project | {"conflicts": conflicts, "sources": [

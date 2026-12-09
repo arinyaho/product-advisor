@@ -1717,6 +1717,21 @@ def test_a_value_lists_every_source_that_states_it_and_a_conflict_is_listed_once
     assert [(row["name"], row["urls"]) for row in project["org_budgets"]] == [("(주)가온소프트", [plan["url"], proposal["url"]])]
 
 
+def test_records_split_from_one_body_that_state_one_other_value_give_one_conflict(tmp_path, monkeypatch, capsys):
+    agreed, said, again = "총사업비: 1,300,000천원", "총사업비는 15억원으로 잡았습니다.", "다시 말하지만 총사업비는 15억원입니다."
+    plan = other_document(f"{NAMED}\n{FORMAL} 협약 사업계획서\n{WRITTEN}\n{agreed}")
+    first, second = THREAD | {"text": f"{SHORT} {said}"}, THREAD | {"source_id": "meeting-2", "text": f"{SHORT} {again}"}
+    reply = stating(*JOINED_CLAIMS, (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, WRITTEN),
+                    (FORMAL, "total_budget", 1_300_000_000, agreed), (SHORT, "total_budget", 1_500_000_000, said),
+                    (SHORT, "total_budget", 1_500_000_000, again))
+    run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(reply(prompt, system)))
+    run("build-batch", "generation", {"revision": "a" * 64, "records": [first, second, plan]})
+    [project] = json.loads(run("projects", "generation", {}))["projects"]
+    assert project["total_budget"]["value"] == 1_300_000_000
+    assert [(row["attribute"], row["value"], row["urls"]) for row in project["conflicts"]] == [
+        ("total_budget", 1_500_000_000, [THREAD["url"]])]
+
+
 def test_one_sources_row_of_a_researcher_without_an_organization_joins_the_one_row_of_that_name_with_one(tmp_path, profile):
     summary = ("연구책임자 홍가온 참여율 30", "참여연구원 정나래 참여율 40", "참여연구원 박다솜 참여율 20")
     full = ("1\t홍가온\t한빛대학교 산학협력단\t교수\t연구책임자", "2\t정나래\t가온소프트\t선임연구원\t참여연구원\t50",
