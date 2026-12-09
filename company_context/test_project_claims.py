@@ -455,6 +455,15 @@ def test_a_failed_claim_call_publishes_the_batch_and_neither_replies_nor_the_log
     assert json.loads(run("projects", "generation-2", {}))["pending_sources"] == 0
 
 
+@pytest.mark.parametrize("status", (401, 503))
+def test_a_claim_stage_the_endpoint_stopped_answers_the_status_and_role_of_the_refused_call(
+        tmp_path, monkeypatch, capsys, status):
+    run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: httpx.Response(status, json={"error": {}}))
+    reply = json.loads(run("build-batch", "generation-1", {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]}))
+    assert {key: reply.get(key) for key in ("claims_error", "claims_http_status", "claims_model_role")} == {
+        "claims_error": "local_model_http_error", "claims_http_status": status, "claims_model_role": "chat"}
+
+
 def test_a_build_batch_that_does_not_read_claims_asks_no_claim_and_writes_no_claims_store(tmp_path, monkeypatch, capsys):
     asked = []
 
@@ -739,6 +748,7 @@ def test_a_build_whose_every_claim_call_is_rejected_names_no_source_and_reports_
         previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
         reply = json.loads(run("projects", f"generation-{number}", {}))
         assert (built["claims_error"], reply["failed_sources"], reply["pending_sources"]) == ("local_model_http_error", [], 2)
+        assert "claims_http_status" not in built and "claims_model_role" not in built
     logged = [json.loads(line) for line in (tmp_path / "generations" / graph.FAILURE_LOG).read_text().splitlines()
               if line.startswith("{")]
     assert logged == [{"claims_error": "local_model_http_error", "judged_code": "claim_request_rejected", "judged_sources": 2,

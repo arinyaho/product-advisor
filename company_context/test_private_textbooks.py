@@ -757,13 +757,17 @@ def embedding_server(accepted, failing=()):
         server.server_close()
 
 
-@pytest.mark.parametrize("key, failing, status", [("synthetic-wrong", (), 401), ("synthetic-right", ("/v1",), 503)])
-def test_a_connection_test_answers_the_http_status_of_the_call_the_endpoint_refused(tmp_path, key, failing, status):
+@pytest.mark.parametrize("sent, failing, status, source", [
+    ({"key": "synthetic-wrong"}, (), 401, "entered"), ({}, (), 401, "saved"), ({"key": " "}, (), 401, "none"),
+    ({"key": "synthetic-right"}, ("/v1",), 503, "entered")])
+def test_a_connection_test_answers_the_http_status_of_the_call_the_endpoint_refused_and_which_key_it_sent(
+        tmp_path, sent, failing, status, source):
     with embedding_server({"Bearer synthetic-right"}, failing) as (url, _):
+        private.write(tmp_path / "settings.json", {"embedding_url": url, "embedding_key": "synthetic-saved"})
         result = cli(tmp_path, "test-connection", {"role": "embedding", "url": url, "model": "synthetic-embed",
-                                                   "dimensions": 4, "key": key})
+                                                   "dimensions": 4, **sent})
     assert result.returncode == 1
-    assert json.loads(result.stdout) == {"error": "connection_failed", "http_status": status}
+    assert json.loads(result.stdout) == {"error": "connection_failed", "http_status": status, "key_source": source}
 
 
 def build_textbook(root, monkeypatch, settings):
