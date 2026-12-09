@@ -541,7 +541,7 @@ class Models:
             raise ValueError("Invalid internal embedding dimensions or values")
         return output
 
-    async def recover_embedding(self, error, endpoint, payload):
+    async def recover_embedding(self, error, endpoint, payload, receipt):
         return None
 
     def model_headers(self, kind):
@@ -680,7 +680,7 @@ class Models:
                 receipt["status"] = "chat_retry_cost_reserved"
                 return None, backoff
             if kind == "embedding":
-                recovered = await self.recover_embedding(error, endpoint, payload)
+                recovered = await self.recover_embedding(error, endpoint, payload, receipt)
                 if recovered is not None:
                     receipt["embedding_backup"] = "completed"
                     return recovered, None

@@ -742,7 +742,7 @@ def test_a_build_whose_every_claim_call_is_rejected_names_no_source_and_reports_
     logged = [json.loads(line) for line in (tmp_path / "generations" / graph.FAILURE_LOG).read_text().splitlines()
               if line.startswith("{")]
     assert logged == [{"claims_error": "local_model_http_error", "judged_code": "claim_request_rejected", "judged_sources": 2,
-                       "endpoint": "/chat/completions", "model": SETTINGS["chat_model"], "http_status": 400,
+                       "model_role": "chat", "endpoint": "/chat/completions", "model": SETTINGS["chat_model"], "http_status": 400,
                        "error_type": "HTTPStatusError", "failure_metadata": {"provider_error_type": "invalid_request_error"}}] * 2
 
 
