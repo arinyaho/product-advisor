@@ -88,9 +88,10 @@ def build(tmp_path, name, records, models, profile, previous=None, parallelism=1
         return root, asyncio.run(graph.build_batch(root, request, profile=profile, workspace_sources=True, parallelism=parallelism))
 
 
-def listed(root, models, profile, exclude=()):
+def listed(root, models, profile, exclude=(), joined=None):
+    request = {"exclude": list(exclude), **({"joined": joined} if joined is not None else {})}
     with patch.object(graph, "ConfiguredModels", models):
-        return asyncio.run(graph.projects(root, {"exclude": list(exclude)}, profile=profile, workspace_sources=True))
+        return asyncio.run(graph.projects(root, request, profile=profile, workspace_sources=True))
 
 
 def shown(row, urls=None, **value):
@@ -123,7 +124,7 @@ def test_a_document_and_a_thread_naming_it_by_its_stated_short_name_give_one_pro
     root, _ = build(tmp_path, "generation", [DOCUMENT, THREAD], models, profile, parallelism=parallelism)
     assert listed(root, models, profile) == {
         "claim_stage": claims.stage(), "stage_current": True, "pending_sources": 0, "unreadable_sources": 0, "failed_sources": [],
-        "projects": [unstated(sorted([FORMAL, SHORT]), DOCUMENT, THREAD) | {
+        "evidence_attributes": list(claims.EVIDENCE), "projects": [unstated(sorted([FORMAL, SHORT]), DOCUMENT, THREAD) | {
             "formal_name": shown(DOCUMENT, value=FORMAL, quote=NAMED), "period": shown(DOCUMENT, **WHOLE, quote=PERIOD),
             "aliases": [shown(DOCUMENT, value=SHORT, quote=NAMED)],
             "participant_orgs": [shown(DOCUMENT, name="가온소프트", role="주관", quote=NAMED)]}]}
@@ -141,7 +142,8 @@ def test_a_project_whose_sources_state_no_client_funder_or_contract_is_not_liste
     models, _ = chat(stating())
     root, _ = build(tmp_path, "generation", [THREAD], models, profile)
     assert listed(root, models, profile) == {"claim_stage": claims.stage(), "stage_current": True, "pending_sources": 0,
-                                            "unreadable_sources": 0, "failed_sources": [], "projects": []}
+                                            "unreadable_sources": 0, "failed_sources": [],
+                                            "evidence_attributes": list(claims.EVIDENCE), "projects": []}
 
 
 FIRST_YEAR = {"start": "2026-04-01", "end": "2026-12-31"}
@@ -262,12 +264,14 @@ def test_a_changed_stage_keeps_a_sources_old_claims_until_it_is_read_again(tmp_p
     monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)
     second, built = build(tmp_path, "generation-2", [THREAD, DOCUMENT], models, profile, previous=first)
     assert listed(second, models, profile) == {"claim_stage": claims.stage(), "stage_current": False, "pending_sources": 1,
-                                              "unreadable_sources": 0, "failed_sources": [], "projects": before}
+                                              "unreadable_sources": 0, "failed_sources": [],
+                                              "evidence_attributes": list(claims.EVIDENCE), "projects": before}
     assert (len(sent["claims"]), built["claims_remaining"]) == (3, 1)
     third, built = build(tmp_path, "generation-3", [THREAD, DOCUMENT], models, profile, previous=second)
     assert (len(sent["claims"]), built["claims_remaining"]) == (4, 0)
     assert listed(third, models, profile) == {"claim_stage": claims.stage(), "stage_current": True, "pending_sources": 0,
-                                             "unreadable_sources": 0, "failed_sources": [], "projects": before}
+                                             "unreadable_sources": 0, "failed_sources": [],
+                                             "evidence_attributes": list(claims.EVIDENCE), "projects": before}
 
 
 def test_a_rebuild_from_scratch_reuses_the_stored_claims(tmp_path, profile):
@@ -301,7 +305,7 @@ def test_a_build_batch_that_does_not_read_claims_shows_no_quote_from_text_an_edi
     second, _ = build(tmp_path, "generation-2", [edited], models, profile, previous=first, read_claims=False)
     assert listed(second, models, profile) == {"claim_stage": None, "stage_current": True, "pending_sources": 1,
                                                "unreadable_sources": 0, "failed_sources": [],
-                                               "projects": []}
+                                               "evidence_attributes": list(claims.EVIDENCE), "projects": []}
 
 
 @pytest.mark.parametrize("value", ("false", 0, None))
@@ -1277,6 +1281,48 @@ def test_a_formal_name_joins_a_project_of_that_name_only_when_its_own_source_nam
     assert [project["names"] for project in listed(root, models, profile)["projects"]] == (
         [["가온 열지도 구축", "잡담 PoC"]] if names_both else [["가온 열지도 구축"], ["잡담 PoC"]])
 
+
+
+HEATMAP, SPELLED, LATIN = "가온 히트맵", "가온 히트맵 사업", "Gaon Heatmap"
+HEATMAP_ORDERED, LATIN_LED = "가온 히트맵 사업은 누리시청이 발주한다.", "Gaon Heatmap은 나래랩이 주관한다."
+
+
+def transliterated(tmp_path, profile):
+    models, _ = chat(stating((HEATMAP, "client", "누리시청", HEATMAP_ORDERED),
+                             (LATIN, "participant_org", {"name": "나래랩", "role": "주관"}, LATIN_LED)),
+                     entities=(("가온 히트맵 사업은", SPELLED, "Project"), ("가온 히트맵", HEATMAP, "Project"),
+                               (LATIN, LATIN, "Project")))
+    first, second = DOCUMENT | {"text": HEATMAP_ORDERED}, other_document(LATIN_LED)
+    root, _ = build(tmp_path, "generation", [first, second], models, profile)
+    return root, models, first, second
+
+
+def test_rows_an_administrator_joined_by_one_name_of_each_are_one_row_with_the_claims_of_both(tmp_path, profile):
+    root, models, first, second = transliterated(tmp_path, profile)
+    assert [project["names"] for project in listed(root, models, profile)["projects"]] == [[LATIN], [HEATMAP, SPELLED]]
+    [project] = listed(root, models, profile, joined=[[SPELLED, LATIN]])["projects"]
+    assert project["names"] == [LATIN, HEATMAP, SPELLED]
+    assert (project["client"], project["participant_orgs"]) == (
+        shown(first, value="누리시청", quote=HEATMAP_ORDERED), [shown(second, name="나래랩", role="주관", quote=LATIN_LED)])
+
+
+@pytest.mark.parametrize("joined", ([], [[SPELLED, "없는 사업"]], [["없는 사업", "다른 없는 사업"]], [[LATIN]], [[LATIN, LATIN]]))
+def test_a_join_naming_fewer_than_two_listed_names_changes_no_row(tmp_path, profile, joined):
+    root, models, _, _ = transliterated(tmp_path, profile)
+    assert listed(root, models, profile, joined=joined) == listed(root, models, profile)
+
+
+@pytest.mark.parametrize("joined", ("가온", {"가온": "나래"}, ["가온", "나래"], [["가온", 1]], [[None]], [["가온", ["나래"]]],
+                                    [["가온", "x" * 1001]], [["가온", "나래"]] * 1001, [[str(number) for number in range(101)]]))
+def test_a_joined_that_is_not_a_bounded_list_of_name_lists_is_refused(tmp_path, profile, joined):
+    with pytest.raises(graph.context.InvalidQuery):
+        asyncio.run(graph.projects(tmp_path, {"exclude": [], "joined": joined}, profile=profile, workspace_sources=True))
+
+
+def test_the_reply_names_the_attributes_whose_claims_keep_a_row_listed(tmp_path, profile):
+    root, models, _, _ = transliterated(tmp_path, profile)
+    assert listed(root, models, profile)["evidence_attributes"] == [
+        "client", "participant_org", "total_budget", "org_budget", "annual_budget"]
 
 def test_projects_that_each_call_their_project_사업_or_과제_do_not_join_through_a_project_named_과제(tmp_path, profile):
     first = "가온 열지도 구축 사업(이하 '사업'이라 한다)은 누리시청이 발주한다. 세부 과제는 따로 정한다."
