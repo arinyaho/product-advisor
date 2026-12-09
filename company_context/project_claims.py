@@ -286,6 +286,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         answered = [(window, replies[source][number]) for number, window in enumerate(asks[source])]
         errors = [rows for _, rows in answered if isinstance(rows, str)]
         if errors or any(rows is ENDPOINT_FAILED for _, rows in answered):
+            # An endpoint failure counts no read against the source, but its time still moves the source behind the untried ones.
             held = failures.get(source, {"error": None, "failed_reads": 0})
             failed[source] = {"stage": current, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat(),
                               "error": errors[0] if errors else held["error"],
