@@ -203,7 +203,7 @@ def test_a_total_period_needs_the_year_and_month_of_each_end_as_a_pair_in_its_qu
     {"attribute": "client", "value": "미래기술진흥원"},
     {"attribute": "sector", "value": "government"},
     {"attribute": "kind", "value": "consulting"},
-    {"attribute": "participant_org", "value": {"name": "가온소프트", "role": "협력"}},
+    {"attribute": "participant_org", "value": {"name": "가온소프트", "role": "후원"}},
     {"attribute": "participant_org", "value": "가온소프트"},
     {"attribute": "researcher",
      "value": {"name": "가온소프트", "org": "가온소프트", "role": "연구원", "rate": None, "start": None, "end": None}},
@@ -1578,8 +1578,11 @@ def test_a_total_budget_is_kept_only_when_the_quote_writes_it_in_원_or_with_its
     ("2년 차에 500,000원", 2, True),
     ("26년 차기 사업 예산\t500,000", 26, False),
     ("26년\t500,000", 26, False),
+    ("2026년도(1차)\t500,000", 1, True),
+    ("1차(2026)\t500,000", 1, True),
 ), ids=("N차년도", "a year the row does not state", "a calendar year with its 연차", "a calendar year alone",
-        "N년 차 spaced", "N년 차 before a particle", "a two-digit year before 차기", "a two-digit year alone"))
+        "N년 차 spaced", "N년 차 before a particle", "a two-digit year before 차기", "a two-digit year alone",
+        "a 년도 with its 연차", "a 연차 with its calendar year"))
 def test_a_years_budget_is_kept_only_when_its_quote_states_the_연차(tmp_path, profile, row, year, kept):
     document = DOCUMENT | {"text": f"{NAMED}\n{row}"}
     value = {"year": year, "start": None, "end": None, "amount": 500_000}
@@ -2041,9 +2044,55 @@ def test_a_rate_written_as_a_fraction_is_kept_as_its_percentage(claimed):
     "총 사업 수행기간: 2026.04.01 ~ 2028.12.31 (1차년도: 2026.04.01 ~ 2026.12.31)",
     "전체 연구개발기간은 2026.04.01 ~ 2028.12.31이며 2년차부터 확대한다.",
     "연구개발기간: 2026.04.01 ~ 2028.12.31 (연차별 협약 체결)",
+    "연구개발기간: 2026.04.01 ~ 2028.12.31 (연차평가는 매년 11월)",
+    "연구개발기간: 2026.04.01 ~ 2028.12.31, 연차 평가 후 계속 지원",
+    "연구개발기간: 2026.04.01 ~ 2028.12.31 (연차보고서 매년 제출)",
 ))
-def test_a_total_period_is_kept_beside_a_years_after_any_total_period_phrase_or_beside_연차별(quote):
+def test_a_total_period_is_kept_beside_a_years_after_any_total_period_phrase_or_beside_연차별_연차평가_or_연차보고(quote):
     assert kept("total_period", WHOLE, quote) == WHOLE
+
+
+@pytest.mark.parametrize("quote", ("2026년도(1차) 연구개발기간: 2026.04.01 ~ 2026.12.31",
+                                   "1차(2026) 연구개발기간: 2026.04.01 ~ 2026.12.31",
+                                   "2026(1차) 연구개발기간: 2026.04.01 ~ 2026.12.31"))
+def test_a_period_labelled_by_a_calendar_year_and_its_연차_is_one_years(quote):
+    assert kept("total_period", FIRST_YEAR, quote) is None
+
+
+@pytest.mark.parametrize("role", ("참여", "협력"))
+def test_a_participating_or_cooperating_organization_keeps_its_role(role):
+    value = {"name": "가온소프트", "role": role}
+    assert kept("participant_org", value, f"{role}기관: 가온소프트") == value
+
+
+@pytest.mark.parametrize(("quote", "value", "stated"), (
+    ("총사업비(백만원) 1500.5", 1_500_500_000, 1_500_500_000),
+    ("총사업비(백만원) 1999.5", 1_999_500_000, None),
+), ids=("a number before any year", "a number that reads as a year and month"))
+def test_a_decimal_amount_is_no_year_and_month_before_1900(quote, value, stated):
+    assert kept("total_budget", value, quote) == stated
+
+
+@pytest.mark.parametrize(("source_type", "quote", "claimed", "date"), (
+    ("slack", "중간보고서는 6.30까지 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 6. 30.(화)까지 제출해 주세요.", "2026-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 6월말까지 제출해 주세요.", "2026-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 2월 말까지 제출해 주세요.", "2028-02-29", "2027-02-28"),
+    ("docs", "중간보고서는 2027년 6월말까지 제출한다.", "2027-06-30", "2027-06-30"),
+    ("docs", "중간보고서는 2028. 2월 말까지 제출한다.", "2028-02-29", "2028-02-29"),
+    ("docs", "중간보고서는 6월말까지 제출한다.", "2027-06-30", None),
+    ("slack", "중간보고서는 6월말까지 제출해 주세요.", "2027-06-29", None),
+    ("slack", "중간보고서는 6월 말씀드린 대로 제출해 주세요.", "2027-06-30", None),
+    ("slack", "중간보고서 점수는 6.30 이상이어야 합니다.", "2027-06-30", None),
+), ids=("a month and day after a period", "with spaces and a weekday", "a month's end", "February's end",
+        "a month's end with its year", "a leap February's end with its year", "a document's month end needs its year",
+        "a day before the month's end", "말씀 is no end", "a decimal without 까지"))
+def test_a_deadline_written_as_a_dotted_month_and_day_or_a_months_end_is_read(source_type, quote, claimed, date):
+    corpus = SimpleNamespace(people={}, chunks={"chunk": {"text": f"{FORMAL} {quote}"}}, records={
+        "source": {"source_type": source_type, "occurred_at": "2026-07-10T09:00:00+09:00", "updated_at": None}})
+    row = {"chunk": 1, "project": FORMAL, "attribute": "deadline", "value": {"date": claimed, "what": "중간보고서"}, "quote": quote}
+    claim = claims.checked(row, "source", {1: "chunk"}, corpus, {claims.key(FORMAL): FORMAL})
+    assert (claim and claim.value) == ({"date": date, "what": "중간보고서"} if date else None)
 
 
 def test_a_line_separator_inside_a_quote_leaves_the_reply_readable(tmp_path, profile):
