@@ -658,13 +658,31 @@ def test_a_model_http_failure_answers_its_status_and_logs_the_provider_error_typ
     with (patch.object(graph.context, "build", side_effect=extract_once),
           patch.object(graph.context.httpx, "AsyncClient", return_value=client), pytest.raises(SystemExit)):
         graph.cli(args)
-    assert json.loads(capsys.readouterr().out) == {"error": "local_model_http_error", "http_status": 503}
+    assert json.loads(capsys.readouterr().out) == {"error": "local_model_http_error", "http_status": 503, "model_role": "chat"}
     log = (tmp_path / graph.FAILURE_LOG).read_text()
     assert "local_model_http_error" in log and '"http_status": 503' in log and '"endpoint": "/chat/completions"' in log
     assert all(entry in log for entry in logged) and log.count("provider_error_") == len(logged)
     assert '"error_type": "provider_unavailable"' in log
     assert "synthetic private source text" not in log.lower() and "Synthetic prompt" not in log
     assert str(SOURCE_TEXT_CODE) not in log
+
+
+@pytest.mark.parametrize("primary, backup, role", [(401, None, "embedding"), (503, 401, "embedding_backup")])
+def test_a_failed_embedding_call_answers_the_role_of_the_endpoint_that_refused_it(tmp_path, primary, backup, role):
+    config = graph.private_textbooks.model_config(dict(
+        graph.private_textbooks.OPENROUTER_DEFAULT, dimensions=3, chat_key="synthetic-chat", embedding_key="synthetic-primary",
+        embedding_backup_url=LOCAL, embedding_backup_key="synthetic-secondary"))
+    models = graph.ConfiguredModels(config, ingestion=True)
+
+    def respond(request):
+        return httpx.Response(primary if request.url.host == "openrouter.ai" else backup, json={"error": {}})
+
+    with patch.object(graph.context, "httpx", wraps=httpx) as client:
+        client.AsyncClient.side_effect = lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
+        with pytest.raises(RuntimeError):
+            asyncio.run(models.embed(["Synthetic passage"]))
+    assert graph.BuildFailure(models.failure_code, tmp_path, models.failure_detail).result == {
+        "error": "local_model_http_error", "http_status": 401, "model_role": role}
 
 
 def test_a_build_that_fails_inside_the_engine_logs_the_frames_of_its_exception_without_text(

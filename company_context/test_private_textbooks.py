@@ -757,6 +757,15 @@ def embedding_server(accepted, failing=()):
         server.server_close()
 
 
+@pytest.mark.parametrize("key, failing, status", [("synthetic-wrong", (), 401), ("synthetic-right", ("/v1",), 503)])
+def test_a_connection_test_answers_the_http_status_of_the_call_the_endpoint_refused(tmp_path, key, failing, status):
+    with embedding_server({"Bearer synthetic-right"}, failing) as (url, _):
+        result = cli(tmp_path, "test-connection", {"role": "embedding", "url": url, "model": "synthetic-embed",
+                                                   "dimensions": 4, "key": key})
+    assert result.returncode == 1
+    assert json.loads(result.stdout) == {"error": "connection_failed", "http_status": status}
+
+
 def build_textbook(root, monkeypatch, settings):
     assert cli(root, 'settings', settings).returncode == 0
     assert cli(root, 'upload', {'filename': 'book.pdf', 'title': 'Textbook', 'content': base64.b64encode(synthetic_pdf()).decode()}).returncode == 0
