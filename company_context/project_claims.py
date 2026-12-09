@@ -715,17 +715,19 @@ def groups(names, claims, named):
     def join(first, second):
         parent[find(first)] = find(second)
 
-    formal = {}
+    spelled = {}
     for name in names:
         if stated := name_key(name):
-            join(formal.setdefault(stated, name), name)
+            join(spelled.setdefault(stated, name), name)
+    formal = {}
     for claim in claims:
-        if claim.attribute == "formal_name" and (stated := name_key(claim.value)):
+        if claim.attribute not in ("formal_name", "alias") or not (stated := name_key(claim.value)):
+            continue
+        if claim.attribute == "formal_name":
             join(formal.setdefault(stated, claim.project), claim.project)
-        elif claim.attribute == "alias":
-            for name in named[claim.source_id]:
-                if name in parent and name_key(name) == name_key(claim.value):
-                    join(claim.project, name)
+        for name in named[claim.source_id]:  # A claim joins an entity only through a name its own source gives.
+            if name in parent and name_key(name) == stated:
+                join(claim.project, name)
     grouped = {}
     for name in sorted(names):
         grouped.setdefault(find(name), []).append(name)

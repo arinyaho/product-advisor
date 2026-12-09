@@ -1245,6 +1245,30 @@ def test_a_source_cannot_join_or_rename_a_project_it_does_not_name(tmp_path, pro
         shown(named, value=FORMAL, quote=NAMED), shown(named, **WHOLE, quote=PERIOD))
 
 
+@pytest.mark.parametrize("names_both", (False, True))
+def test_a_formal_name_joins_a_project_of_that_name_only_when_its_own_source_names_it(tmp_path, profile, names_both):
+    ordered, renamed = "가온 열지도 구축은 누리시청이 발주한다.", "잡담 PoC의 정식 명칭은 가온 열지도 구축이다. 주관기관은 나래랩이다."
+    models, _ = chat(stating(("가온 열지도 구축", "client", "누리시청", ordered),
+                             ("잡담 PoC", "formal_name", "가온 열지도 구축", renamed),
+                             ("잡담 PoC", "participant_org", {"name": "나래랩", "role": "주관"}, renamed)),
+                     entities=(("가온 열지도 구축은", "가온 열지도 구축", "Project"), ("잡담 PoC", "잡담 PoC", "Project")))
+    other = other_document(f"{renamed} {ordered}" if names_both else renamed)
+    root, _ = build(tmp_path, "generation", [DOCUMENT | {"text": ordered}, other], models, profile)
+    assert [project["names"] for project in listed(root, models, profile)["projects"]] == (
+        [["가온 열지도 구축", "잡담 PoC"]] if names_both else [["가온 열지도 구축"], ["잡담 PoC"]])
+
+
+def test_projects_that_each_call_their_project_사업_or_과제_do_not_join_through_a_project_named_과제(tmp_path, profile):
+    first = "가온 열지도 구축 사업(이하 '사업'이라 한다)은 누리시청이 발주한다. 세부 과제는 따로 정한다."
+    second = "나래 플랫폼 과제(이하 '과제'라 한다)는 미래기술진흥원이 지원한다."
+    models, _ = chat(stating(("가온 열지도 구축 사업", "alias", "사업", first), ("가온 열지도 구축 사업", "client", "누리시청", first),
+                             ("나래 플랫폼 과제", "alias", "과제", second), ("나래 플랫폼 과제", "client", "미래기술진흥원", second)),
+                     entities=tuple((name, name, "Project") for name in ("가온 열지도 구축 사업", "나래 플랫폼 과제", "과제")))
+    root, _ = build(tmp_path, "generation", [DOCUMENT | {"text": first}, other_document(second)], models, profile)
+    assert [project["names"] for project in listed(root, models, profile)["projects"]] == [
+        ["가온 열지도 구축 사업"], ["나래 플랫폼 과제"]]
+
+
 def test_projects_that_each_call_themselves_본_사업_stay_apart(tmp_path, profile):
     first = "스마트공장 구축사업(이하 본 사업)은 가온소프트가 주관한다."
     second = "의료 영상 판독 개발과제(이하 본 과제)는 나래랩이 주관한다."
