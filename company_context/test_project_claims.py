@@ -88,12 +88,16 @@ def listed(root, models, profile, exclude=()):
         return asyncio.run(graph.projects(root, {"exclude": list(exclude)}, profile=profile, workspace_sources=True))
 
 
-def shown(row, **value):
-    return {**value, "url": row["url"], "title": row["title"]}
+def shown(row, urls=None, **value):
+    """A value or conflict as `projects` shows it, its key taken from its value's fields."""
+    stated = {field: part for field, part in value.items() if field not in ("attribute", "quote", "unit_quote")}
+    return {**value, "key": claims.value_key(stated.get("value") if list(stated) == ["value"] else stated),
+            "urls": urls or [row["url"]], "url": row["url"], "title": row["title"]}
 
 
 def source(row, document=None):
-    return {"url": row["url"], "title": row["title"], "document": document}
+    return {"url": row["url"], "title": row["title"], "document": document and document | {
+        "key": claims.value_key({"kind": document["kind"], "date": document["date"]})}}
 
 
 def unstated(names, *sources):
@@ -1666,6 +1670,122 @@ def test_an_agreement_plan_whose_cover_writes_only_its_month_still_outranks_the_
     assert source(plan, {"kind": "agreement_plan", "date": None, "quote": cover}) in project["sources"]
 
 
+def test_a_reread_that_writes_another_spelling_of_a_value_keeps_its_key(tmp_path, monkeypatch, capsys):
+    titled, gaon, narae = f"사업명: 「{FORMAL}」", "(주)가온소프트 연구개발비 750,000천원", "나래랩 연구개발비 750,000천원"
+    plan = DOCUMENT | {"text": f"{titled}\n{gaon}\n{narae}"}
+    spellings = [(f"「{FORMAL}」", "(주)가온소프트"), (FORMAL, "가온소프트")]
+
+    def claim(prompt, system):
+        title, company = spellings[0]
+        return answered(stating((FORMAL, "formal_name", title, titled), (FORMAL, "org_budget", {"name": company, "amount": 750_000_000}, gaon),
+                                (FORMAL, "org_budget", {"name": "나래랩", "amount": 750_000_000}, narae))(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch, read = {"revision": "a" * 64, "records": [plan]}, []
+    for number in (1, 2):
+        run("build-batch", f"generation-{number}", batch | ({"previous": str(tmp_path / "generations" / "generation-1")} if number == 2 else {}))
+        read.append(json.loads(run("projects", f"generation-{number}", {}))["projects"][0])
+        monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
+        spellings.pop(0)
+    assert [(project["formal_name"]["value"], project["org_budgets"][0]["name"]) for project in read] == [
+        (f"「{FORMAL}」", "(주)가온소프트"), (FORMAL, "가온소프트")]
+    first, second = ([project["formal_name"]["key"], *(row["key"] for row in project["org_budgets"])] for project in read)
+    assert first == second
+    assert first[1] != first[2]
+
+
+def test_a_value_and_a_conflict_list_every_source_that_states_them(tmp_path, monkeypatch, capsys):
+    agreed_org, proposed_org = "(주)가온소프트 연구개발비 750,000천원", "주식회사 가온소프트 연구개발비 750,000천원"
+    agreed, cover, proposed, said = "총사업비: 1,300,000천원", "총사업비 15억원 규모의 제안", "총사업비: 1,500,000천원", "총사업비는 15억원으로 잡았습니다."
+    plan = other_document(f"{FORMAL} 협약 사업계획서\n{WRITTEN}\n{agreed_org}\n{agreed}")
+    proposal = DOCUMENT | {"text": f"{NAMED}\n{SUBMITTED}\n{proposed_org}\n{cover}\n{proposed}"}
+    thread = THREAD | {"text": f"{SHORT} {said}"}
+    reply = stating(*JOINED_CLAIMS, (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, WRITTEN),
+                    (FORMAL, "document", {"kind": "proposal", "date": "2026-07-15"}, SUBMITTED),
+                    (FORMAL, "org_budget", {"name": "(주)가온소프트", "amount": 750_000_000}, agreed_org),
+                    (FORMAL, "org_budget", {"name": "주식회사 가온소프트", "amount": 750_000_000}, proposed_org),
+                    (FORMAL, "total_budget", 1_300_000_000, agreed), (FORMAL, "total_budget", 1_500_000_000, cover),
+                    (FORMAL, "total_budget", 1_500_000_000, proposed), (SHORT, "total_budget", 1_500_000_000, said))
+    run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(reply(prompt, system)))
+    run("build-batch", "generation", {"revision": "a" * 64, "records": [thread, proposal, plan]})
+    [project] = json.loads(run("projects", "generation", {}))["projects"]
+    assert [(row["attribute"], row["value"], row["quote"], row["url"], row["urls"]) for row in project["conflicts"]] == [
+        ("total_budget", 1_500_000_000, cover, proposal["url"], [proposal["url"], thread["url"]])]
+    assert project["conflicts"][0]["key"] != project["total_budget"]["key"]
+    assert project["total_budget"]["urls"] == [plan["url"]]
+    assert [(row["name"], row["urls"]) for row in project["org_budgets"]] == [("(주)가온소프트", [plan["url"], proposal["url"]])]
+
+
+def test_records_split_from_one_body_that_state_one_other_value_give_one_conflict(tmp_path, monkeypatch, capsys):
+    agreed, said, again = "총사업비: 1,300,000천원", "총사업비는 15억원으로 잡았습니다.", "다시 말하지만 총사업비는 15억원입니다."
+    plan = other_document(f"{NAMED}\n{FORMAL} 협약 사업계획서\n{WRITTEN}\n{agreed}")
+    first, second = THREAD | {"text": f"{SHORT} {said}"}, THREAD | {"source_id": "meeting-2", "text": f"{SHORT} {again}"}
+    reply = stating(*JOINED_CLAIMS, (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, WRITTEN),
+                    (FORMAL, "total_budget", 1_300_000_000, agreed), (SHORT, "total_budget", 1_500_000_000, said),
+                    (SHORT, "total_budget", 1_500_000_000, again))
+    run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(reply(prompt, system)))
+    run("build-batch", "generation", {"revision": "a" * 64, "records": [first, second, plan]})
+    [project] = json.loads(run("projects", "generation", {}))["projects"]
+    assert project["total_budget"]["value"] == 1_300_000_000
+    assert [(row["attribute"], row["value"], row["urls"]) for row in project["conflicts"]] == [
+        ("total_budget", 1_500_000_000, [THREAD["url"]])]
+
+
+def test_sources_stating_one_superseded_value_give_one_conflict_listing_them_all(tmp_path, monkeypatch, capsys):
+    agreed, said = "총사업비: 1,300,000천원", "총사업비는 15억원으로 잡았습니다."
+    plan = other_document(f"{NAMED}\n{FORMAL} 협약 사업계획서\n{WRITTEN}\n{agreed}")
+    threads = [THREAD | {"source_id": f"slack:thread-{number}", "url": f"https://example.slack.com/archives/C123/p{1000 + number}",
+                         "updated_at": f"2026-10-0{number + 1}T09:00:00+09:00", "text": f"{SHORT} 회의 {number}번째 메모. {said}"}
+               for number in range(4)]
+    reply = stating(*JOINED_CLAIMS, (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, WRITTEN),
+                    (FORMAL, "total_budget", 1_300_000_000, agreed), (SHORT, "total_budget", 1_500_000_000, said))
+    run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(reply(prompt, system)))
+    run("build-batch", "generation", {"revision": "a" * 64, "records": [*threads, plan]})
+    [project] = json.loads(run("projects", "generation", {}))["projects"]
+    newest = threads[::-1]
+    assert [(row["attribute"], row["value"], row["url"], row["urls"]) for row in project["conflicts"]] == [
+        ("total_budget", 1_500_000_000, newest[0]["url"], [thread["url"] for thread in newest])]
+
+
+def test_a_researcher_row_filled_from_two_claims_lists_every_source_whose_claims_fill_to_it(tmp_path, monkeypatch, capsys):
+    summary, full = "연구책임자 홍가온 참여율 30", "1\t홍가온\t한빛대학교 산학협력단\t교수\t연구책임자"
+    unstated_period = {"start": None, "end": None}
+    briefly = {"name": "홍가온", "org": None, "role": "책임", "rate": 30} | unstated_period
+    listed_person = {"name": "홍가온", "org": "한빛대학교 산학협력단", "role": "책임", "rate": None} | unstated_period
+    body = f"요약\n{summary}\n참여연구원\n{full}"
+    proposal = DOCUMENT | {"text": f"{NAMED}\n{SUBMITTED}\n{body}"}
+    plan = other_document(f"{NAMED}\n{FORMAL} 협약 사업계획서\n{WRITTEN}\n{body}")
+    reply = stating(*JOINED_CLAIMS, (FORMAL, "document", {"kind": "proposal", "date": "2026-07-15"}, SUBMITTED),
+                    (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, WRITTEN),
+                    (FORMAL, "researcher", briefly, summary), (FORMAL, "researcher", listed_person, full))
+    run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(reply(prompt, system)))
+    run("build-batch", "generation", {"revision": "a" * 64, "records": [proposal, plan]})
+    [project] = json.loads(run("projects", "generation", {}))["projects"]
+    filled = listed_person | {"rate": 30}
+    assert [(row["key"], row["url"], row["urls"]) for row in project["researchers"]] == [
+        (claims.value_key(filled), plan["url"], [plan["url"], proposal["url"]])]
+    assert project["conflicts"] == []
+
+
+def test_two_values_share_a_key_exactly_when_the_engine_compares_them_as_one():
+    people = [{"name": name, "org": org, "role": role, "rate": rate, "start": start, "end": end}
+              for name in ("홍가온", "홍 가온") for org in (None, "한빛대학교 산학협력단", "한빛대학교산학협력단", "(주)한빛")
+              for role in ("책임", "참여") for rate in (None, 30, 30.0, 30.5) for start, end in ((None, None), ("2026-04", None))]
+    values = [*people, "가온소프트", "(주)가온소프트", "가온 소프트", "나래랩", 1_500_000_000, 1_500_000_000.0, 1_300_000_000,
+              30, 30.0, 30.5, 0, 0.0, -0.0, "2026-06-01", "2026-06-02", {"start": "2026-04", "end": "2028-12"},
+              {"end": "2028-12", "start": "2026-04"}, {"start": None, "end": "2028-12"},
+              {"name": "(주)가온소프트", "amount": 750_000_000}, {"name": "가온소프트", "amount": 750_000_000.0},
+              {"name": "나래랩", "amount": 750_000_000}, {"year": 1, "amount": 500_000_000, "start": "2026-04", "end": "2026-12"},
+              {"year": 1.0, "amount": 500_000_000, "start": "2026-04", "end": "2026-12"},
+              {"date": "2027-06-30", "what": "중간보고"}, {"date": "2027-06-30", "what": "중간 보고"},
+              {"kind": "proposal", "date": "2026-07-15"}, {"kind": "proposal", "date": None},
+              {"kind": "agreement_plan", "date": "2026-07-15"}]
+    for first in values:
+        for second in values:
+            assert (claims.same(first) == claims.same(second)) == (claims.value_key(first) == claims.value_key(second)), (
+                first, second)
+
+
 def test_one_sources_row_of_a_researcher_without_an_organization_joins_the_one_row_of_that_name_with_one(tmp_path, profile):
     summary = ("연구책임자 홍가온 참여율 30", "참여연구원 정나래 참여율 40", "참여연구원 박다솜 참여율 20")
     full = ("1\t홍가온\t한빛대학교 산학협력단\t교수\t연구책임자", "2\t정나래\t가온소프트\t선임연구원\t참여연구원\t50",
@@ -1684,7 +1804,7 @@ def test_one_sources_row_of_a_researcher_without_an_organization_joins_the_one_r
     project = about(root, models, profile)
     assert built["claims_dropped"] == 0
     assert project["researchers"] == [
-        shown(document, **listed_people[0], **unstated_period, quote=f"{flat(full[0])}\n{summary[0]}") | {"rate": 30},
+        shown(document, **listed_people[0] | {"rate": 30}, **unstated_period, quote=f"{flat(full[0])}\n{summary[0]}"),
         *(shown(document, **person, **unstated_period, quote=flat(row)) for person, row in zip(listed_people[1:], full[1:]))]
     assert project["conflicts"] == [shown(document, attribute="researcher", **person, **unstated_period, quote=row)
                                     for person, row in zip(briefly[1:], summary[1:])]

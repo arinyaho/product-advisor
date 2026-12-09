@@ -674,7 +674,14 @@ def groups(names, claims, named):
 def same(value):
     if isinstance(value, dict):
         return {field: same(part) for field, part in value.items()}
+    if isinstance(value, float) and value.is_integer():
+        return int(value)  # 30.0 == 30, so both are written as 30.
     return key(value) if isinstance(value, str) else value
+
+
+def value_key(value):
+    """`same(value)` as JSON: two values share a key exactly when `same` gives them equal."""
+    return json.dumps(same(value), ensure_ascii=False, sort_keys=True)
 
 
 def whole(value):
@@ -773,11 +780,12 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
         return (max(times, default=datetime.min.replace(tzinfo=timezone.utc)), -sources.index(claim.source_id),
                 chunk_ids.index(claim.chunk_id), normal(rendered(corpus, corpus.chunks[claim.chunk_id]["text"])).rfind(claim.quote))
 
-    def shown(claim, **label):
-        row = corpus.records[claim.source_id]
+    def shown(claim, by_key, **label):
+        """`by_key` holds, for each key, the urls of the sources stating a value of it, first-ranked first."""
+        row, stated = corpus.records[claim.source_id], value_key(claim.value)
         return {**label, **(claim.value if isinstance(claim.value, dict) else {"value": claim.value}), "quote": claim.quote,
-                **({"unit_quote": claim.unit_quote} if claim.attribute in AMOUNTS else {}),
-                "url": row["url"], "title": row["title"]}
+                **({"unit_quote": claim.unit_quote} if claim.attribute in AMOUNTS else {}), "key": stated,
+                "urls": list(by_key[stated]), "url": row["url"], "title": row["title"]}
 
     named = await project_names(corpus, rag, nodes)
     listed = []
@@ -789,10 +797,16 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
             if attribute == "manager":  # A handover is stated later, in whatever kind of source.
                 sources = list(dict.fromkeys(claim.source_id for claim in given))
                 given.sort(key=lambda claim: stated_at(claim, sources), reverse=True)
-            first = [claim for claim in given if claim.source_id == given[0].source_id]
+            lead = given[0].source_id if given else None
+            first = [claim for claim in given if claim.source_id == lead]
             disagreeing = []
-            if attribute == "researcher":
-                first, disagreeing = joined(first)
+            if attribute == "researcher":  # Each source states the rows its own claims fill to.
+                by_source = {}
+                for claim in given:
+                    by_source.setdefault(claim.source_id, []).append(claim)
+                split = [joined(claims) for claims in by_source.values()]
+                first, disagreeing = split[0] if split else ([], [])
+                given = [claim for rows, conflicting in split for claim in (*rows, *conflicting)]
             rows, keys = [], set()
             for claim in first:
                 if any(same(claim.value) == same(row.value) for row in rows):
@@ -803,15 +817,22 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
                 else:
                     keys.add(row_key)
                     rows.append(claim)
-            conflicts += [shown(claim, attribute=attribute) for claim in disagreeing] + [
-                shown(claim, attribute=attribute) for claim in given if claim.source_id != given[0].source_id
-                and all(same(claim.value) != same(row.value) for row in rows)]
-            values = [shown(claim) for claim in rows]
+            disagreeing += [claim for claim in given if claim.source_id != lead
+                            and all(same(claim.value) != same(row.value) for row in rows)]
+            by_key = {}
+            for claim in given:  # Records split from one body share its url, and a review is stored by url.
+                by_key.setdefault(value_key(claim.value), {})[corpus.records[claim.source_id]["url"]] = None
+            once = {}
+            for claim in disagreeing:
+                once.setdefault(value_key(claim.value), claim)
+            conflicts += [shown(claim, by_key, attribute=attribute) for claim in once.values()]
+            values = [shown(claim, by_key) for claim in rows]
             project[field] = values if identity else next(iter(values), None)
         within = set().union(*(held[name] for name in names))
         listed.append(project | {"conflicts": conflicts, "sources": [
             {"url": row["url"], "title": row["title"],
-             "document": {**documents[source].value, "quote": documents[source].quote} if source in documents else None}
+             "document": {**documents[source].value, "quote": documents[source].quote,
+                          "key": value_key(documents[source].value)} if source in documents else None}
             for source, row in corpus.records.items() if source in within and approved(row)]})
     current = stage()
     failing = {source: failure for source, failure in (claimed["failures"] if claimed["stage"] == current else {}).items()
