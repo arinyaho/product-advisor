@@ -432,6 +432,9 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
     read_claims = request.get("read_claims", True)
     if type(read_claims) is not bool:
         raise ValueError("read_claims must be true or false")
+    build_id = request.get("build")  # The caller's id for the build, the same in each of its batches.
+    if not isinstance(build_id, str) or not 0 < len(build_id) <= 128 or not build_id.isprintable():
+        raise ValueError("Invalid build")
     source = snapshot(request, workspace_sources=workspace_sources)
     previous = prior = None
     if "previous" in request:
@@ -469,7 +472,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             private_textbooks.write(written, progress | {"model_calls": models.calls - len(models.active_calls)})
 
         claimed, counts = await project_claims.extract(corpus, rag, models, nodes, store, requested, parallelism, report,
-                                                       request["revision"])
+                                                       build_id)
         private_textbooks.write(root / CLAIMS, claimed)
         if counts["claims_error"]:
             record_failure(root, "build-batch",

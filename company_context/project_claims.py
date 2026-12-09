@@ -116,6 +116,7 @@ class Failure(TypedDict):
     failed_at: str
     error: str | None
     failed_reads: int
+    build: str | None
 
 
 class Store(TypedDict):
@@ -228,9 +229,9 @@ def save(store, read, failed, requested):
         journal(store).unlink(missing_ok=True)
 
 
-async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, revision) -> tuple[Claims, dict]:
-    """Reads the claims of the sources not yet read under this stage. `revision` names the build, the batches that share it,
-    so a source's failed reads count once per build."""
+async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build) -> tuple[Claims, dict]:
+    """Reads the claims of the sources not yet read under this stage. `build` is the caller's id for the build, the same in
+    each of its batches, so a source that failed in itself is not asked again in that build and counts one failed read."""
     current = stage()
     named = await project_names(corpus, rag, nodes)
     basis = {source: {"documents": [corpus.document_ids[source]], "names": names} for source, names in named.items()}
@@ -242,9 +243,14 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     entries = {source: entry for source, entry in held["entries"].items() if made_now(entry, source)}
     failures = {source: failure for source, failure in held["failures"].items()
                 if made_now(failure, source) and failure.get("stage") == current}
+
+    def waiting(source, failing):
+        """Whether the build can still read the source: it has no entry of this stage and did not fail in itself in the build."""
+        return entries.get(source, {}).get("stage") != current and failing.get(source, {}).get("build") != build
+
     chosen, chunks = [], 0
     # Untried sources first, then the longest-failed, so one that keeps failing neither starves the others nor jumps the queue.
-    for source in sorted((source for source in named if entries.get(source, {}).get("stage") != current),
+    for source in sorted((source for source in named if waiting(source, failures)),
                          key=lambda source: failures.get(source, {}).get("failed_at", "")):
         chunks += len(corpus.source_chunks[source])
         if chosen and chunks > BATCH_CHUNKS:
@@ -292,13 +298,12 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     stopped, in_source = set(), {}
 
     def failure(source, error):
-        """A read that failed in the source counts once per build; an endpoint failure, with no error, counts none, but its
-        time still moves the source behind the untried ones."""
-        held = failures.get(source, {"error": None, "failed_reads": 0, "revision": None})
-        counted = error is not None and held["revision"] != revision
+        """A read that failed in the source counts, once per build since the build does not choose the source again; an
+        endpoint failure, with no error, counts none, but its time still moves the source behind the untried ones."""
+        held = failures.get(source, {"error": None, "failed_reads": 0, "build": None})
         return {"stage": current, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat(),
-                "error": error or held["error"], "failed_reads": held["failed_reads"] + counted,
-                "revision": revision if counted else held["revision"]}
+                "error": error or held["error"], "failed_reads": held["failed_reads"] + (error is not None),
+                "build": build if error else held["build"]}
 
     def try_write(write, *args):
         try:
@@ -315,8 +320,8 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         if errors:
             in_source[source] = errors[0]
         if errors or any(rows is ENDPOINT_FAILED for _, rows in answered):
+            # Kept for the stage's last save, after the endpoint judgment, so a stopped batch never stores a failure it uncounts.
             failed[source] = failure(source, errors[0] if errors else None)
-            try_write(record, store, {}, {source: failed[source]})
             return
         if source in stopped:
             return
@@ -345,21 +350,20 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     error = None
     # A source that failed in itself in an earlier build is judged on its own, so two such sources, the only ones left
     # unread once the others are read, still count their reads; the sources with no such failure tell an endpoint apart.
-    fresh = {source: code for source, code in in_source.items()
-             if not (failures.get(source, {}).get("failed_reads") and failures[source]["revision"] != revision)}
+    fresh = {source: code for source, code in in_source.items() if not failures.get(source, {}).get("failed_reads")}
     if stopped:
         error = models.failure_code or "local_extraction_failed"
     elif not replied and len(fresh) > 1 and len(set(fresh.values())) == 1:
-        # Every call failed alike over several fresh sources, as a misconfigured endpoint fails them, so none counts a read.
+        # Every call failed alike over several fresh sources, as a misconfigured endpoint fails them, so none is recorded.
         error = ENDPOINT_FAILURES.get(next(iter(fresh.values())), "local_extraction_failed")
-        failed |= {source: failure(source, None) for source in fresh}
+        failed = {source: value for source, value in failed.items() if source not in fresh}
     save(store, read, failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
     entries |= read
     failing = failures | failed
     return {"stage": current, "sources": {source: entries[source] for source in named if source in entries},
             "failures": {source: failing[source] for source in named if source in failing and source not in read}}, {
         "claims_dropped": dropped,
-        "claims_remaining": sum(entries.get(source, {}).get("stage") != current for source in named),
+        "claims_remaining": sum(waiting(source, failing) for source in named),
         "claims_error": error}
 
 
