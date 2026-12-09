@@ -1282,7 +1282,6 @@ def test_a_formal_name_joins_a_project_of_that_name_only_when_its_own_source_nam
         [["가온 열지도 구축", "잡담 PoC"]] if names_both else [["가온 열지도 구축"], ["잡담 PoC"]])
 
 
-
 HEATMAP, SPELLED, LATIN = "가온 히트맵", "가온 히트맵 사업", "Gaon Heatmap"
 HEATMAP_ORDERED, LATIN_LED = "가온 히트맵 사업은 누리시청이 발주한다.", "Gaon Heatmap은 나래랩이 주관한다."
 
@@ -1323,6 +1322,7 @@ def test_the_reply_names_the_attributes_whose_claims_keep_a_row_listed(tmp_path,
     root, models, _, _ = transliterated(tmp_path, profile)
     assert listed(root, models, profile)["evidence_attributes"] == [
         "client", "participant_org", "total_budget", "org_budget", "annual_budget"]
+
 
 def test_projects_that_each_call_their_project_사업_or_과제_do_not_join_through_a_project_named_과제(tmp_path, profile):
     first = "가온 열지도 구축 사업(이하 '사업'이라 한다)은 누리시청이 발주한다. 세부 과제는 따로 정한다."
