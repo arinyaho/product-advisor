@@ -1210,14 +1210,33 @@ def test_a_ticket_sprint_meeting_stage_or_file_with_no_client_participant_or_bud
 
 def test_names_that_differ_only_by_spacing_case_or_a_trailing_사업_or_과제_are_one_project(tmp_path, profile):
     one, contract = ("가온 열지도 구축", "가온 열지도 구축 사업", "가온열지도구축 과제"), "가온 열지도 구축 계약"
-    cased, bare = ("Nuri PoC", "NURI PoC"), ("사업", "과제")
-    names = (*one, contract, *cased, *bare)
+    cased = ("Nuri PoC", "NURI PoC")
+    names = (*one, contract, *cased)
     document = DOCUMENT | {"text": " / ".join(names) + f" {ORDERED}"}
     models, _ = chat(stating(*((name, "client", "미래기술진흥원", ORDERED) for name in names)),
                      entities=tuple((name, name, "Project") for name in names))
     root, _ = build(tmp_path, "generation", [document], models, profile)
     assert sorted(project["names"] for project in listed(root, models, profile)["projects"]) == sorted(
-        [sorted(one), [contract], sorted(cased), ["과제"], ["사업"]])
+        [sorted(one), [contract], sorted(cased)])
+
+
+@pytest.mark.parametrize("name", ("사업", "과제", "PoC", "BMT", "MOU 사업", "본 사업", "본 과제", "해당 사업", "상기 과제", "이번 용역"))
+def test_a_generic_name_with_a_client_is_not_listed(tmp_path, profile, name):
+    quote = f"{name} 발주처: 미래기술진흥원"
+    models, _ = chat(stating((name, "client", "미래기술진흥원", quote)), entities=((name, name, "Project"),))
+    root, _ = build(tmp_path, "generation", [DOCUMENT | {"text": quote}], models, profile)
+    assert listed(root, models, profile)["projects"] == []
+
+
+@pytest.mark.parametrize(("attribute", "value", "quote"), (
+    ("client", "미정", "발주처: 미정 (추후 공고)"), ("client", "없음", "발주처: 없음, 내부 검토용"),
+    ("client", "TBD", "ABC-1234 client: TBD"), ("participant_org", {"name": "TBD", "role": "주관"}, "주관기관: TBD 로 둔다"),
+    ("participant_org", {"name": "미정", "role": "수요처"}, "수요처: 미정 (협의 중)"), ("total_budget", 0, "총사업비: 0원")))
+def test_a_client_participant_or_budget_that_names_none_is_no_evidence(tmp_path, profile, attribute, value, quote):
+    document = DOCUMENT | {"text": f"{FORMAL} 안내. {quote}"}
+    models, _ = chat(stating((FORMAL, attribute, value, quote)), entities=((FORMAL, FORMAL, "Project"),))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    assert listed(root, models, profile)["projects"] == []
 
 
 def other_document(text, identity="Other_File-34"):
@@ -1269,20 +1288,21 @@ def test_projects_that_each_call_their_project_사업_or_과제_do_not_join_thro
         ["가온 열지도 구축 사업"], ["나래 플랫폼 과제"]]
 
 
-def test_projects_that_each_call_themselves_본_사업_stay_apart(tmp_path, profile):
+@pytest.mark.parametrize("formal", (False, True))
+def test_projects_that_call_themselves_본_사업_and_본_과제_stay_apart_and_neither_word_is_listed(tmp_path, profile, formal):
     first = "스마트공장 구축사업(이하 본 사업)은 가온소프트가 주관한다."
     second = "의료 영상 판독 개발과제(이하 본 과제)는 나래랩이 주관한다."
     meeting = "본 사업 관련 회의 자료를 공유합니다. 주관기관은 다온랩입니다."
-    models, _ = chat(stating(("스마트공장 구축", "alias", "본 사업", first), ("의료 영상 판독", "alias", "본 과제", second),
+    attribute = "formal_name" if formal else "alias"
+    models, _ = chat(stating(("스마트공장 구축", attribute, "본 사업", first), ("의료 영상 판독", attribute, "본 과제", second),
                              ("스마트공장 구축", "participant_org", {"name": "가온소프트", "role": "주관"}, first),
                              ("의료 영상 판독", "participant_org", {"name": "나래랩", "role": "주관"}, second),
                              ("본 사업", "participant_org", {"name": "다온랩", "role": "주관"}, meeting)),
                      entities=(("스마트공장", "스마트공장 구축", "Project"), ("의료 영상", "의료 영상 판독", "Project"),
-                               ("본 사업 관련", "본 사업", "Project")))
+                               ("본 사업", "본 사업", "Project"), ("본 과제", "본 과제", "Project")))
     root, _ = build(tmp_path, "generation", [DOCUMENT | {"text": first}, other_document(second),
                                              THREAD | {"text": meeting}], models, profile)
-    assert [project["names"] for project in listed(root, models, profile)["projects"]] == [
-        ["본 사업"], ["스마트공장 구축"], ["의료 영상 판독"]]
+    assert [project["names"] for project in listed(root, models, profile)["projects"]] == [["스마트공장 구축"], ["의료 영상 판독"]]
 
 
 @pytest.mark.parametrize("written", (f"「{FORMAL}」", f"『{FORMAL}』", f"《{FORMAL}》", f"㈜{FORMAL}", f"（주）{FORMAL}"))
@@ -1722,7 +1742,8 @@ def test_a_month_and_day_without_a_year_count_from_a_message_forward_when_due_an
     assert (claim and claim.value) == kept
 
 
-@pytest.mark.parametrize("name", sorted(name for name, value in vars(claims).items() if isinstance(value, re.Pattern)))
+@pytest.mark.parametrize("name", sorted(name for name, value in vars(claims).items()
+                                         if isinstance(value, re.Pattern) and name != "GENERIC"))  # Only `projects` uses it.
 def test_every_pattern_a_check_uses_is_in_the_stage_digest(monkeypatch, name):
     before = claims.stage()
     monkeypatch.setattr(claims, name, re.compile(getattr(claims, name).pattern + "|changed"))
