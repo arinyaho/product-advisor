@@ -1753,8 +1753,8 @@ def researcher_table(pages):
     return DOCUMENT | {"text": "".join(chunks)}, people
 
 
-def limited(people, limit):
-    replies, sizes = stating(FUNDED, *((FORMAL, "researcher", person, row) for person, row in people)), []
+def limited(people, limit, *stated):
+    replies, sizes = stating(FUNDED, *stated, *((FORMAL, "researcher", person, row) for person, row in people)), []
 
     def reply(window, system_prompt):
         full = replies(window, system_prompt)
@@ -1782,10 +1782,12 @@ def test_a_window_whose_reply_passes_the_output_limit_is_read_again_in_halves(tm
 
 def test_a_chunk_whose_own_reply_passes_the_output_limit_leaves_its_source_unread(tmp_path, profile):
     document, people = researcher_table(3)
-    models, sizes = limited(people, 1000)
-    root, built = build(tmp_path, "generation", [document], models, profile)
+    ordered = other_document(f"{FORMAL} 안내. {ORDERED}")
+    models, sizes = limited(people, 1000, (FORMAL, "client", "미래기술진흥원", ORDERED))
+    root, built = build(tmp_path, "generation", [document, ordered], models, profile)
     assert (built["claims_remaining"], built["claims_error"]) == (0, None)
-    assert listed(root, models, profile)["projects"] == []
+    project = about(root, models, profile)
+    assert (project["client"]["url"], project["researchers"], project["participant_orgs"]) == (ordered["url"], [], [])
 
 
 def kept_in(texts, attribute, value, quote, unit_quote=None, chunk=1):
