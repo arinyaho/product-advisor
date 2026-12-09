@@ -12,9 +12,9 @@ import unicodedata
 
 from lightrag.utils import TruncatedResponse
 
-from company_context import context
+from company_context import context, keywords
 
-STAGE_NUMBER = 4
+STAGE_NUMBER = 5
 BATCH_CHUNKS = 3000
 WINDOW_CHARACTERS = 24_000
 MAX_NAMES = 50
@@ -59,10 +59,10 @@ DOCUMENT_TYPES = ("docs", "upload", "notion")
 MESSAGE_TYPES = ("slack", "user_update")
 FENCE = re.compile(r"```[A-Za-z]*")
 MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has already folded ㈜ and （주） to (주).
-# A word that names the person who runs a 사업: PM or PL with any particle but not 부PM or PMO, and the Korean titles with
-# WORD_END, so that 담당하는 and a bare 매니저 name no role.
-ROLE = re.compile(r"(?<![A-Za-z부])P[ML](?![A-Za-z])|(?:(?:사업|총괄)\s*책임자|담당자?|(?:프로젝트|사업|과제)\s*(?:매니저|관리자))"
-                  + WORD_END)
+# A word that names the person who runs a 사업, anywhere in a quote: PM, PL or project manager in any case but not 부PM, PMO
+# or a time or code such as PM 2시 and PM2.5, and the Korean titles but not a bare 매니저.
+ROLE = re.compile(r"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:P[ML]|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
+                  r"|담당자?|(?:사업|총괄)\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
 NAMED_KIND = re.compile(r"(?P<change_approval>변경\s*(?:승인|협약))|(?P<agreement_plan>협약|계획서)|(?P<proposal>제안서|신청서)")
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 PROJECT = "project"  # LightRAG stores entity types in lower case.
@@ -252,7 +252,8 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         async with limit:
             if models.failed:
                 return UNASKED
-            text = "\n\n".join(f"[chunk {number}]\n{corpus.chunks[chunk_ids[number - 1]]['text']}" for number in window)
+            text = "\n\n".join(f"[chunk {number}]\n{rendered(corpus, corpus.chunks[chunk_ids[number - 1]]['text'])}"
+                                 for number in window)
             try:
                 reply = await models.extract(text, system_prompt=PROMPT + " " + json.dumps(named[source], ensure_ascii=False),
                                              source_call=True)
@@ -368,8 +369,9 @@ def checked(row, source, window, corpus, names) -> Claim | None:
     if (type(chunk) is not int or chunk not in window or project is None or check is None or not isinstance(quote, str)
             or not isinstance(unit_quote, str | None)):
         return None
-    texts = {number: normal(corpus.chunks[chunk_id]["text"]) for number, chunk_id in window.items()} if attribute in AMOUNTS else {}
-    held, quote, unit_quote = normal(corpus.chunks[window[chunk]]["text"]), normal(quote), normal(unit_quote or "") or None
+    texts = ({number: normal(rendered(corpus, corpus.chunks[chunk_id]["text"])) for number, chunk_id in window.items()}
+             if attribute in AMOUNTS else {})
+    held, quote, unit_quote = normal(rendered(corpus, corpus.chunks[window[chunk]]["text"])), normal(quote), normal(unit_quote or "") or None
     if (len(quote) < MIN_QUOTE or quote not in held
             or unit_quote is not None and all(unit_quote not in text for text in texts.values())):
         return None
@@ -421,19 +423,31 @@ def unit(quote, unit_quote, before, texts):
     return 1 if nearest == {1} or not nearest and not any(units(text) - {1} for text in texts) else None
 
 
-def written_at(corpus, source, chunk_id, quote):
-    """When the quote was written: the time of the message span that holds it, or else the record's."""
+def rendered(corpus, text):
+    """Text as entity extraction reads it, with each Slack mention of a known person written as @name."""
+    return keywords.render_mentions(text, corpus.people)
+
+
+def recorded(row):
+    stamp = row["occurred_at"] or row["updated_at"]
+    return [context.timestamp(stamp)] if stamp else []
+
+
+def written(corpus, source, chunk_id, quote):
+    """When the quote was written: the times of the message spans that hold it whole, or the record's time for a chunk
+    that is no list of messages."""
     row, chunk = corpus.records[source], corpus.chunks[chunk_id]
-    held = [message["occurred_at"] for message in chunk.get("messages", ())
-            if quote in normal(row["text"][message["start"]:message["end"]])] or [row["occurred_at"] or row["updated_at"]]
-    return context.timestamp(held[0]) if held[0] else None
+    if "messages" not in chunk:
+        return recorded(row)
+    return [context.timestamp(message["occurred_at"]) for message in chunk["messages"]
+            if message["occurred_at"] and quote in normal(rendered(corpus, row["text"][message["start"]:message["end"]]))]
 
 
 def written_on(corpus, source, chunk_id, quote):
     if corpus.records[source]["source_type"] not in MESSAGE_TYPES:
         return None
-    written = written_at(corpus, source, chunk_id, quote)
-    return written and written.date()
+    times = written(corpus, source, chunk_id, quote)
+    return min(times).date() if times else None
 
 
 def text(value, quote):
@@ -444,10 +458,11 @@ def text(value, quote):
 
 
 def manager(value, quote):
-    """A name the quote starts as a word, in a quote that writes a role word anywhere. Which person the sentence gives the
-    role to is the model's reading, which the administrator confirms."""
+    """A name the quote starts as a word outside a Slack mention, in a quote that writes a role word anywhere. Which person
+    the sentence gives the role to is the model's reading, which the administrator confirms."""
     name = text(value, quote)
-    if not re.search(rf"(?<!\w){re.escape(name)}", quote.text) or not ROLE.search(quote.text):
+    if (not re.search(rf"(?<!\w){re.escape(name)}", keywords.SLACK_MENTION.sub(" ", quote.text)) or not ROLE.search(quote.text)
+            or ROLE.fullmatch(name) or not re.search(r"[A-Za-z가-힣]", name)):
         raise Unstated
     return name
 
@@ -751,11 +766,16 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
     found.sort(key=lambda claim: document(claim, "date") or "", reverse=True)
     found.sort(key=lambda claim: DOCUMENTS.index(document(claim, "kind") or "other"))
 
-    def stated_at(claim):
-        """When a claim was stated: its source's document date, or else when its quote was written."""
+    def stated_at(claim, sources):
+        """When a claim was stated: its source's document date, or else the latest message that holds its quote, or else its
+        record's time. A tie goes to the source listed first, then to the statement later in that source."""
+        row, chunk_ids = corpus.records[claim.source_id], corpus.source_chunks[claim.source_id]
         if stated := document(claim, "date"):
-            return datetime.fromisoformat(stated).replace(tzinfo=timezone.utc)
-        return written_at(corpus, claim.source_id, claim.chunk_id, claim.quote) or datetime.min.replace(tzinfo=timezone.utc)
+            times = [datetime.fromisoformat(stated).replace(tzinfo=timezone.utc)]
+        else:
+            times = written(corpus, claim.source_id, claim.chunk_id, claim.quote) or recorded(row)
+        return (max(times, default=datetime.min.replace(tzinfo=timezone.utc)), -sources.index(claim.source_id),
+                chunk_ids.index(claim.chunk_id), normal(rendered(corpus, corpus.chunks[claim.chunk_id]["text"])).rfind(claim.quote))
 
     def shown(claim, **label):
         row = corpus.records[claim.source_id]
@@ -771,7 +791,8 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
         for attribute, (field, identity) in SHOWN.items():
             given = [claim for claim in stated if claim.attribute == attribute]
             if attribute == "manager":  # A handover is stated later, in whatever kind of source.
-                given.sort(key=stated_at, reverse=True)
+                sources = list(dict.fromkeys(claim.source_id for claim in given))
+                given.sort(key=lambda claim: stated_at(claim, sources), reverse=True)
             first = [claim for claim in given if claim.source_id == given[0].source_id]
             disagreeing = []
             if attribute == "researcher":
