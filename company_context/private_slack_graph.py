@@ -41,6 +41,8 @@ FAILURE_LOG = "graph-failures.log"
 CLAIMS = "claims.json"
 CLAIM_STORE = "claim-responses.json"
 NO_CLAIMS = {"stage": None, "sources": {}, "failures": {}}
+# LightRAG caps a name at 256.
+MAX_JOINED, MAX_JOINED_NAMES, MAX_NAME_CHARACTERS = 1000, 100, 1000
 
 
 def failure_detail(receipt):
@@ -637,9 +639,15 @@ async def answer(root, request, *, profile=None, workspace_sources=False):
 
 
 async def projects(root, request, *, profile=None, workspace_sources=False):
+    joined = request.get("joined", [])
+    if not (isinstance(joined, list) and len(joined) <= MAX_JOINED and all(
+            isinstance(names, list) and len(names) <= MAX_JOINED_NAMES
+            and all(isinstance(name, str) and len(name) <= MAX_NAME_CHARACTERS for name in names) for names in joined)):
+        raise context.InvalidQuery(f"joined must be a list of at most {MAX_JOINED} lists of at most {MAX_JOINED_NAMES} "
+                                   f"Project names of at most {MAX_NAME_CHARACTERS} characters")
     async with opened(root, request, profile=profile) as (_, exclude, corpus, rag):
         check_principal(corpus, workspace_sources)
-        return await project_claims.projects(corpus, rag, private_textbooks.read(root / CLAIMS, NO_CLAIMS), exclude,
+        return await project_claims.projects(corpus, rag, private_textbooks.read(root / CLAIMS, NO_CLAIMS), exclude, joined,
                                              lambda row: source_is_approved(row, workspace_sources))
 
 

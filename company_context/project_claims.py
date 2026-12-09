@@ -68,8 +68,9 @@ ROLE = re.compile(rf"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:PM|PL(?!{LIABILITY})|p
 UNNAMED = ("미정", "공석", "미지정", "미배정", "없음", "추후", "예정", "TBD", "TBA", "TBC", "N/A")
 NAMED_KIND = re.compile(r"(?P<change_approval>변경\s*(?:승인|협약))|(?P<agreement_plan>협약|계획서)|(?P<proposal>제안서|신청서)")
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
-# A 사업 has a customer, a funder or a contract, so `projects` lists a group only once a claim states one. A trailing 사업 or
-# 과제 names the same 사업; a 계약 may be one contract under a 사업, so it keeps its own row.
+# A 사업 has a customer, a funder or a contract, so `projects` lists a group only once a claim states one, and its reply names
+# these attributes so a caller can tell which values keep a row listed. A trailing 사업 or 과제 names the same 사업; a 계약 may be
+# one contract under a 사업, so it keeps its own row.
 EVIDENCE, SUFFIXES = ("client", "participant_org", *AMOUNTS), ("사업", "과제")
 # A generic name names no one 사업, so it is not listed and joins nothing: a name empty once compared, a bare generic word,
 # or a word a document uses for a 사업 it has already named (본 사업, 해당 과제, 이번 용역), which every document uses for its own.
@@ -741,7 +742,8 @@ def resolved(claims, names):
     return kept
 
 
-def groups(names, claims, named):
+def groups(names, claims, named, declared):
+    """`declared` holds the name lists a person declared one 사업 each; a name no longer among `names` joins nothing."""
     parent = {name: name for name in names}
 
     def find(name):
@@ -766,6 +768,10 @@ def groups(names, claims, named):
         for name in named[claim.source_id]:  # A claim joins an entity only through a name its own source gives.
             if name in parent and name_key(name) == stated:
                 join(claim.project, name)
+    for one in declared:
+        present = [name for name in one if name in parent]
+        for name in present[1:]:
+            join(present[0], name)
     grouped = {}
     for name in sorted(names):
         grouped.setdefault(find(name), []).append(name)
@@ -839,7 +845,7 @@ def joined(claims):
     return rows, sorted(conflicts, key=claims.index)
 
 
-async def projects(corpus, rag, claimed: Claims, exclude, approved):
+async def projects(corpus, rag, claimed: Claims, exclude, declared, approved):
     nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
     excluded = set(exclude)
     held = {name: sources - excluded for name, sources in (await entity_sources(corpus, rag, nodes)).items()
@@ -891,7 +897,7 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
                 "urls": list(by_key[stated]), "url": row["url"], "title": row["title"]}
 
     listed = []
-    for names in groups(held, found, named):
+    for names in groups(held, found, named, declared):
         stated = [claim for claim in found if claim.project in names]
         if not any(claim.attribute in EVIDENCE for claim in stated):
             continue
@@ -951,4 +957,5 @@ async def projects(corpus, rag, claimed: Claims, exclude, approved):
             "pending_sources": len(pending),
             "unreadable_sources": sum(entry["status"] == "unreadable" and entry["stage"] == current for entry in entries.values()),
             "failed_sources": failed,
+            "evidence_attributes": list(EVIDENCE),
             "projects": listed}
