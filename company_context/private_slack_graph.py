@@ -41,7 +41,7 @@ FAILURE_LOG = "graph-failures.log"
 CLAIMS = "claims.json"
 CLAIM_STORE = "claim-responses.json"
 NO_CLAIMS = {"stage": None, "sources": {}, "failures": {}}
-# A `projects` request joins at most this many name lists, each of at most this many names; LightRAG caps a name at 256.
+# LightRAG caps a name at 256.
 MAX_JOINED, MAX_JOINED_NAMES, MAX_NAME_CHARACTERS = 1000, 100, 1000
 
 
