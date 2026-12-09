@@ -5,6 +5,7 @@ from decimal import Decimal
 import fcntl
 import json
 import os
+from pathlib import Path
 import re
 import sys
 from typing import Literal, NamedTuple, TypedDict
@@ -14,7 +15,6 @@ from lightrag.utils import TruncatedResponse
 
 from company_context import context, keywords, ontology
 
-STAGE_NUMBER = 6
 BATCH_CHUNKS = 3000
 WINDOW_CHARACTERS = 24_000
 MAX_NAMES = 50
@@ -113,16 +113,27 @@ class Claim(NamedTuple):
     unit_quote: str | None = None
 
 
-class Entry(TypedDict):
+class Reply(TypedDict):
+    window: list[int]
+    reply: str
+
+
+class Checked(TypedDict):
     stage: str
+    read: str
     documents: list[str]
     names: list[str]
     status: Literal["read", "unreadable"]
     claims: list[dict]
 
 
+class Entry(Checked):
+    """A source's replies, stored under the read digest, and the claims the checks of `stage` kept from them."""
+    replies: list[Reply]
+
+
 class Failure(TypedDict):
-    stage: str
+    read: str
     documents: list[str]
     names: list[str]
     failed_at: str
@@ -138,7 +149,7 @@ class Store(TypedDict):
 
 class Claims(TypedDict):
     stage: str | None
-    sources: dict[str, Entry]
+    sources: dict[str, Checked]
     failures: dict[str, Failure]
 
 
@@ -152,12 +163,19 @@ ENDPOINT_FAILURES = {"claim_request_rejected": "local_model_http_error"}
 NAMED_FAILURES = 2
 
 
-def stage():
-    patterns = (ANNUAL, WHOLE, YEAR_MONTH, DATE, SECTION, END, YEARLESS, ORDINAL, NUMBER, SPACED, AMOUNT, PART, BARE, UNIT,
-                CURRENCY, YEAR, FENCE, MARKS, ROLE, NAMED_KIND)
-    return context.digest({"number": STAGE_NUMBER, "prompt": PROMPT, "window": WINDOW_CHARACTERS, "names": MAX_NAMES,
-                           "checks": [MIN_QUOTE, *(pattern.pattern for pattern in patterns), SCALES, AMOUNTS, SECTORS, KINDS,
-                                      ORGANIZATION_ROLES, RESEARCHER_ROLES, DOCUMENTS, MESSAGE_TYPES, UNNAMED]})
+# The checks, the parsing of a reply and the grouping are this file, so any edit to it checks the stored replies again, which
+# costs no model call.
+CODE = context.digest(Path(__file__).read_text(encoding="utf-8"))
+
+
+def read_stage(config):
+    """What a claim call's reply depends on; a change reads every source again."""
+    return context.digest({"prompt": PROMPT, "window": WINDOW_CHARACTERS, "names": MAX_NAMES,
+                           "chunk": context.CHUNK_CHARACTERS, "model": context.chat_identity(config)})
+
+
+def stage(config):
+    return context.digest({"read": read_stage(config), "code": CODE})
 
 
 def normal(text):
@@ -252,10 +270,11 @@ def save(store, read, failed, requested):
 
 
 async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build) -> tuple[Claims, dict, dict | None]:
-    """Reads the claims of the sources not yet read under this stage. `build` is the caller's id for the build, the same in
-    each of its batches, so a source that failed in itself is not asked again in that build and counts one failed read.
-    Returns the claims, the reply's counts, and, when `claims_error` is set, what the failure log records of it."""
-    current = stage()
+    """Checks again the stored replies of every source whose replies are current but whose claims are not, and reads the
+    sources whose replies are not current. `build` is the caller's id for the build, the same in each of its batches, so a
+    source that failed in itself is not asked again in that build and counts one failed read. Returns the claims, the reply's
+    counts, and, when `claims_error` is set, what the failure log records of it."""
+    reading, current = read_stage(models.config), stage(models.config)
     named = await project_names(corpus, rag, nodes)
     basis = {source: {"documents": [corpus.document_ids[source]], "names": names} for source, names in named.items()}
 
@@ -265,10 +284,22 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     held = load(store)
     entries = {source: entry for source, entry in held["entries"].items() if made_now(entry, source)}
     failures = {source: failure for source, failure in held["failures"].items()
-                if made_now(failure, source) and failure.get("stage") == current}
+                if made_now(failure, source) and failure.get("read") == reading}
 
     def waiting(source, failing):
-        return entries.get(source, {}).get("stage") != current and failing.get(source, {}).get("build") != build
+        return entries.get(source, {}).get("read") != reading and failing.get(source, {}).get("build") != build
+
+    dropped = 0
+
+    def check(entry, source):
+        nonlocal dropped
+        found, rows_dropped = claims_of(corpus, source, named[source], entry["replies"])
+        dropped += rows_dropped
+        return entry | {"stage": current} | found
+
+    # Not journaled: the stage's last save stores them, and a batch stopped before it checks them again at no model cost.
+    read = {source: check(entry, source) for source, entry in entries.items()
+            if entry.get("read") == reading and entry["stage"] != current}
 
     chosen, chunks = [], 0
     # Untried sources first, then the longest-failed, so one that keeps failing neither starves the others nor jumps the queue.
@@ -302,27 +333,27 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
                 try_write(report)
         if not isinstance(reply, TruncatedResponse):
             replied = True
-            return parse(reply)
+            return [{"window": window, "reply": reply}]
         if len(window) == 1:
             return SOURCE_FAILURES[context.ReplyCutOff]
         halves = await asyncio.gather(ask(source, window[:len(window) // 2]), ask(source, window[len(window) // 2:]))
         for half in halves:
             if isinstance(half, str):
                 return half
-        for outcome in (ENDPOINT_FAILED, UNASKED, None):
+        for outcome in (ENDPOINT_FAILED, UNASKED):
             if outcome in halves:
                 return outcome
         return halves[0] + halves[1]
 
     asks = {source: list(windows(corpus, corpus.source_chunks[source])) for source in chosen}
-    replies, read, failed, dropped = {source: {} for source in chosen}, {}, {}, 0
+    replies, failed = {source: {} for source in chosen}, {}
     stopped, in_source = set(), {}
 
     def failure(source, error):
         """A read that failed in the source counts, once per build since the build does not choose the source again; an
         endpoint failure, with no error, counts none, but its time still moves the source behind the untried ones."""
         held = failures.get(source, {"error": None, "failed_reads": 0, "build": None})
-        return {"stage": current, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat(),
+        return {"read": reading, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat(),
                 "error": error or held["error"], "failed_reads": held["failed_reads"] + (error is not None),
                 "build": build if error else held["build"]}
 
@@ -333,33 +364,21 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             print(f"The claim stage goes on without a write: {error}", file=sys.stderr)
 
     def finish(source):
-        nonlocal dropped
-        answered = [(window, replies[source][number]) for number, window in enumerate(asks[source])]
-        errors = [rows for _, rows in answered if isinstance(rows, str)]
-        if any(rows is ENDPOINT_FAILED or rows is UNASKED for _, rows in answered):
+        answered = [replies[source][number] for number in range(len(asks[source]))]
+        errors = [outcome for outcome in answered if isinstance(outcome, str)]
+        if any(outcome is ENDPOINT_FAILED or outcome is UNASKED for outcome in answered):
             stopped.add(source)
         if errors:
             in_source[source] = errors[0]
-        if errors or any(rows is ENDPOINT_FAILED for _, rows in answered):
+        if errors or ENDPOINT_FAILED in answered:
             # Saved only by the stage's last save, since the endpoint judgment below may drop it.
             failed[source] = failure(source, errors[0] if errors else None)
             return
         if source in stopped:
             return
-        entry = {"stage": current, **basis[source], "status": "read", "claims": []}
-        if any(rows is None for _, rows in answered):
-            entry["status"] = "unreadable"
-        else:
-            chunk_ids, listed = corpus.source_chunks[source], {key(name): name for name in named[source]}
-            for window, rows in answered:
-                for row in rows:
-                    claim = checked(row, source, {number: chunk_ids[number - 1] for number in window}, corpus, listed)
-                    if claim:
-                        entry["claims"].append(claim._asdict())
-                    else:
-                        dropped += 1
-        read[source] = entry
-        try_write(record, store, {source: entry}, {})
+        read[source] = check({"read": reading, **basis[source], "replies": [part for parts in answered for part in parts]},
+                             source)
+        try_write(record, store, {source: read[source]}, {})
 
     async def answer(source, number):
         replies[source][number] = await ask(source, asks[source][number])
@@ -385,7 +404,9 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     save(store, read, failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
     entries |= read
     failing = failures | failed
-    return {"stage": current, "sources": {source: entries[source] for source in named if source in entries},
+    checked_now = {source: {field: value for field, value in entries[source].items() if field != "replies"}
+                   for source in named if source in entries}
+    return {"stage": current, "sources": checked_now,
             "failures": {source: failing[source] for source in named if source in failing and source not in read}}, {
         "claims_dropped": dropped,
         "claims_remaining": sum(waiting(source, failing) for source in named),
@@ -402,6 +423,21 @@ def windows(corpus, chunk_ids):
         window.append(number)
         size += length
     yield window
+
+
+def claims_of(corpus, source, names, replies):
+    """The status and claims the checks keep from a source's replies, and the number of rows they drop."""
+    chunk_ids, listed, found, dropped = corpus.source_chunks[source], {key(name): name for name in names}, [], 0
+    rows = [(answered["window"], parse(answered["reply"])) for answered in replies]
+    if any(parsed is None for _, parsed in rows):
+        return {"status": "unreadable", "claims": []}, 0
+    for window, parsed in rows:
+        for row in parsed:
+            if claim := checked(row, source, {number: chunk_ids[number - 1] for number in window}, corpus, listed):
+                found.append(claim._asdict())
+            else:
+                dropped += 1
+    return {"status": "read", "claims": found}, dropped
 
 
 def parse(reply):
@@ -845,7 +881,7 @@ def joined(claims):
     return rows, sorted(conflicts, key=claims.index)
 
 
-async def projects(corpus, rag, claimed: Claims, exclude, declared, approved):
+async def projects(corpus, rag, config, claimed: Claims, exclude, declared, approved):
     nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
     excluded = set(exclude)
     held = {name: sources - excluded for name, sources in (await entity_sources(corpus, rag, nodes)).items()
@@ -944,7 +980,7 @@ async def projects(corpus, rag, claimed: Claims, exclude, declared, approved):
              "document": {**documents[source].value, "quote": documents[source].quote,
                           "key": value_key(documents[source].value)} if source in documents else None}
             for source, row in corpus.records.items() if source in within and approved(row)]})
-    current = stage()
+    current = stage(config)
     failing = {source: failure for source, failure in (claimed["failures"] if claimed["stage"] == current else {}).items()
                if failure["failed_reads"] >= NAMED_FAILURES}
     failed = [{"url": row["url"], "title": row["title"], "error": failing[source]["error"],

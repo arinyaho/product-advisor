@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import importlib.util
 import inspect
 from io import StringIO
 import json
@@ -80,6 +81,11 @@ JOINED_CLAIMS = (FUNDED, (FORMAL, "formal_name", FORMAL, NAMED), (FORMAL, "total
 JOINED = stating(*JOINED_CLAIMS)
 
 
+def stage():
+    """The stage of the synthetic chat model `chat` gives."""
+    return claims.stage(SyntheticModels.config)
+
+
 def build(tmp_path, name, records, models, profile, previous=None, parallelism=1, **fields):
     root = tmp_path / name
     root.mkdir(mode=0o700)
@@ -123,7 +129,7 @@ def test_a_document_and_a_thread_naming_it_by_its_stated_short_name_give_one_pro
     models, _ = chat(JOINED)
     root, _ = build(tmp_path, "generation", [DOCUMENT, THREAD], models, profile, parallelism=parallelism)
     assert listed(root, models, profile) == {
-        "claim_stage": claims.stage(), "stage_current": True, "pending_sources": 0, "unreadable_sources": 0, "failed_sources": [],
+        "claim_stage": stage(), "stage_current": True, "pending_sources": 0, "unreadable_sources": 0, "failed_sources": [],
         "evidence_attributes": list(claims.EVIDENCE), "projects": [unstated(sorted([FORMAL, SHORT]), DOCUMENT, THREAD) | {
             "formal_name": shown(DOCUMENT, value=FORMAL, quote=NAMED), "period": shown(DOCUMENT, **WHOLE, quote=PERIOD),
             "aliases": [shown(DOCUMENT, value=SHORT, quote=NAMED)],
@@ -141,7 +147,7 @@ def test_a_period_on_a_page_that_does_not_name_the_project_is_found(tmp_path, pr
 def test_a_project_whose_sources_state_no_client_funder_or_contract_is_not_listed(tmp_path, profile):
     models, _ = chat(stating())
     root, _ = build(tmp_path, "generation", [THREAD], models, profile)
-    assert listed(root, models, profile) == {"claim_stage": claims.stage(), "stage_current": True, "pending_sources": 0,
+    assert listed(root, models, profile) == {"claim_stage": stage(), "stage_current": True, "pending_sources": 0,
                                             "unreadable_sources": 0, "failed_sources": [],
                                             "evidence_attributes": list(claims.EVIDENCE), "projects": []}
 
@@ -227,8 +233,9 @@ def test_an_excluded_document_contributes_no_value_and_a_project_only_it_names_l
         "participant_orgs": [shown(thread, name="가온소프트", role="주관", quote=HOSTED)]}]
 
 
-@pytest.mark.parametrize(("constant", "changed"), (("STAGE_NUMBER", claims.STAGE_NUMBER + 1), ("PROMPT", claims.PROMPT + "\n")))
-def test_a_changed_claim_stage_reruns_only_the_stage(tmp_path, profile, monkeypatch, constant, changed):
+@pytest.mark.parametrize(("constant", "changed", "reads"), (("PROMPT", claims.PROMPT + "\n", 2), ("CODE", "0" * 64, 0)),
+                         ids=("a changed prompt reads every source", "changed code checks the stored replies"))
+def test_a_changed_claim_stage_reruns_only_the_stage(tmp_path, profile, monkeypatch, constant, changed, reads):
     models, sent = chat(JOINED)
     first, built = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
     assert len(sent["claims"]) == 2
@@ -238,8 +245,8 @@ def test_a_changed_claim_stage_reruns_only_the_stage(tmp_path, profile, monkeypa
     assert (sent["extraction"], sent["claims"]) == ([], [])
     monkeypatch.setattr(claims, constant, changed)
     third, rerun = build(tmp_path, "generation-3", [DOCUMENT, THREAD], models, profile, previous=second)
-    assert sent["extraction"] == [] and len(sent["claims"]) == 2
-    assert rerun["profile_id"] == built["profile_id"] and rerun["claim_stage"] == claims.stage() != built["claim_stage"]
+    assert sent["extraction"] == [] and len(sent["claims"]) == reads
+    assert rerun["profile_id"] == built["profile_id"] and rerun["claim_stage"] == stage() != built["claim_stage"]
     assert listed(second, models, profile)["stage_current"] is False
     assert listed(third, models, profile)["stage_current"] is True
 
@@ -260,18 +267,38 @@ def test_a_changed_stage_keeps_a_sources_old_claims_until_it_is_read_again(tmp_p
     models, sent = chat(JOINED)
     first, _ = build(tmp_path, "generation-1", [THREAD, DOCUMENT], models, profile)
     before = listed(first, models, profile)["projects"]
-    monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
     monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)
     second, built = build(tmp_path, "generation-2", [THREAD, DOCUMENT], models, profile, previous=first)
-    assert listed(second, models, profile) == {"claim_stage": claims.stage(), "stage_current": False, "pending_sources": 1,
+    assert listed(second, models, profile) == {"claim_stage": stage(), "stage_current": False, "pending_sources": 1,
                                               "unreadable_sources": 0, "failed_sources": [],
                                               "evidence_attributes": list(claims.EVIDENCE), "projects": before}
     assert (len(sent["claims"]), built["claims_remaining"]) == (3, 1)
     third, built = build(tmp_path, "generation-3", [THREAD, DOCUMENT], models, profile, previous=second)
     assert (len(sent["claims"]), built["claims_remaining"]) == (4, 0)
-    assert listed(third, models, profile) == {"claim_stage": claims.stage(), "stage_current": True, "pending_sources": 0,
+    assert listed(third, models, profile) == {"claim_stage": stage(), "stage_current": True, "pending_sources": 0,
                                              "unreadable_sources": 0, "failed_sources": [],
                                              "evidence_attributes": list(claims.EVIDENCE), "projects": before}
+
+
+def test_a_change_to_the_checks_alone_checks_the_stored_replies_again_with_no_model_call(tmp_path, profile, monkeypatch):
+    models, sent = chat(JOINED)
+    monkeypatch.setattr(claims, "MIN_QUOTE", 100)  # A check that drops every claim of these sources.
+    first, built = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
+    assert (listed(first, models, profile)["projects"], built["claims_dropped"], len(sent["claims"])) == ([], 4, 2)
+    monkeypatch.setattr(claims, "MIN_QUOTE", 8)
+    monkeypatch.setattr(claims, "CODE", "0" * 64)  # What the edit to the file gives.
+    second, rerun = build(tmp_path, "generation-2", [DOCUMENT, THREAD], models, profile, previous=first)
+    assert (len(sent["claims"]), rerun["claims_remaining"], rerun["claims_dropped"]) == (2, 0, 0)
+    assert about(second, models, profile)["period"] == shown(DOCUMENT, **WHOLE, quote=PERIOD)
+
+
+def test_another_chat_model_reads_every_source_again(tmp_path, profile):
+    models, sent = chat(JOINED)
+    first, _ = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
+    other = type("Other", (models,), {"config": {**models.config, "chat_model": "other"}})
+    build(tmp_path, "generation-2", [DOCUMENT, THREAD], other, profile, previous=first)
+    assert len(sent["claims"]) == 4
 
 
 def test_a_rebuild_from_scratch_reuses_the_stored_claims(tmp_path, profile):
@@ -455,6 +482,14 @@ def test_a_failed_claim_call_publishes_the_batch_and_neither_replies_nor_the_log
     assert json.loads(run("projects", "generation-2", {}))["pending_sources"] == 0
 
 
+def test_the_profile_names_the_claim_stage_a_build_batch_runs_and_projects_compares(tmp_path, monkeypatch, capsys):
+    run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(JOINED(prompt, system)))
+    built = json.loads(run("build-batch", "generation-1", {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT]}))
+    listed_now = json.loads(run("projects", "generation-1", {}))
+    assert json.loads(run("profile", "generation-1", {}))["claim_stage"] == built["claim_stage"] == listed_now["claim_stage"]
+    assert listed_now["stage_current"] is True
+
+
 def test_a_build_batch_that_does_not_read_claims_asks_no_claim_and_writes_no_claims_store(tmp_path, monkeypatch, capsys):
     asked = []
 
@@ -524,7 +559,7 @@ def test_a_source_whose_read_failed_in_the_last_two_builds_is_named_with_its_fai
     assert reads == ["document", "thread", "document", "thread", "thread"]
     assert named == [[], [failing(THREAD) | {"error": "claim_reply_refused", "failed_reads": 2}], []]
     assert json.loads(run("projects", "generation-2", {"exclude": [THREAD["source_id"]]}))["failed_sources"] == []
-    monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
     assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == []
 
 
@@ -692,7 +727,7 @@ def test_a_generation_and_failed_reads_of_an_earlier_stage_name_no_source_and_th
     store = generations / graph.CLAIM_STORE
     held = json.loads(store.read_text())
     for failure in held["failures"].values():
-        failure["stage"] = earlier
+        failure["read"] = earlier
     store.write_text(json.dumps(held, ensure_ascii=False))
     assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == []
     run("build-batch", "generation-3", batch | after(tmp_path, 2))
@@ -996,7 +1031,7 @@ def test_a_batch_of_unchanged_records_writes_progress_with_the_generations_sourc
     run = served(tmp_path, monkeypatch, capsys, claim)
     batch = {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]}
     run("build-batch", "generation-1", batch)
-    monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
     run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")})
     assert seen == [(0, None), (0, {"completed_sources": 2, "total_sources": 2, "model_calls": 1})]
     assert json.loads((index / "progress.json").read_text()) == {"completed_sources": 2, "total_sources": 2, "model_calls": 2}
@@ -1151,7 +1186,7 @@ def test_storing_each_finished_source_writes_about_its_entry_not_the_whole_store
         return [{"entity_names": ["P"]} for _ in ids]
 
     class Models:
-        failed, failure_code = False, None
+        failed, failure_code, config = False, None, SyntheticModels.config
 
         async def extract(self, text, system_prompt=None, **kwargs):
             return "NONE"
@@ -1814,12 +1849,17 @@ def test_a_month_and_day_without_a_year_count_from_a_message_forward_when_due_an
     assert (claim and claim.value) == kept
 
 
-@pytest.mark.parametrize("name", sorted(name for name, value in vars(claims).items()
-                                         if isinstance(value, re.Pattern) and name != "GENERIC"))  # Only `projects` uses it.
-def test_every_pattern_a_check_uses_is_in_the_stage_digest(monkeypatch, name):
-    before = claims.stage()
-    monkeypatch.setattr(claims, name, re.compile(getattr(claims, name).pattern + "|changed"))
-    assert claims.stage() != before
+def test_an_edit_to_a_check_function_changes_the_claim_stage(tmp_path):
+    source = Path(claims.__file__).read_text(encoding="utf-8")
+    condition = "    if type(value) is not int or value <= 0 or value not in stated:\n"
+    assert condition in source
+    edited = tmp_path / "edited_claims.py"
+    edited.write_text(source.replace(condition, condition.replace("value <= 0", "value < 0")), encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("edited_claims", edited)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.read_stage(SyntheticModels.config) == claims.read_stage(SyntheticModels.config)
+    assert module.stage(SyntheticModels.config) != stage()
 
 
 OUTPUT_LIMIT = 8192
@@ -2088,7 +2128,7 @@ def test_a_reread_that_writes_another_spelling_of_a_value_keeps_its_key(tmp_path
     for number in (1, 2):
         run("build-batch", f"generation-{number}", batch | ({"previous": str(tmp_path / "generations" / "generation-1")} if number == 2 else {}))
         read.append(json.loads(run("projects", f"generation-{number}", {}))["projects"][0])
-        monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
+        monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
         spellings.pop(0)
     assert [(project["formal_name"]["value"], project["org_budgets"][0]["name"]) for project in read] == [
         (f"「{FORMAL}」", "(주)가온소프트"), (FORMAL, "가온소프트")]

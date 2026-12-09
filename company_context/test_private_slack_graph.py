@@ -740,7 +740,7 @@ def test_configured_profile_returns_only_public_identity(tmp_path):
     allowed = subprocess.run([*cli, "profile"], check=True, capture_output=True, text=True)
     body = json.loads(allowed.stdout)
     assert list(body) == ["profile_id", "claim_stage"]
-    assert body["claim_stage"] == graph.project_claims.stage()
+    assert body["claim_stage"] == graph.project_claims.stage(graph.runtime_config(configured))
     assert len(body["profile_id"]) == 64
     assert "secret" not in allowed.stdout
 
@@ -1562,7 +1562,7 @@ def test_the_profile_command_names_the_profile_while_an_openrouter_key_is_blank(
     arguments = SimpleNamespace(root=str(generation), model_settings_root=str(settings_root), command="profile",
                                 parallelism=1, workspace_sources=False)
     assert graph.main(arguments) == {"profile_id": graph.profile_id(graph.approved_model_fields(settings)),
-                                     "claim_stage": graph.project_claims.stage()}
+                                     "claim_stage": graph.project_claims.stage(graph.runtime_config(settings))}
 
 
 @pytest.mark.parametrize("command", ("search", "projects"))

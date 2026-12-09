@@ -488,7 +488,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         private_textbooks.write(root / CLAIMS, claimed)
         if failure:
             record_failure(root, "build-batch", json.dumps(failure))
-        return {"claim_stage": project_claims.stage(), **counts}
+        return {"claim_stage": claimed["stage"], **counts}
 
     async def skip(*_):
         if store.exists() or project_claims.journal(store).exists():
@@ -645,10 +645,10 @@ async def projects(root, request, *, profile=None, workspace_sources=False):
             and all(isinstance(name, str) and len(name) <= MAX_NAME_CHARACTERS for name in names) for names in joined)):
         raise context.InvalidQuery(f"joined must be a list of at most {MAX_JOINED} lists of at most {MAX_JOINED_NAMES} "
                                    f"Project names of at most {MAX_NAME_CHARACTERS} characters")
-    async with opened(root, request, profile=profile) as (_, exclude, corpus, rag):
+    async with opened(root, request, profile=profile) as (models, exclude, corpus, rag):
         check_principal(corpus, workspace_sources)
-        return await project_claims.projects(corpus, rag, private_textbooks.read(root / CLAIMS, NO_CLAIMS), exclude, joined,
-                                             lambda row: source_is_approved(row, workspace_sources))
+        return await project_claims.projects(corpus, rag, models.config, private_textbooks.read(root / CLAIMS, NO_CLAIMS),
+                                             exclude, joined, lambda row: source_is_approved(row, workspace_sources))
 
 
 def parse_args():
@@ -671,7 +671,8 @@ def main(args=None):
     if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
         raise ValueError("Root must be private")
     if args.command == "profile":
-        return {"profile_id": configured_profile(args.model_settings_root, ())[0], "claim_stage": project_claims.stage()}
+        profile_id, config = configured_profile(args.model_settings_root, ())
+        return {"profile_id": profile_id, "claim_stage": project_claims.stage(runtime_config(config))}
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
