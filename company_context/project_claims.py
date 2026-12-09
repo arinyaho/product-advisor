@@ -59,11 +59,10 @@ DOCUMENT_TYPES = ("docs", "upload", "notion")
 MESSAGE_TYPES = ("slack", "user_update")
 FENCE = re.compile(r"```[A-Za-z]*")
 MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has already folded ㈜ and （주） to (주).
-# A word that names the person who runs a 사업, and its end, so that 담당하는 names no role.
-ROLE = re.compile(r"(?:(?<![A-Za-z])PM(?![A-Za-z])|담당자?|(?:프로젝트|사업|과제)\s*(?:매니저|관리자))(?:\s*매니저)?" + WORD_END)
-# What may stand between that word and a name: spaces and punctuation, and after a name its title (님, 씨, 매니저) and a particle.
-GAP = r"[\s:=()·,/-]*"
-TITLE = r"(?:\s*(?:님|씨|매니저))?" + WORD_END
+# A word that names the person who runs a 사업: PM or PL with any particle but not 부PM or PMO, and the Korean titles with
+# WORD_END, so that 담당하는 and a bare 매니저 name no role.
+ROLE = re.compile(r"(?<![A-Za-z부])P[ML](?![A-Za-z])|(?:(?:사업|총괄)\s*책임자|담당자?|(?:프로젝트|사업|과제)\s*(?:매니저|관리자))"
+                  + WORD_END)
 NAMED_KIND = re.compile(r"(?P<change_approval>변경\s*(?:승인|협약))|(?P<agreement_plan>협약|계획서)|(?P<proposal>제안서|신청서)")
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 PROJECT = "project"  # LightRAG stores entity types in lower case.
@@ -83,7 +82,7 @@ Write an amount as a whole number of 원, converting 천원, 만원, 백만원 o
 - deadline: a stated due date, as {"date": date, "what": the report, evaluation or delivery due, as written without the verb}.
 - participant_org: an organization taking part, as {"name": name, "role": "주관", "공동", "위탁" or "수요처"}.
 - researcher: one row of a researcher table (참여연구원), as {"name": name, "org": the organization (소속기관) or null, "role": "책임" for a 연구책임자, 공동연구책임자 or 위탁연구책임자 and "참여" for any other researcher, "rate": the participation rate in percent (30 for 0.30 where no % is written) or null, "start": date or null, "end": date or null}.
-- manager: the person of the organization that keeps this source who runs the project (PM, 사업 담당), as their name alone without a title, only from a sentence or row that writes the role next to the name (PM: 홍가온, 사업 담당: 홍가온 매니저, 홍가온 님이 PM을 맡습니다); never a researcher or a participating organization's person.
+- manager: the person of the organization that keeps this source who runs the project (PM, 사업 담당), as their name alone without a title, only from a sentence or row that gives that person the role (PM: 홍가온, 사업책임자 홍가온, 홍가온 님이 PM을 맡습니다), and after a handover the new PM (PM이 홍가온 님에서 이나래 님으로 바뀝니다 gives 이나래); never a researcher, a person in charge of one task, or a participating organization's person.
 - document: what this source is, as {"kind": "proposal", "agreement_plan" (협약서 or 협약 사업계획서), "change_approval" (변경 승인) or "other", "date": the document's date or null}, quoting the sentence that names the kind (제안서, 신청서, 협약, 사업계획서, 변경 승인, 변경 협약), with the date when it states one; when the date stands on another line, as on a cover page, add a second document claim with the same kind that quotes the date's line.
 Write one JSON object per line and nothing else: {"chunk": N, "project": "<a name from the list, copied exactly>", "attribute": "<one of the above>", "value": <the value>, "quote": "<the sentence or table row that states it, copied exactly from chunk N>", "unit_quote": "<for an amount whose unit the quote does not write, the header or cell text that states it, copied exactly from any chunk, else null>"}.
 If the text states none of these, reply with exactly NONE.
@@ -141,7 +140,7 @@ def stage():
                 CURRENCY, YEAR, FENCE, MARKS, ROLE, NAMED_KIND)
     return context.digest({"number": STAGE_NUMBER, "prompt": PROMPT, "window": WINDOW_CHARACTERS, "names": MAX_NAMES,
                            "checks": [MIN_QUOTE, *(pattern.pattern for pattern in patterns), SCALES, AMOUNTS, SECTORS, KINDS,
-                                      ORGANIZATION_ROLES, RESEARCHER_ROLES, DOCUMENTS, MESSAGE_TYPES, GAP, TITLE]})
+                                      ORGANIZATION_ROLES, RESEARCHER_ROLES, DOCUMENTS, MESSAGE_TYPES]})
 
 
 def normal(text):
@@ -425,12 +424,9 @@ def unit(quote, unit_quote, before, texts):
 def written_at(corpus, source, chunk_id, quote):
     """When the quote was written: the time of the message span that holds it, or else the record's."""
     row, chunk = corpus.records[source], corpus.chunks[chunk_id]
-    if "messages" in chunk:
-        held = [message["occurred_at"] for message in chunk["messages"]
-                if quote in normal(row["text"][message["start"]:message["end"]])]
-    else:
-        held = [row["occurred_at"] or row["updated_at"]]
-    return context.timestamp(held[0]) if held and held[0] else None
+    held = [message["occurred_at"] for message in chunk.get("messages", ())
+            if quote in normal(row["text"][message["start"]:message["end"]])] or [row["occurred_at"] or row["updated_at"]]
+    return context.timestamp(held[0]) if held[0] else None
 
 
 def written_on(corpus, source, chunk_id, quote):
@@ -448,9 +444,10 @@ def text(value, quote):
 
 
 def manager(value, quote):
+    """A name the quote starts as a word, in a quote that writes a role word anywhere. Which person the sentence gives the
+    role to is the model's reading, which the administrator confirms."""
     name = text(value, quote)
-    written = re.escape(name)
-    if not re.search(rf"(?:{ROLE.pattern}){GAP}{written}{TITLE}|(?<!\w){written}{TITLE}{GAP}(?:{ROLE.pattern})", quote.text):
+    if not re.search(rf"(?<!\w){re.escape(name)}", quote.text) or not ROLE.search(quote.text):
         raise Unstated
     return name
 

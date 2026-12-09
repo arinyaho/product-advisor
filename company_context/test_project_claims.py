@@ -1759,16 +1759,31 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
     ("담당자 홍가온(가온소프트)", "홍가온", "홍가온"),
     ("이번 달부터 홍가온 님이 PM을 맡습니다.", "홍가온", "홍가온"),
     ("홍가온 프로젝트 매니저가 착수 회의를 엽니다.", "홍가온", "홍가온"),
+    ("PM이 홍가온 님에서 이나래 님으로 바뀝니다.", "이나래", "이나래"),
+    ("PM 홍가온 → 이나래", "이나래", "이나래"),
+    ("홍가온 PM 대신 이나래가 맡습니다.", "이나래", "이나래"),
+    ("이번 사업의 PM은 홍가온입니다.", "홍가온", "홍가온"),
+    ("PM인 홍가온 매니저가 착수 회의를 엽니다.", "홍가온", "홍가온"),
+    ("PM 홍가온에게 보고 바랍니다.", "홍가온", "홍가온"),
+    ("홍가온 님이 이번 사업 PM을 맡습니다.", "홍가온", "홍가온"),
+    ("본 사업 PL: 홍가온", "홍가온", "홍가온"),
+    ("사업책임자 홍가온", "홍가온", "홍가온"),
+    ("총괄 책임자 홍가온", "홍가온", "홍가온"),
+    ("본 사업 PM: 홍가온, 나래랩 연구책임자 김가온", "김가온", "김가온"),
+    ("부PM 이나래", "이나래", None),
+    ("PMO 이나래", "이나래", None),
     ("본 사업 PM: 홍가온", "이나래", None),
-    ("본 사업 PM: 홍가온", "홍가", None),
+    ("본 사업 PM: 홍가온", "가온", None),
     ("3 김가온 나래랩 참여연구원 20", "김가온", None),
-    ("본 사업 PM: 홍가온, 나래랩 연구책임자 김가온", "김가온", None),
     ("홍가온 매니저가 회의록을 공유했습니다.", "홍가온", None),
     ("홍가온이 담당하는 업무를 정리했습니다.", "홍가온", None),
 ), ids=("PM before the name", "담당 before the name and a title after it", "담당자 before the name", "PM after the name",
-        "프로젝트 매니저 after the name", "a name the quote does not write", "part of the name", "a researcher row",
-        "a role that names another person", "a title, not a role", "a verb, not a role"))
-def test_a_manager_is_kept_only_when_the_quote_names_the_role_next_to_the_name(quote, name, stated):
+        "프로젝트 매니저 after the name", "a handover to the new PM", "a handover written with an arrow",
+        "the new PM in place of the old", "PM with 은", "PM with 인", "PM, then the name with 에게", "PM with 을",
+        "PL", "사업책임자", "총괄 책임자", "a role and another person, left to the model", "부PM", "PMO",
+        "a name the quote does not write", "a name starting inside another word", "a researcher row", "a title, not a role",
+        "a verb, not a role"))
+def test_a_manager_is_kept_when_the_quote_writes_the_name_and_a_role(quote, name, stated):
     assert kept("manager", name, quote) == stated
 
 
@@ -1805,3 +1820,20 @@ def test_a_later_message_of_one_thread_hands_the_manager_over(tmp_path, profile)
     project = about(root, models, profile, SHORT)
     assert project["manager"] == shown(thread, value="이나래", quote=HANDED)
     assert project["conflicts"] == [shown(thread, attribute="manager", value="홍가온", quote=f"{SHORT} PM: 홍가온")]
+
+
+def test_a_quote_no_message_span_holds_ranks_by_the_time_of_its_record(tmp_path, profile):
+    plan = DOCUMENT | {"text": f"{NAMED}\n{WRITTEN}\n{ASSIGNED}"}
+    stamps = ("2027-03-01T00:00:00+00:00", "2027-03-02T00:00:00+00:00")
+    first, second = f"[{stamps[0]}]\n{SHORT} PM 교체 안내\n\n", f"[{stamps[1]}]\n{HANDED}\n\n"
+    spans = [{"ts": ts, "author": "가온", "person_id": None, "url": f"{THREAD['url']}{ts}", "occurred_at": at, "updated_at": None,
+              "start": start, "end": start + len(text)}
+             for ts, at, start, text in (("1.0", stamps[0], 0, first), ("2.0", stamps[1], len(first), second))]
+    thread = THREAD | {"text": first + second, "occurred_at": stamps[0], "message_spans": spans, "chunking": "slack-messages-v1"}
+    across = f"{SHORT} PM 교체 안내\n\n[{stamps[1]}]\n{HANDED}"
+    models, _ = chat(stating(*JOINED_CLAIMS, (FORMAL, "document", {"kind": "agreement_plan", "date": "2026-06-01"}, WRITTEN),
+                             (FORMAL, "manager", "홍가온", ASSIGNED), (SHORT, "manager", "이나래", across)))
+    root, _ = build(tmp_path, "generation", [plan, thread], models, profile)
+    project = about(root, models, profile)
+    assert project["manager"] == shown(thread, value="이나래", quote=" ".join(across.split()))
+    assert project["conflicts"] == [shown(plan, attribute="manager", value="홍가온", quote=ASSIGNED)]
