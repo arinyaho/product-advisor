@@ -60,10 +60,13 @@ MESSAGE_TYPES = ("slack", "user_update")
 FENCE = re.compile(r"```[A-Za-z]*")
 MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has already folded ㈜ and （주） to (주).
 # A word that names the person who runs a 사업, anywhere in a quote: PM, PL or project manager in any case but not 부PM, PMO,
-# product liability (PL법, PL 보험) or a time or code such as PM 2시 and PM2.5, and the Korean titles but not a bare 매니저.
-ROLE = re.compile(r"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:PM|PL(?!\s?(?:법|보험))|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
+# a time or code such as PM 2시 and PM2.5, or PL meaning product liability: PL, (PL) or PL(제조물책임), then 법 or 보험 ending
+# the word (PL법, PL 보험, PL법에), and the Korean titles but not a bare 매니저.
+LIABILITY = r"\)?(?:\([^()]*\))?\s*(?:법|보험)(?:에서|에|으로|로)?(?:은|는|이|가|을|를|의|과|와|도)?(?![가-힣])"
+ROLE = re.compile(rf"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:PM|PL(?!{LIABILITY})|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
                   r"|담당자?|(?:사업|총괄)\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
-UNNAMED = ("미정", "공석", "tbd", "tba")  # Manager values that name nobody, compared in lower case.
+# A manager value names nobody when any of its words, without punctuation and brackets, is one of these in any case.
+UNNAMED = ("미정", "공석", "미지정", "미배정", "없음", "추후", "예정", "TBD", "TBA", "TBC", "N/A")
 NAMED_KIND = re.compile(r"(?P<change_approval>변경\s*(?:승인|협약))|(?P<agreement_plan>협약|계획서)|(?P<proposal>제안서|신청서)")
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 PROJECT = "project"  # LightRAG stores entity types in lower case.
@@ -134,6 +137,7 @@ ENDPOINT_FAILED = object()
 UNASKED = object()
 SOURCE_FAILURES = {context.ReplyCutOff: "claim_reply_cut_off", context.ReplyRefused: "claim_reply_refused",
                    context.RequestRejected: "claim_request_rejected"}
+SOURCE_CAUSES = {code: cause.__name__ for cause, code in SOURCE_FAILURES.items()}  # As a call's receipt names its failure.
 # The code a batch reports when every call it sent failed alike, which points at the endpoint rather than the sources.
 ENDPOINT_FAILURES = {"claim_request_rejected": "local_model_http_error"}
 NAMED_FAILURES = 2
@@ -229,9 +233,10 @@ def save(store, read, failed, requested):
         journal(store).unlink(missing_ok=True)
 
 
-async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build) -> tuple[Claims, dict]:
+async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build) -> tuple[Claims, dict, dict | None]:
     """Reads the claims of the sources not yet read under this stage. `build` is the caller's id for the build, the same in
-    each of its batches, so a source that failed in itself is not asked again in that build and counts one failed read."""
+    each of its batches, so a source that failed in itself is not asked again in that build and counts one failed read.
+    Returns the claims, the reply's counts, and, when `claims_error` is set, what the failure log records of it."""
     current = stage()
     named = await project_names(corpus, rag, nodes)
     basis = {source: {"documents": [corpus.document_ids[source]], "names": names} for source, names in named.items()}
@@ -347,16 +352,21 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             finish(source)
 
     await asyncio.gather(*(answer(source, number) for source in chosen for number in range(len(asks[source]))))
-    error = None
+    error, logged = None, None
     # A source that failed in itself in an earlier build is judged on its own, so two such sources, the only ones left
     # unread once the others are read, still count their reads; the sources with no such failure tell an endpoint apart.
     fresh = {source: code for source, code in in_source.items() if not failures.get(source, {}).get("failed_reads")}
+    if not replied and len(fresh) > 1 and len(set(fresh.values())) == 1:
+        # Every call failed alike over several fresh sources, as a misconfigured endpoint fails them, so no source that
+        # failed so is recorded, also when another call stopped the batch at the endpoint.
+        code = next(iter(fresh.values()))
+        judged = {source for source, value in in_source.items() if value == code}
+        failed = {source: value for source, value in failed.items() if source not in judged}
+        error = ENDPOINT_FAILURES.get(code, "local_extraction_failed")
+        logged = {"judged_code": code, "judged_sources": len(judged),
+                  **models.source_failure_details.get(SOURCE_CAUSES[code], {})}
     if stopped:
-        error = models.failure_code or "local_extraction_failed"
-    elif not replied and len(fresh) > 1 and len(set(fresh.values())) == 1:
-        # Every call failed alike over several fresh sources, as a misconfigured endpoint fails them, so none is recorded.
-        error = ENDPOINT_FAILURES.get(next(iter(fresh.values())), "local_extraction_failed")
-        failed = {source: value for source, value in failed.items() if source not in fresh}
+        error, logged = models.failure_code or "local_extraction_failed", (logged or {}) | (models.failure_detail or {})
     save(store, read, failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
     entries |= read
     failing = failures | failed
@@ -364,7 +374,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             "failures": {source: failing[source] for source in named if source in failing and source not in read}}, {
         "claims_dropped": dropped,
         "claims_remaining": sum(waiting(source, failing) for source in named),
-        "claims_error": error}
+        "claims_error": error}, {"claims_error": error, **logged} if error else None
 
 
 def windows(corpus, chunk_ids):
@@ -489,11 +499,19 @@ def text(value, quote):
     return value
 
 
+def bare(word):
+    return re.sub(r"\W", "", word).casefold()
+
+
+def unnamed(name):
+    return not {bare(word) for word in re.split(r"[\s()\[\]{}<>]+", name)}.isdisjoint(map(bare, UNNAMED))
+
+
 def manager(value, quote):
     """Which person the sentence gives the role to is the model's reading, which the administrator confirms."""
     name = text(value, quote)
     if (not re.search(rf"(?<!\w){re.escape(name)}", keywords.SLACK_MENTION.sub(" ", quote.text)) or not ROLE.search(quote.text)
-            or ROLE.fullmatch(name) or not re.search(r"[A-Za-z가-힣]", name) or name.casefold() in UNNAMED):
+            or ROLE.fullmatch(name) or not re.search(r"[A-Za-z가-힣]", name) or unnamed(name)):
         raise Unstated
     return name
 

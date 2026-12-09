@@ -39,6 +39,7 @@ def chat(reply, entities=PROJECTS):
 
     class Models(SyntheticModels):
         failure_code = failure_detail = None
+        source_failure_details = {}
 
         def __init__(self, *args, **kwargs):
             self.calls = 0
@@ -708,11 +709,15 @@ def test_a_batch_whose_unread_sources_failed_in_themselves_reports_no_claims_err
     assert (sorted(asked), built["claims_remaining"], built["claims_error"]) == (["document", "thread"], 0, None)
 
 
+def rejected():
+    return httpx.Response(400, json={"error": {"message": "unsupported parameter", "type": "invalid_request_error"}})
+
+
 @pytest.mark.parametrize("parallelism", (1, 2))
-def test_a_build_whose_every_claim_call_is_rejected_names_no_source_and_reports_the_endpoint(
+def test_a_build_whose_every_claim_call_is_rejected_names_no_source_and_reports_the_endpoint_and_a_rejected_call(
         tmp_path, monkeypatch, capsys, parallelism):
     def claim(prompt, system):
-        return httpx.Response(400, json={"error": {"message": "unsupported parameter"}})
+        return rejected()
 
     run = served(tmp_path, monkeypatch, capsys, claim, parallelism=parallelism)
     previous = {}
@@ -722,6 +727,72 @@ def test_a_build_whose_every_claim_call_is_rejected_names_no_source_and_reports_
         previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
         reply = json.loads(run("projects", f"generation-{number}", {}))
         assert (built["claims_error"], reply["failed_sources"], reply["pending_sources"]) == ("local_model_http_error", [], 2)
+    logged = [json.loads(line) for line in (tmp_path / "generations" / graph.FAILURE_LOG).read_text().splitlines()
+              if line.startswith("{")]
+    assert logged == [{"claims_error": "local_model_http_error", "judged_code": "claim_request_rejected", "judged_sources": 2,
+                       "endpoint": "/chat/completions", "model": SETTINGS["chat_model"], "http_status": 400,
+                       "error_type": "HTTPStatusError", "failure_metadata": {"provider_error_type": "invalid_request_error"}}] * 2
+
+
+def test_each_batch_of_a_build_whose_every_claim_call_is_rejected_reports_the_endpoint_and_leaves_its_sources_waiting(
+        tmp_path, monkeypatch, capsys):
+    def claim(prompt, system):
+        return rejected()
+
+    run = served(tmp_path, monkeypatch, capsys, claim, parallelism=2)
+    batch, previous, seen = {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]}, {}, []
+    for number in (1, 2, 3):
+        built = json.loads(run("build-batch", f"generation-{number}", batch | previous))
+        previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
+        seen.append((built["claims_remaining"], built["claims_error"]))
+    assert seen == [(2, "local_model_http_error")] * 3
+
+
+@pytest.mark.parametrize("parallelism", (1, 3))
+def test_an_endpoint_that_rejects_every_call_names_no_source_when_another_call_fails_at_the_endpoint(
+        tmp_path, monkeypatch, capsys, parallelism):
+    other = other_document(f"{SHORT} 착수 보고서를 올립니다.")
+    asked = []
+
+    async def claim(prompt, system):
+        asked.append(next(row["title"] for row in (other, DOCUMENT, THREAD) if row["text"] in prompt))
+        if other["text"] in prompt:
+            await until(lambda: DOCUMENT["title"] in asked and THREAD["title"] in asked)
+            return unavailable()
+        return rejected()
+
+    run = served(tmp_path, monkeypatch, capsys, claim, parallelism=parallelism)
+    batch, previous, outcomes = {"revision": "a" * 64, "records": [DOCUMENT, THREAD, other]}, {"build": "build-1"}, []
+    for number in (1, 2, 3):
+        asked.clear()
+        built = json.loads(run("build-batch", f"generation-{number}", batch | previous))
+        previous = after(tmp_path, number)
+        outcomes.append((built["claims_error"], json.loads(run("projects", f"generation-{number}", {}))["failed_sources"]))
+    assert sorted(asked) == sorted(row["title"] for row in (DOCUMENT, THREAD, other))
+    assert outcomes == [("local_model_http_error", [])] * 3
+
+
+def test_a_batch_judged_the_endpoints_failure_records_no_failure_of_its_code_for_a_source_that_failed_before(
+        tmp_path, monkeypatch, capsys):
+    first, second = (other_document(f"{SHORT} 보고-{number}을 올립니다.", f"Other_File-{number}") for number in (1, 2))
+    down = []
+
+    def claim(prompt, system):
+        if down:
+            return rejected()
+        return answered("", "content_filter") if DOCUMENT["text"] in prompt else answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    built = json.loads(run("build-batch", "generation-1", {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]}))
+    assert built["claims_error"] is None
+    down.append(True)
+    built = json.loads(run("build-batch", "generation-2",
+                           {"revision": "b" * 64, "records": [DOCUMENT, THREAD, first, second]} | after(tmp_path, 1)))
+    store = json.loads((tmp_path / "generations" / graph.CLAIM_STORE).read_text())
+    assert (built["claims_error"], json.loads(run("projects", "generation-2", {}))["failed_sources"]) == (
+        "local_model_http_error", [])
+    assert (store["failures"][DOCUMENT["source_id"]]["error"], store["failures"][DOCUMENT["source_id"]]["failed_reads"]) == (
+        "claim_reply_refused", 1)
 
 
 def test_sources_that_fail_alike_while_another_is_read_each_count_a_failed_read(tmp_path, monkeypatch, capsys):
@@ -1098,8 +1169,7 @@ def test_two_projects_whose_claims_state_the_same_formal_name_are_one_project(tm
     assert [project["names"] for project in listed(root, models, profile)["projects"]] == [sorted([FORMAL, SHORT])]
 
 
-def other_document(text):
-    identity = "Other_File-34"
+def other_document(text, identity="Other_File-34"):
     return DOCUMENT | {"source_id": f"drive:{identity}", "url": f"https://drive.google.com/file/d/{identity}/view",
                        "title": "다른 문서", "text": text, "updated_at": "2026-12-01T00:00:00+00:00",
                        "provider_scope": {**DOCUMENT["provider_scope"], "resource_id": identity}}
@@ -2076,6 +2146,25 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
     ("PL 보험 갱신은 홍가온 님이 챙깁니다.", "홍가온", None),
     ("PL은 홍가온 매니저입니다.", "홍가온", "홍가온"),
     ("PL이 홍가온 님으로 바뀌었습니다.", "홍가온", "홍가온"),
+    ("PM: 미정 (인수인계 중)", "미정 (인수인계 중)", None),
+    ("담당자: 미정(채용 중)", "미정(채용 중)", None),
+    ("사업책임자: 현재 공석", "현재 공석", None),
+    ("본 사업 PM: 선임 예정", "선임 예정", None),
+    ("총괄 책임자: 해당 없음", "해당 없음", None),
+    ("본 사업 PM: 미지정", "미지정", None),
+    ("본 사업 PM: 미배정", "미배정", None),
+    ("본 사업 PM: 추후 공지", "추후 공지", None),
+    ("담당자: N/A", "N/A", None),
+    ("담당자: TBC", "TBC", None),
+    ("(PL)보험 갱신은 홍가온 님이 챙깁니다.", "홍가온", None),
+    ("PL(제조물책임)법 검토는 홍가온 님이 합니다.", "홍가온", None),
+    ("제조물책임(PL)법 교육은 홍가온 님이 맡습니다.", "홍가온", None),
+    ("PL법에 따른 검토는 홍가온 님이 합니다.", "홍가온", None),
+    ("PL  법 검토는 홍가온 님이 합니다.", "홍가온", None),
+    ("PL 법무팀 홍가온", "홍가온", "홍가온"),
+    ("PL 보험개발팀 홍가온 책임", "홍가온", "홍가온"),
+    ("본 사업 PL 법정훈", "법정훈", "법정훈"),
+    ("PL 관련 소송 대응은 홍가온 님이 합니다.", "홍가온", "홍가온"),
 ), ids=("PM before the name", "담당 before the name and a title after it", "담당자 before the name", "PM after the name",
         "프로젝트 매니저 after the name", "a handover to the new PM", "a handover written with an arrow",
         "the new PM in place of the old", "PM with 은", "PM with 인", "PM, then the name with 에게", "PM with 을",
@@ -2085,7 +2174,10 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
         "총괄책임자 with 로서", "프로젝트 매니저 before the copula", "PM in lower case", "project manager",
         "담당 as a verb, left to the model", "a title, not a role", "부 PM", "PM before a time", "PM after a digit",
         "PM before a digit", "a role word as the value", "담당자 as the value", "a value with no letter", "a raw Slack mention",
-        "a Slack user id", "미정", "공석", "TBD", "tba in lower case", "PL법", "PL보험", "PL 보험", "PL with 은", "PL with 이"))
+        "a Slack user id", "미정", "공석", "TBD", "tba in lower case", "PL법", "PL보험", "PL 보험", "PL with 은", "PL with 이",
+        "미정 with a note", "미정 with a note in brackets", "현재 공석", "선임 예정", "해당 없음", "미지정", "미배정", "추후 공지",
+        "N/A", "TBC", "(PL)보험", "PL(제조물책임)법", "제조물책임(PL)법", "PL법 with 에", "PL and 법 two spaces apart",
+        "PL before 법무팀", "PL before 보험개발팀", "PL before a name starting with 법", "PL before 관련"))
 def test_a_manager_is_kept_when_the_quote_writes_the_name_and_a_role(quote, name, stated):
     assert kept("manager", name, quote) == stated
 

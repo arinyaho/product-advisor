@@ -686,7 +686,7 @@ class Models:
                     return recovered, None
             cause = RequestRejected if receipt.get("http_status") in (400, 413, 422) else type(error)
             if source_call and cause in (ReplyCutOff, ReplyRefused, RequestRejected):
-                receipt["source_failure"] = True
+                receipt["source_failure"] = cause.__name__
                 raise cause(failure) from None
             self.failed = True
             raise (ReplyCutOff if cause is ReplyCutOff else RuntimeError)(failure) from None
