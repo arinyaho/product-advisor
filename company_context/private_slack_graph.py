@@ -479,9 +479,10 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         # A batch whose records are all unchanged inserts no source, so context.build wrote no progress.
         progress = private_textbooks.read(written, {"completed_sources": len(corpus.records), "total_sources": len(corpus.records)})
 
-        def report():
+        def report(rechecked):
             # models.calls counts a call when it starts; less the calls in flight, it rises as each call is answered.
-            private_textbooks.write(written, progress | {"model_calls": models.calls - len(models.active_calls)})
+            private_textbooks.write(written, progress | {"model_calls": models.calls - len(models.active_calls),
+                                                         "rechecked_sources": rechecked})
 
         claimed, counts, failure = await project_claims.extract(corpus, rag, models, nodes, store, requested, parallelism,
                                                                 report, build_id)

@@ -4,6 +4,7 @@ from contextlib import contextmanager, suppress
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import fcntl
+import inspect
 import json
 import os
 from pathlib import Path
@@ -36,16 +37,16 @@ END = re.compile(r"\.?\s*[~∼-]\s*(?:([0-9]{1,2})\s*[./]\s*([0-9]{1,2})(?![0-9]
 # A month and day: 6월 30일, 6/30, or 6.30 before 까지, as in 6.30까지 and 6. 30.(화)까지, since 6.30 alone is as often a number.
 YEARLESS = re.compile(r"(?<![0-9/])([0-9]{1,2})\s*(?:월\s*([0-9]{1,2})\s*일|/\s*([0-9]{1,2})(?![0-9/]))"
                       r"|(?<![0-9/.])([0-9]{1,2})\s*\.\s*([0-9]{1,2})\s*\.?(?=\s*(?:\([^()]*\)\s*)?까지)")
-# A month's end, as 6월말 or 2026년 6월 말, which states the month's last day; 6월 말씀드린 states none.
-MONTH_END = re.compile(r"(?<![0-9])(?:((?:19|20)[0-9]{2})\s*(?:년|[./-])\s*)?([0-9]{1,2})\s*월\s*말(?!씀)")
+# A month's end, as 6월말 or 2026년 6월 말, which states the month's last day; 6월 말씀드린 and 12월 말고 1월에 state none.
+MONTH_END = re.compile(r"(?<![0-9])(?:((?:19|20)[0-9]{2})\s*(?:년|[./-])\s*)?([0-9]{1,2})\s*월\s*말(?!씀|고|곤)")
 # The 연차 a quote states: N차년도, N차연도 or N년차, or a calendar year with its 연차 in parentheses, as 2027(2차), 2026년도(1차)
 # or 1차(2026).
 ORDINAL = re.compile(r"(?<![0-9])([0-9]{1,2})\s*(?:차\s*[연년]도|년차|년\s+차" + WORD_END + r")"
                      r"|(?<![0-9])[0-9]{4}\s*(?:년도?)?\s*\(\s*([0-9]{1,2})\s*차"
                      r"|(?<![0-9])([0-9]{1,2})\s*차\s*\(\s*[0-9]{4}\s*(?:년도?)?\s*\)")
-# A quote about one year: one that states a 연차, or 당해연도 or 연차, but not 연차별 협약, 연차평가 or 연차보고서, which recur
-# each year of a whole period.
-ANNUAL = re.compile(ORDINAL.pattern + r"|당해\s*[연년]도|연차(?!\s*(?:별|평가|보고))")
+# A quote about one year: one that states a 연차, or 당해연도 or 연차, but not 연차별 협약, 연차평가, 연차보고서, 연차점검 or
+# 연차 실적, which recur each year of a whole period.
+ANNUAL = re.compile(ORDINAL.pattern + r"|당해\s*[연년]도|연차(?!\s*(?:별|평가|보고|점검|실적))")
 NUMERAL = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
 NUMBER = re.compile(rf"(?<![0-9.]){NUMERAL}(?![0-9])")
 # The space between a number or unit and a unit written as a word of its own, as in 1,500,000 천원 or 1.5억 원으로, which the
@@ -180,9 +181,10 @@ CODE = context.digest(Path(__file__).read_text(encoding="utf-8"))
 
 
 def read_stage(config):
-    """What a claim call's reply depends on; a change reads every source again."""
-    return context.digest({"prompt": PROMPT, "window": WINDOW_CHARACTERS, "names": MAX_NAMES,
-                           "chunk": context.CHUNK_CHARACTERS, "model": context.chat_identity(config)})
+    """What a claim call's reply depends on, the code that writes the request included; a change reads every source again."""
+    return context.digest({"prompt": PROMPT, "request": [inspect.getsource(part) for part in (request, windows, rendered)],
+                           "window": WINDOW_CHARACTERS, "names": MAX_NAMES, "chunk": context.CHUNK_CHARACTERS,
+                           "model": context.chat_identity(config)})
 
 
 def stage(config):
@@ -300,7 +302,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     def waiting(source, failing):
         return entries.get(source, {}).get("read") != reading and failing.get(source, {}).get("build") != build
 
-    dropped = 0
+    dropped = rechecked = 0
 
     def check(entry, source):
         nonlocal dropped
@@ -308,9 +310,21 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         dropped += rows_dropped
         return entry | {"stage": current} | found
 
-    # Not journaled: the stage's last save stores them, and a batch stopped before it checks them again at no model cost.
-    read = {source: check(entry, source) for source, entry in entries.items()
-            if entry.get("read") == reading and entry["stage"] != current}
+    def try_write(write, *args):
+        try:
+            write(*args)
+        except OSError as error:  # Failing the batch would discard its entity extraction; the stage's last save stores its reads.
+            print(f"The claim stage goes on without a write: {error}", file=sys.stderr)
+
+    # Each entry checked again is journaled and counted as a finished read is, so a stopped batch keeps it and a caller sees
+    # the stage move while it sends no call.
+    read = {}
+    for source, entry in entries.items():
+        if entry.get("read") == reading and entry["stage"] != current:
+            read[source] = check(entry, source)
+            try_write(record, store, {source: read[source]}, {})
+            rechecked += 1
+            try_write(report, rechecked)
 
     chosen, chunks = [], 0
     # Untried sources first, then the longest-failed, so one that keeps failing neither starves the others nor jumps the queue.
@@ -329,11 +343,9 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         async with limit:
             if models.failed:
                 return UNASKED
-            text = "\n\n".join(f"[chunk {number}]\n{rendered(corpus, corpus.chunks[chunk_ids[number - 1]]['text'])}"
-                                 for number in window)
+            text, system_prompt = request(corpus, chunk_ids, named[source], window)
             try:
-                reply = await models.extract(text, system_prompt=PROMPT + " " + json.dumps(named[source], ensure_ascii=False),
-                                             source_call=True)
+                reply = await models.extract(text, system_prompt=system_prompt, source_call=True)
             except tuple(SOURCE_FAILURES) as error:
                 return SOURCE_FAILURES[type(error)]
             except context.CallRefused:
@@ -341,7 +353,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             except Exception:
                 return ENDPOINT_FAILED
             finally:
-                try_write(report)
+                try_write(report, rechecked)
         if not isinstance(reply, TruncatedResponse):
             replied = True
             return [reply]
@@ -367,12 +379,6 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         return {"read": reading, **basis[source], "failed_at": datetime.now(timezone.utc).isoformat(),
                 "error": error or held["error"], "failed_reads": held["failed_reads"] + (error is not None),
                 "build": build if error else held["build"]}
-
-    def try_write(write, *args):
-        try:
-            write(*args)
-        except OSError as error:  # Failing the batch would discard its entity extraction; the stage's last save stores its reads.
-            print(f"The claim stage goes on without a write: {error}", file=sys.stderr)
 
     def finish(source):
         answered = [replies[source][number] for number in range(len(asks[source]))]
@@ -423,6 +429,13 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         "claims_dropped": dropped,
         "claims_remaining": sum(waiting(source, failing) for source in named),
         "claims_error": error}, {"claims_error": error, **logged} if error else None
+
+
+def request(corpus, chunk_ids, names, window):
+    """A claim call's user message and system prompt."""
+    text = "\n\n".join(f"[chunk {number}]\n{rendered(corpus, corpus.chunks[chunk_ids[number - 1]]['text'])}"
+                       for number in window)
+    return text, PROMPT + " " + json.dumps(names, ensure_ascii=False)
 
 
 def windows(corpus, chunk_ids):

@@ -293,6 +293,41 @@ def test_a_change_to_the_checks_alone_checks_the_stored_replies_again_with_no_mo
     assert about(second, models, profile)["period"] == shown(DOCUMENT, **WHOLE, quote=PERIOD)
 
 
+def test_a_check_only_batch_journals_each_source_it_checks_again_and_counts_it_in_progress(tmp_path, monkeypatch, capsys):
+    asked, seen, store = [], [], tmp_path / "generations" / graph.CLAIM_STORE
+    progress = tmp_path / "generations" / "generation-2" / "index" / "progress.json"
+
+    def claim(prompt, system):
+        asked.append(prompt)
+        return answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch = {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]}
+    run("build-batch", "generation-1", batch)
+    earlier = {source: entry["stage"] for source, entry in claims.load(store)["entries"].items()}
+    asked.clear()
+    monkeypatch.setattr(claims, "CODE", "0" * 64)  # What an edit to a check gives.
+    checks = claims.claims_of
+
+    def stopping(corpus, source, names, replies):
+        if seen:  # A stopped batch removes its candidate, so the progress is read before it stops.
+            seen.append(json.loads(progress.read_text()).get("rechecked_sources"))
+            raise Stopped
+        seen.append(source)
+        return checks(corpus, source, names, replies)
+
+    monkeypatch.setattr(claims, "claims_of", stopping)
+    with pytest.raises(Stopped):
+        run("build-batch", "generation-2", batch)
+    first, counted = seen
+    held = claims.load(store)["entries"]
+    assert {source for source, entry in held.items() if entry["stage"] != earlier[source]} == {first}
+    assert counted == 1
+    monkeypatch.setattr(claims, "claims_of", checks)
+    reply = json.loads(run("build-batch", "generation-3", batch))
+    assert (reply["claims_remaining"], asked) == (0, [])
+
+
 def test_another_chat_model_reads_every_source_again(tmp_path, profile):
     models, sent = chat(JOINED)
     first, _ = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
@@ -1033,8 +1068,9 @@ def test_a_batch_of_unchanged_records_writes_progress_with_the_generations_sourc
     run("build-batch", "generation-1", batch)
     monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
     run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")})
-    assert seen == [(0, None), (0, {"completed_sources": 2, "total_sources": 2, "model_calls": 1})]
-    assert json.loads((index / "progress.json").read_text()) == {"completed_sources": 2, "total_sources": 2, "model_calls": 2}
+    assert seen == [(0, None), (0, {"completed_sources": 2, "total_sources": 2, "model_calls": 1, "rechecked_sources": 0})]
+    assert json.loads((index / "progress.json").read_text()) == {
+        "completed_sources": 2, "total_sources": 2, "model_calls": 2, "rechecked_sources": 0}
 
 
 class Stopped(BaseException):
@@ -1197,7 +1233,7 @@ def test_storing_each_finished_source_writes_about_its_entry_not_the_whole_store
     before = written()
     asyncio.run(claims.extract(corpus, SimpleNamespace(full_entities=SimpleNamespace(get_by_ids=get_by_ids)), Models(),
                                [{"id": "P", "entity_type": claims.PROJECT}], store, set(names) | set(json.loads(store.read_text())["entries"]),
-                               8, lambda: None, "a" * 64))
+                               8, lambda *_: None, "a" * 64))
     entry = len(json.dumps(claims.load(store)["entries"][names[0]], ensure_ascii=False).encode())
     assert written() - before <= store.stat().st_size + len(names) * 2 * entry
 
@@ -1865,6 +1901,23 @@ def test_an_edit_to_a_check_function_changes_the_claim_stage(tmp_path):
     assert module.stage(SyntheticModels.config) != stage()
 
 
+@pytest.mark.parametrize(("written", "edited"), (
+    ('f"[chunk {number}]\\n', 'f"[part {number}]\\n'),
+    ('"\\n\\n".join(f"[chunk', '"\\n".join(f"[chunk'),
+    ('PROMPT + " " + json.dumps(', 'PROMPT + "\\n" + json.dumps('),
+    ("if window and size + length > WINDOW_CHARACTERS:", "if window and size + length >= WINDOW_CHARACTERS:"),
+), ids=("the chunk label", "the join of chunks", "the system prompt", "the window packing"))
+def test_an_edit_to_what_a_claim_call_sends_changes_the_read_digest(tmp_path, written, edited):
+    source = Path(claims.__file__).read_text(encoding="utf-8")
+    assert source.count(written) == 1
+    changed = tmp_path / "edited_request.py"
+    changed.write_text(source.replace(written, edited), encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("edited_request", changed)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.read_stage(SyntheticModels.config) != claims.read_stage(SyntheticModels.config)
+
+
 OUTPUT_LIMIT = 8192
 ENCODING = tiktoken.get_encoding("o200k_base")
 
@@ -1985,6 +2038,21 @@ def test_a_row_takes_the_unit_a_header_in_another_chunk_of_its_window_states(tmp
     assert [row["amount"] for row in about(root, models, profile)["org_budgets"]] == amounts
 
 
+def test_a_half_of_a_split_window_takes_the_unit_a_header_in_the_other_half_states(tmp_path, profile):
+    replies, sizes = stating(FUNDED, (FORMAL, "org_budget", {"name": "가온소프트", "amount": 900_000_000}, GAON_ROW,
+                                        THOUSANDS)), []
+
+    def reply(window, system_prompt):
+        sizes.append(window.count("[chunk "))
+        full = replies(window, system_prompt)
+        return TruncatedResponse(full.partition("\n")[0]) if sizes[-1] == 2 else full
+
+    models = chat(reply)[0]
+    root, _ = build(tmp_path, "generation", [crossing()], models, profile)
+    assert sizes == [2, 1, 1]
+    assert [row["amount"] for row in about(root, models, profile)["org_budgets"]] == [900_000_000]
+
+
 @pytest.mark.parametrize(("quote", "year", "amount"), (
     ("구분 1차년도 2차년도 3차년도 합계 연구개발비 500,000 600,000 700,000 1,800,000", 1, 700_000_000),
     ("구분 1차년도 2차년도 3차년도 합계 연구개발비 500,000 600,000 700,000 1,800,000", 1, 500_000_000),
@@ -2047,6 +2115,8 @@ def test_a_rate_written_as_a_fraction_is_kept_as_its_percentage(claimed):
     "연구개발기간: 2026.04.01 ~ 2028.12.31 (연차평가는 매년 11월)",
     "연구개발기간: 2026.04.01 ~ 2028.12.31, 연차 평가 후 계속 지원",
     "연구개발기간: 2026.04.01 ~ 2028.12.31 (연차보고서 매년 제출)",
+    "연구개발기간: 2026.04.01 ~ 2028.12.31 (연차점검 결과에 따라 조정)",
+    "연구개발기간: 2026.04.01 ~ 2028.12.31, 연차 실적 점검 후 계속 지원",
 ))
 def test_a_total_period_is_kept_beside_a_years_after_any_total_period_phrase_or_beside_연차별_연차평가_or_연차보고(quote):
     assert kept("total_period", WHOLE, quote) == WHOLE
@@ -2084,9 +2154,12 @@ def test_a_decimal_amount_is_no_year_and_month_before_1900(quote, value, stated)
     ("slack", "중간보고서는 6월말까지 제출해 주세요.", "2027-06-29", None),
     ("slack", "중간보고서는 6월 말씀드린 대로 제출해 주세요.", "2027-06-30", None),
     ("slack", "중간보고서 점수는 6.30 이상이어야 합니다.", "2027-06-30", None),
+    ("slack", "중간보고서는 12월 말고 1월에 제출해 주세요.", "2026-12-31", None),
+    ("docs", "중간보고서는 6.30까지 제출한다.", "2027-06-30", None),
 ), ids=("a month and day after a period", "with spaces and a weekday", "a month's end", "February's end",
         "a month's end with its year", "a leap February's end with its year", "a document's month end needs its year",
-        "a day before the month's end", "말씀 is no end", "a decimal without 까지"))
+        "a day before the month's end", "말씀 is no end", "a decimal without 까지", "말고 is no end",
+        "a document's month and day needs its year"))
 def test_a_deadline_written_as_a_dotted_month_and_day_or_a_months_end_is_read(source_type, quote, claimed, date):
     corpus = SimpleNamespace(people={}, chunks={"chunk": {"text": f"{FORMAL} {quote}"}}, records={
         "source": {"source_type": source_type, "occurred_at": "2026-07-10T09:00:00+09:00", "updated_at": None}})
