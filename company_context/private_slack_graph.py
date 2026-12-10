@@ -46,8 +46,11 @@ MAX_JOINED, MAX_JOINED_NAMES, MAX_NAME_CHARACTERS = 1000, 100, 1000
 
 
 def failure_detail(receipt):
-    return {field: receipt[field] for field in ("endpoint", "model", "http_status", "error_type", "failure_metadata")
-            if field in receipt}
+    role = "chat" if receipt.get("endpoint") == "/chat/completions" else "embedding"
+    if "embedding_backup_failure" in receipt:
+        receipt, role = receipt["embedding_backup_failure"], "embedding_backup"
+    return {"model_role": role, "key_source": "saved" if receipt.get("key_sent") else "none", **{field: receipt[field] for field in (
+        "endpoint", "model", "http_status", "error_type", "failure_metadata") if field in receipt}}
 
 
 class FailureDiagnostics:
@@ -68,8 +71,8 @@ class FailureDiagnostics:
         if (receipt["status"] in ("completed", "chat_retry_cost_reserved") or receipt.get("source_failure")
                 or receipt.get("embedding_backup") == "completed" or self.failure_code):
             return
-        status, error = receipt.get("http_status"), receipt.get("error_type")
         self.failure_detail = failure_detail(receipt)
+        status, error = self.failure_detail.get("http_status"), self.failure_detail.get("error_type")
         if error in ("ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout"):
             self.failure_code = "local_model_timeout"
         elif status == 429:
@@ -144,9 +147,7 @@ class BuildFailure(RuntimeError):
         self.result = {"error": code}
         self.detail = dict(detail or {})
         self.frames = frames
-        status = self.detail.get("http_status")
-        if type(status) is int and status >= 400:
-            self.result["http_status"] = status
+        self.result.update(context.refusal(self.detail))
         try:
             progress = json.loads((index / "progress.json").read_text())
             processed, total = progress["completed_sources"], progress["total_sources"]

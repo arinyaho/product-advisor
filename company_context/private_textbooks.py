@@ -279,7 +279,7 @@ class TextbookModels(context.Models):
                 payload["reasoning"] = {"enabled": False}
         return await super().request(kind, endpoint, payload, **options)
 
-    async def recover_embedding(self, error, endpoint, payload):
+    async def recover_embedding(self, error, endpoint, payload, receipt):
         retryable_status = (isinstance(error, httpx.HTTPStatusError)
                             and (error.response.status_code in (408, 429) or error.response.status_code >= 500))
         retryable_transport = isinstance(error, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
@@ -289,12 +289,21 @@ class TextbookModels(context.Models):
                 request = {key: value for key, value in payload.items() if key != "provider"}
                 return await self.embedding_backup.request("embedding", endpoint, request)
             except (RuntimeError, ValueError, OSError):
+                failed = getattr(self.embedding_backup, "last_receipt", {})
+                if failed.get("status", "completed") != "completed":
+                    receipt["embedding_backup_failure"] = failed
                 return None
         return None
 
 
 class ConnectionKeyRequired(ValueError):
     pass
+
+
+class ConnectionRefused(RuntimeError):
+    def __init__(self, status, key_source):
+        super().__init__("The model endpoint refused the connection test")
+        self.http_status, self.key_source = status, key_source
 
 
 async def test_connection(root, request):
@@ -325,14 +334,20 @@ async def test_connection(root, request):
         config["external_provider"] = "openrouter"
 
     models = TextbookModels({**config, kind + "_key": key.strip()}, max_calls=1)
-    if kind == "chat":
-        await asyncio.wait_for(models.request("chat", "/chat/completions", {
-            "model": model,
-            "messages": [{"role": "user", "content": "Reply with exactly the word ready."}],
-            "max_tokens": 256,
-        }), timeout=45)
-        return {"ok": True, "role": role}
-    result = await asyncio.wait_for(models.embed(["Product Advisor connection test."]), timeout=45)
+    try:
+        if kind == "chat":
+            await asyncio.wait_for(models.request("chat", "/chat/completions", {
+                "model": model,
+                "messages": [{"role": "user", "content": "Reply with exactly the word ready."}],
+                "max_tokens": 256,
+            }), timeout=45)
+            return {"ok": True, "role": role}
+        result = await asyncio.wait_for(models.embed(["Product Advisor connection test."]), timeout=45)
+    except RuntimeError:
+        status = getattr(models, "last_receipt", {}).get("http_status")
+        if type(status) is int and 400 <= status <= 599:
+            raise ConnectionRefused(status, "none" if not key.strip() else "entered" if "key" in request else "saved") from None
+        raise
     return {"ok": True, "role": role, "dimensions": int(result.shape[1])}
 
 
@@ -869,6 +884,7 @@ if __name__ == '__main__':
         sys.exit(130)
     except Exception as error:
         command = next((value for value in sys.argv[1:] if value in COMMANDS), "")
+        reply = {}
         if isinstance(error, BlockingIOError):
             code = 'busy'
         elif isinstance(error, FileExistsError):
@@ -888,6 +904,8 @@ if __name__ == '__main__':
                 code = "connection_timeout"
             else:
                 code = "connection_failed"
+                if isinstance(error, ConnectionRefused):
+                    reply.update(http_status=error.http_status, key_source=error.key_source)
         elif command in ('build', 'search') and isinstance(error, ValueError):
             code = ('invalid_query' if isinstance(error, context.InvalidQuery)
                     else 'rebuild_required' if isinstance(error, RebuildRequired)
@@ -897,5 +915,5 @@ if __name__ == '__main__':
             code = 'model_or_index_failed'
         else:
             code = 'operation_failed'
-        print(json.dumps({'error': code}))
+        print(json.dumps({'error': code, **reply}))
         sys.exit(1)

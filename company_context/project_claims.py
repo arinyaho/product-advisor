@@ -436,8 +436,11 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         error = ENDPOINT_FAILURES.get(code, "local_extraction_failed")
         logged = {"judged_code": code, "judged_sources": len(judged),
                   **models.source_failure_details.get(SOURCE_CAUSES[code], {})}
+    refused = {}
     if stopped:
-        error, logged = models.failure_code or "local_extraction_failed", (logged or {}) | (models.failure_detail or {})
+        detail = models.failure_detail or {}
+        error, logged = models.failure_code or "local_extraction_failed", (logged or {}) | detail
+        refused = {"claims_" + field: value for field, value in context.refusal(detail).items()}
     save(store, read, failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
     entries |= read
     failing = failures | failed
@@ -447,7 +450,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             "failures": {source: failing[source] for source in named if source in failing and source not in read}}, {
         "claims_dropped": dropped,
         "claims_remaining": sum(waiting(source, failing) for source in named),
-        "claims_error": error}, {"claims_error": error, **logged} if error else None
+        "claims_error": error, **refused}, {"claims_error": error, **logged} if error else None
 
 
 def request(corpus, chunk_ids, names, window):

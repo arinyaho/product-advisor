@@ -332,6 +332,13 @@ def is_openrouter(url):
     return host(url) == "openrouter.ai"
 
 
+def refusal(detail):
+    status = (detail or {}).get("http_status")
+    if type(status) is not int or not 400 <= status <= 599:
+        return {}
+    return {field: detail[field] for field in ("http_status", "model_role", "key_source")}
+
+
 def retryable_chat_reply(receipt):
     if receipt.get("refusal_present") is not False:
         return False
@@ -541,7 +548,7 @@ class Models:
             raise ValueError("Invalid internal embedding dimensions or values")
         return output
 
-    async def recover_embedding(self, error, endpoint, payload):
+    async def recover_embedding(self, error, endpoint, payload, receipt):
         return None
 
     def model_headers(self, kind):
@@ -555,6 +562,7 @@ class Models:
         headers = self.model_headers(kind)
         receipt = self.reserve(payload["model"], endpoint, reserve)
         receipt["status"] = "failed_cost_unknown"
+        receipt["key_sent"] = bool(headers)
         failure = "Configured model request failed; inspect the private receipt"
         try:
             async with httpx.AsyncClient(timeout=MODEL_TIMEOUT_SECONDS, follow_redirects=False, trust_env=False) as client:
@@ -680,7 +688,7 @@ class Models:
                 receipt["status"] = "chat_retry_cost_reserved"
                 return None, backoff
             if kind == "embedding":
-                recovered = await self.recover_embedding(error, endpoint, payload)
+                recovered = await self.recover_embedding(error, endpoint, payload, receipt)
                 if recovered is not None:
                     receipt["embedding_backup"] = "completed"
                     return recovered, None

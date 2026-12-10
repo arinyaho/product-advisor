@@ -658,13 +658,57 @@ def test_a_model_http_failure_answers_its_status_and_logs_the_provider_error_typ
     with (patch.object(graph.context, "build", side_effect=extract_once),
           patch.object(graph.context.httpx, "AsyncClient", return_value=client), pytest.raises(SystemExit)):
         graph.cli(args)
-    assert json.loads(capsys.readouterr().out) == {"error": "local_model_http_error", "http_status": 503}
+    assert json.loads(capsys.readouterr().out) == {
+        "error": "local_model_http_error", "http_status": 503, "model_role": "chat", "key_source": "none"}
     log = (tmp_path / graph.FAILURE_LOG).read_text()
     assert "local_model_http_error" in log and '"http_status": 503' in log and '"endpoint": "/chat/completions"' in log
     assert all(entry in log for entry in logged) and log.count("provider_error_") == len(logged)
     assert '"error_type": "provider_unavailable"' in log
     assert "synthetic private source text" not in log.lower() and "Synthetic prompt" not in log
     assert str(SOURCE_TEXT_CODE) not in log
+
+
+@pytest.mark.parametrize("primary, backup, role", [(401, None, "embedding"), (503, 401, "embedding_backup")])
+def test_a_failed_embedding_call_answers_the_role_of_the_endpoint_that_refused_it(tmp_path, primary, backup, role):
+    config = graph.private_textbooks.model_config(dict(
+        graph.private_textbooks.OPENROUTER_DEFAULT, dimensions=3, chat_key="synthetic-chat", embedding_key="synthetic-primary",
+        embedding_backup_url=LOCAL, embedding_backup_key="synthetic-secondary"))
+    models = graph.ConfiguredModels(config, ingestion=True)
+
+    def respond(request):
+        return httpx.Response(primary if request.url.host == "openrouter.ai" else backup, json={"error": {}})
+
+    with patch.object(graph.context, "httpx", wraps=httpx) as client:
+        client.AsyncClient.side_effect = lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
+        with pytest.raises(RuntimeError):
+            asyncio.run(models.embed(["Synthetic passage"]))
+    assert graph.BuildFailure(models.failure_code, tmp_path, models.failure_detail).result == {
+        "error": "local_model_http_error", "http_status": 401, "model_role": role, "key_source": "saved"}
+
+
+@pytest.mark.parametrize("key, status, refusal", [
+    ("synthetic-chat", 401, {"http_status": 401, "model_role": "chat", "key_source": "saved"}),
+    (None, 401, {"http_status": 401, "model_role": "chat", "key_source": "none"}),
+    (None, 599, {"http_status": 599, "model_role": "chat", "key_source": "none"}),
+    ("synthetic-chat", 600, {})])
+def test_a_refused_chat_call_answers_which_key_it_sent_and_a_status_only_from_400_to_599(tmp_path, key, status, refusal):
+    config = graph.private_textbooks.model_config(dict(
+        chat_url=LOCAL, embedding_url=LOCAL, chat_model="chat", embedding_model="embed", dimensions=3,
+        **({"chat_key": key} if key else {})))
+    models = graph.ConfiguredModels(config, ingestion=True)
+    sent = []
+
+    def respond(request):
+        sent.append(request.headers.get("Authorization"))
+        return httpx.Response(status, json={"error": {}})
+
+    with patch.object(graph.context, "httpx", wraps=httpx) as client:
+        client.AsyncClient.side_effect = lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
+        with pytest.raises(RuntimeError):
+            asyncio.run(models.extract("Synthetic prompt"))
+    assert sent == [f"Bearer {key}" if key else None]
+    assert graph.BuildFailure(models.failure_code, tmp_path, models.failure_detail).result == {
+        "error": "local_model_http_error", **refusal}
 
 
 def test_a_build_that_fails_inside_the_engine_logs_the_frames_of_its_exception_without_text(

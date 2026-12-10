@@ -727,7 +727,7 @@ def test_search_checks_the_request_before_it_looks_for_an_active_index(tmp_path,
 
 
 @contextmanager
-def embedding_server(accepted, failing=()):
+def embedding_server(accepted, failing=(), down=503):
     sent = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -735,11 +735,11 @@ def embedding_server(accepted, failing=()):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             authorization = self.headers.get("Authorization")
             sent.append((self.path, authorization))
-            down = self.path.startswith(tuple(failing))
+            failed = self.path.startswith(tuple(failing))
             accepted_key = authorization in accepted
             body = json.dumps({"data": [{"index": i, "embedding": [1, .1, .1, .1]} for i in range(len(payload["input"]))]}
-                              if accepted_key and not down else {"error": "unavailable" if down else "invalid key"}).encode()
-            self.send_response(503 if down else 200 if accepted_key else 401)
+                              if accepted_key and not failed else {"error": "unavailable" if failed else "invalid key"}).encode()
+            self.send_response(down if failed else 200 if accepted_key else 401)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -755,6 +755,26 @@ def embedding_server(accepted, failing=()):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("sent, failing, status, source", [
+    ({"key": "synthetic-wrong"}, (), 401, "entered"), ({}, (), 401, "saved"), ({"key": " "}, (), 401, "none"),
+    ({"key": "synthetic-right"}, ("/v1",), 503, "entered")])
+def test_a_connection_test_answers_the_http_status_of_the_call_the_endpoint_refused_and_which_key_it_sent(
+        tmp_path, sent, failing, status, source):
+    with embedding_server({"Bearer synthetic-right"}, failing) as (url, _):
+        private.write(tmp_path / "settings.json", {"embedding_url": url, "embedding_key": "synthetic-saved"})
+        result = cli(tmp_path, "test-connection", {"role": "embedding", "url": url, "model": "synthetic-embed",
+                                                   "dimensions": 4, **sent})
+    assert result.returncode == 1
+    assert json.loads(result.stdout) == {"error": "connection_failed", "http_status": status, "key_source": source}
+
+
+def test_a_connection_test_refused_with_a_status_above_599_answers_no_status(tmp_path):
+    with embedding_server({"Bearer synthetic-right"}, ("/v1",), down=600) as (url, _):
+        result = cli(tmp_path, "test-connection", {"role": "embedding", "url": url, "model": "synthetic-embed",
+                                                   "dimensions": 4, "key": "synthetic-right"})
+    assert (result.returncode, json.loads(result.stdout)) == (1, {"error": "connection_failed"})
 
 
 def build_textbook(root, monkeypatch, settings):
