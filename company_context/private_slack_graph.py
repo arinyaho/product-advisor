@@ -510,6 +510,9 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             summary = await build_generation(root, request["revision"], source, profile=profile, parallelism=parallelism,
                                              plan=choose, claim=claim if read_claims else skip,
                                              seed_store=seed_store)
+    except BuildFailure as failure:
+        failure.result["stages"] = clock.report()
+        raise
     finally:
         progress.unlink(missing_ok=True)
     return {**summary, "indexed": [row["source_id"] for row in plan["indexed"]],
