@@ -82,7 +82,6 @@ JOINED = stating(*JOINED_CLAIMS)
 
 
 def stage():
-    """The stage of the synthetic chat model `chat` gives."""
     return claims.stage(SyntheticModels.config)
 
 

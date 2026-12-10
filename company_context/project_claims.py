@@ -197,7 +197,7 @@ def read_stage(config):
 
 
 def parsed(function):
-    """A function's code without its docstring; comments never reach the tree, so neither edit reads every source again."""
+    """Comments never reach the tree and the docstring is dropped, so neither edit reads every source again."""
     tree = ast.parse(inspect.getsource(function)).body[0]
     if ast.get_docstring(tree) is not None:
         tree.body = tree.body[1:]
@@ -458,7 +458,6 @@ def request(corpus, chunk_ids, names, window):
 
 
 def halves(window):
-    """The two windows a window whose reply is cut off is asked as."""
     return window[:len(window) // 2], window[len(window) // 2:]
 
 
@@ -475,7 +474,6 @@ def windows(corpus, chunk_ids):
 
 
 def claims_of(corpus, source, names, replies):
-    """The status and claims the checks keep from a source's replies, and the number of rows they drop."""
     chunk_ids, listed, found, dropped = corpus.source_chunks[source], {key(name): name for name in names}, [], 0
     rows = [(answered["window"], parse(answered["reply"])) for answered in replies]
     if any(parsed is None for _, parsed in rows):
