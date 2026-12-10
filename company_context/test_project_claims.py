@@ -1053,6 +1053,18 @@ def test_each_reply_of_a_split_window_raises_model_calls(tmp_path, monkeypatch, 
     assert seen == sorted(set(seen)), asked
 
 
+def test_the_build_batch_reply_counts_each_claim_call_the_endpoint_answered_under_the_claim_stage(tmp_path, monkeypatch, capsys):
+    asked = []
+
+    def claim(prompt, system):
+        asked.append(prompt)
+        return answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    reply = json.loads(run("build-batch", "generation-1", {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]}))
+    assert reply["stages"]["chat_calls_in_claims"]["count"] == len(asked) == 2
+
+
 def test_progress_counts_claim_calls_after_ready_and_between_sources(tmp_path, monkeypatch, capsys):
     index, between = tmp_path / "generations" / "generation-1" / "index", []
 

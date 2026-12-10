@@ -27,7 +27,7 @@ The filter's local regression tests need the legacy reference PDF because the cu
 
 ```sh
 export DATA_DIR="$PWD/data" PYTHONPATH=mcp
-python -m pytest mcp/test_evidence_filter.py mcp/test_query_profile_reuse.py eval/test_three_book_annotations.py -q
+python -m pytest mcp/test_evidence_filter.py mcp/test_query_profile_reuse.py eval/test_three_book_annotations.py eval/test_stage_timing.py -q
 ```
 
 Install the pinned `mcp/requirements.txt` and pytest in your local environment. The existing suite also has provider-backed legacy tests; do not describe an unexecuted paid test as passed.

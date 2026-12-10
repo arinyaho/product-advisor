@@ -132,9 +132,12 @@ def build(checkout, settings, root, request, parallelism):
     process = subprocess.run([sys.executable, str(checkout / "company_context" / "private_slack_graph.py"), "--root", str(root),
                               "--model-settings-root", str(settings), "--parallelism", str(parallelism), "build-batch"],
                              input=json.dumps(request), capture_output=True, text=True, cwd=checkout)
-    reply = json.loads(process.stdout)
-    if process.returncode or "error" in reply:
-        raise RuntimeError(f"{root.name} failed: {reply}")
+    try:
+        reply = json.loads(process.stdout)
+    except json.JSONDecodeError:
+        reply = None
+    if process.returncode or reply is None or "error" in reply:
+        raise RuntimeError(f"{root.name} failed with exit status {process.returncode}: {reply or process.stdout}\n{process.stderr[-4000:]}")
     return reply, time.perf_counter() - started
 
 
@@ -180,7 +183,8 @@ def measure_with(name, checkout, server, base, args):
         reply, _ = build(checkout, settings, root, {**request, "records": earlier, **previous}, args.parallelism)
         if not reply["remaining"]:
             break
-    results = {}
+    # The stores the measured batch reads and writes back whole, such as the response cache and the vector stores.
+    results = {"previous_store_bytes": {path.name: path.stat().st_size for path in (root / "index").rglob("*.json")}}
     for scenario in ("cold", "warm"):
         call(f"http://127.0.0.1:{server}/latency", {"chat": args.chat_latency, "summary": args.summary_latency,
                                                      "embedding": args.embedding_latency})

@@ -516,22 +516,23 @@ class Models:
         return amount + prices["request"] + .000001
 
     async def request(self, kind, endpoint, payload, *, source_call=False):
-        fallback = self.embedding_fallback_url if kind == "embedding" and self.authorize else None
-        if self.ingestion and (kind == "chat" or self.authorize and self.config.get("external_provider") == "openrouter"):
-            if kind == "embedding":
-                await asyncio.sleep(1)
-                backoffs = INDEX_EMBEDDING_BACKOFF
-            else:
-                backoffs = (5,)
-            for backoff in backoffs:
-                output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback, source_call=source_call)
-                if delay is None:
-                    return output
-                fallback = None
-                with stage(kind + "_retries"):
-                    await asyncio.sleep(delay)
-        output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback, source_call=source_call)
-        return output
+        with model_calls(kind):
+            fallback = self.embedding_fallback_url if kind == "embedding" and self.authorize else None
+            if self.ingestion and (kind == "chat" or self.authorize and self.config.get("external_provider") == "openrouter"):
+                if kind == "embedding":
+                    await asyncio.sleep(1)
+                    backoffs = INDEX_EMBEDDING_BACKOFF
+                else:
+                    backoffs = (5,)
+                for backoff in backoffs:
+                    output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback, source_call=source_call)
+                    if delay is None:
+                        return output
+                    fallback = None
+                    with stage(kind + "_retries"):
+                        await asyncio.sleep(delay)
+            output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback, source_call=source_call)
+            return output
 
     def authorize_dispatch(self):
         if self.authorize:
@@ -910,14 +911,12 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
         embedding_timeout = 1 + MODEL_TIMEOUT_SECONDS * (retries + 1) + INDEX_EMBEDDING_BACKOFF[-1] * retries
 
     async def embed(texts):
-        with model_calls("embedding"):
-            return await models.embed(texts)
+        return await models.embed(texts)
 
     async def extract(*args, **kwargs):
         if not building:
             raise RuntimeError("Serving cannot generate answers or extract new entities")
-        with model_calls("chat"):
-            return await models.extract(*args, **kwargs)
+        return await models.extract(*args, **kwargs)
 
     # LightRAG 1.5.7 reads extraction examples only from a YAML file in PROMPT_DIR/entity_type, and reads PROMPT_DIR only while it is constructed.
     with prompts:
