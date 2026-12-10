@@ -1,5 +1,3 @@
-"""The measurement script reports why an engine build failed."""
-
 import pytest
 
 import stage_timing

@@ -1297,10 +1297,10 @@ def test_build_batch_reply_times_each_stage_and_counts_the_model_calls_the_endpo
     assert sum(row["count"] for name, row in stages.items() if name.startswith("embedding_calls_in_")) == seen["embedding"]
     assert extraction["peak_concurrency"] == 2
     assert extraction["summed_seconds"] >= seen["extraction"] * latency
-    assert extraction["summed_seconds"] / 2 <= extraction["seconds"] <= extraction["summed_seconds"]
+    assert extraction["summed_seconds"] / 2 <= extraction["wall_seconds"] <= extraction["summed_seconds"]
     assert {"seed_responses", "open_storages", "indexing", "extraction", "merge",
             "storage_flush", "close_engine", "save_responses", "open_index"} <= stages.keys()
-    assert all(row["seconds"] <= stages["total"]["seconds"] for row in stages.values() if "seconds" in row)
+    assert all(row["wall_seconds"] <= stages["total"]["wall_seconds"] for row in stages.values())
 
 
 def test_an_embedding_the_backup_answers_counts_as_a_backup_call_under_the_stage_that_made_it(tmp_path, tmp_path_factory):

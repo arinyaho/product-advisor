@@ -3,10 +3,9 @@
 A local fake model server answers every chat and embedding call after a set latency, so no request leaves the machine and
 every engine sees the same replies. Each engine first publishes a generation of earlier records with no latency, then
 builds the measured batch on top of it twice: cold, with no stored extraction responses for the batch, and warm, with the
-responses the cold build stored. The engines run their own command line, as Bizmap runs them; an engine older than the
-stage timing needs it applied as a local patch.
+responses the cold build stored. The engines run their own command line, as Bizmap runs them.
 
-    python eval/stage_timing.py --engine new=. --engine old=/path/to/checkout [--records 100] [--chat-latency 23]
+    PYTHONPATH=. python eval/stage_timing.py --engine new=. --engine old=/path/to/checkout [--records 100] [--chat-latency 23]
 """
 import argparse
 import asyncio
@@ -24,10 +23,11 @@ import time
 import urllib.request
 import zlib
 
+from company_context.private_slack_graph import BATCH_SIZE
+
 KINDS = (("가상기관", "Organization", 80), ("예시과제", "Project", 60), ("가상인물", "Person", 200), ("예시기술", "Technology", 100),
          ("예시산출물", "Deliverable", 120))
-# private_slack_graph.BATCH_SIZE: the most records one build batch indexes.
-BATCH_SIZE = 100
+CHUNK_LENGTH = 1600
 NAME = re.compile("(" + "|".join(prefix for prefix, *_ in KINDS) + r")(\d{3})")
 SENTENCE = ("{0}가 {1} 회의에서 {2}와 {3} 적용 범위를 논의했고 {4} 일정을 다시 잡았습니다. "
             "세부 메모 {5}번에는 검토 의견과 후속 작업이 정리되어 있습니다.\n")
@@ -42,7 +42,7 @@ def name(kind, number):
 def fake_record(number, chunks):
     text = ""
     serial = number * 1000
-    while len(text) < chunks * 1600 - 120:
+    while len(text) < chunks * CHUNK_LENGTH - 120:
         serial += 1
         text += SENTENCE.format(*(name(kind, serial) for kind in range(5)), serial)
     return {"source_id": f"slack:{number}", "source_type": "slack", "url": f"https://example.slack.com/archives/C123/p{number}",
@@ -51,9 +51,12 @@ def fake_record(number, chunks):
             "slack_conversation": {"id": "C123", "is_im": False, "is_mpim": False, "is_private": False}}
 
 
+def chunk_count(number):
+    return 1 + number * 7 % 9
+
+
 def records(first, count):
-    # One to nine chunks a record, five on average.
-    return [fake_record(number, 1 + number * 7 % 9) for number in range(first, first + count)]
+    return [fake_record(number, chunk_count(number)) for number in range(first, first + count)]
 
 
 def extraction_reply(text, glean):
@@ -72,7 +75,6 @@ def extraction_reply(text, glean):
 
 
 def serve(port, dimensions):
-    """Answer the OpenAI-compatible chat and embedding endpoints; GET /counts reads the calls, POST /latency sets latency."""
     from aiohttp import web
     import numpy as np
 
@@ -177,7 +179,6 @@ def measure_with(name, checkout, server, base, args):
     graph = private_directory(base / name / "graph")
     earlier, batch = records(1, args.previous), records(args.previous + 1, args.records)
     request = {"revision": "a" * 64, "build": "stage-timing", "read_claims": False}
-    # A batch holds at most BATCH_SIZE records, so the earlier records are published batch by batch.
     root = None
     for number in itertools.count(1):
         previous = {"previous": str(root)} if root else {}
@@ -196,7 +197,7 @@ def measure_with(name, checkout, server, base, args):
         after = call(f"http://127.0.0.1:{server}/counts")
         call(f"http://127.0.0.1:{server}/latency", {"chat": 0, "summary": 0, "embedding": 0})
         results[scenario] = {"process_seconds": round(seconds, 3), "indexed": len(reply["indexed"]),
-                             "batch_chunks": sum(-(-len(row["text"]) // 1600) for row in batch),
+                             "batch_chunks": sum(-(-len(row["text"]) // CHUNK_LENGTH) for row in batch),
                              "server_calls": {k: after[k] - before[k] for k in after},
                              "stages": reply["stages"]}
         print(f"{name} {scenario}: {seconds:.1f} s", file=sys.stderr)
@@ -214,7 +215,7 @@ def table(results):
             cells = []
             for name in names:
                 row = results[name][scenario]["stages"].get(stage)
-                cells += [str(row[key]) if row else "" for key in ("count", "seconds", "summed_seconds", "peak_concurrency")]
+                cells += [str(row[key]) if row else "" for key in ("count", "wall_seconds", "summed_seconds", "peak_concurrency")]
             lines.append(f"| {stage} | " + " | ".join(cells) + " |")
         for name in names:
             lines.append(f"{name}: server calls {results[name][scenario]['server_calls']}, "
@@ -243,7 +244,7 @@ def main():
     if args.previous < 1:
         parser.error("--previous must be at least 1, as the measured batch builds on a published generation")
     engines = {name: Path(path).resolve() for name, _, path in (value.partition("=") for value in args.engine)}
-    # The engines run at once, each against its own server; they wait on model latency most of the time.
+    # The engines mostly wait on model latency, so they run at once.
     with tempfile.TemporaryDirectory() as temporary, ThreadPoolExecutor() as pool:
         results = dict(zip(engines, pool.map(lambda item: measure(*item, Path(temporary), args), engines.items())))
     print(json.dumps({"settings": vars(args), "results": results}, ensure_ascii=False, indent=1))

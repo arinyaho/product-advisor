@@ -13,6 +13,7 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import NamedTuple
 from functools import wraps
 import shutil
 import stat
@@ -529,7 +530,7 @@ class Models:
                     if delay is None:
                         return output
                     fallback = None
-                    with counted(kind + "_retries"):
+                    with clock_row(kind + "_retries"):
                         await asyncio.sleep(delay)
             output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback, source_call=source_call)
             return output
@@ -806,21 +807,24 @@ async def cached_call(user_prompt, use_llm_func, *, system_prompt=None, cache_ty
 
 
 operate.use_llm_func_with_cache = cached_call
-# The clock of the build in progress and the stage that encloses the running code; LightRAG runs each model call under the
-# context of the code that asked for it, so a call counts toward the stage that made it.
-TIMING = ContextVar("timing", default=None)
+
+
+class Timing(NamedTuple):
+    clock: "StageClock | None"
+    stage: str | None
+
+
+# LightRAG's call queue runs each model call under the context of the code that queued it, so a call counts toward the stage that made it.
+TIMING = ContextVar("timing", default=Timing(None, None))
 
 
 class StageClock:
-    """Per stage: how often it ran, the wall time it had work in flight, the summed time of its runs and the most that ran at
-    once. Stages overlap under parallelism and nest, so their wall times do not add up to the total."""
-
     def __init__(self):
         self.stages, self.running = {}, {}
 
     @contextmanager
     def __call__(self, name):
-        row = self.stages.setdefault(name, {"count": 0, "seconds": 0., "summed_seconds": 0., "peak_concurrency": 0})
+        row = self.stages.setdefault(name, {"count": 0, "wall_seconds": 0., "summed_seconds": 0., "peak_concurrency": 0})
         started = time.perf_counter()
         running, since = self.running.get(name, (0, started))
         self.running[name] = (running + 1, since)
@@ -835,7 +839,7 @@ class StageClock:
             if running > 1:
                 self.running[name] = (running - 1, since)
             else:
-                row["seconds"] += ended - since
+                row["wall_seconds"] += ended - since
 
     def report(self):
         return {name: {key: round(value, 3) for key, value in row.items()} for name, row in self.stages.items()}
@@ -843,9 +847,8 @@ class StageClock:
 
 @contextmanager
 def timing():
-    """Time a build on a new clock, under the stage `total`."""
     clock = StageClock()
-    token = TIMING.set((clock, None))
+    token = TIMING.set(Timing(clock, None))
     try:
         with clock("total"):
             yield clock
@@ -853,31 +856,24 @@ def timing():
         TIMING.reset(token)
 
 
+def clock_row(name):
+    clock = TIMING.get().clock
+    return clock(name) if clock else nullcontext()
+
+
 @contextmanager
 def stage(name):
-    timing = TIMING.get()
-    if timing is None:
-        yield
-        return
-    token = TIMING.set((timing[0], name))
+    token = TIMING.set(TIMING.get()._replace(stage=name))
     try:
-        with timing[0](name):
+        with clock_row(name):
             yield
     finally:
         TIMING.reset(token)
 
 
-def counted(name):
-    """Time a row on the clock without making it the stage that encloses the code it runs."""
-    timing = TIMING.get()
-    return timing[0](name) if timing else nullcontext()
-
-
 def model_calls(role):
-    """A model call's row: its role and the stage that made it. A call inside it, such as the backup embedding, sees the
-    same stage."""
-    timing = TIMING.get()
-    return counted(f"{role}_calls" + (f"_in_{timing[1]}" if timing and timing[1] else ""))
+    stage = TIMING.get().stage
+    return clock_row(f"{role}_calls" + (f"_in_{stage}" if stage else ""))
 
 
 def timed(name, function):
@@ -888,11 +884,11 @@ def timed(name, function):
     return run
 
 
-# Description summaries run inside the merge, in the per-source pipeline and in the serial insert.
+# pipeline.py (per-source pipeline) and lightrag.py (serial insert) each import merge_nodes_and_edges by name, and description summaries run inside it.
 lightrag_pipeline.merge_nodes_and_edges = timed("merge", lightrag_pipeline.merge_nodes_and_edges)
 lightrag_module.merge_nodes_and_edges = timed("merge", lightrag_module.merge_nodes_and_edges)
-# The storage flush embeds the chunks, entities and relations it stores, then writes every store.
 LightRAG._process_extract_entities = timed("extraction", LightRAG._process_extract_entities)
+# LightRAG's vector stores call the embedding model at flush, so embedding calls count under storage_flush.
 LightRAG._flush_storages = timed("storage_flush", LightRAG._flush_storages)
 
 

@@ -101,7 +101,7 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
             return await super()._request_once(kind, endpoint, payload, backoff, fallback, **options)
         loop = asyncio.get_running_loop()
         for attempt in range(CHAT_RATE_LIMIT_RETRIES + 1):
-            with context.counted(kind + "_retries") if attempt else nullcontext():
+            with context.clock_row(kind + "_retries") if attempt else nullcontext():
                 while (remaining := self.cooldown_until - loop.time()) > 0 and not self.failed:
                     try:
                         await asyncio.wait_for(self.model_failed.wait(), remaining)
