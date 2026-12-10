@@ -11,6 +11,7 @@ stage timing needs it applied as a local patch.
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import itertools
 import json
 import os
 from pathlib import Path
@@ -171,19 +172,26 @@ def measure_with(name, checkout, server, base, args):
     graph = private_directory(base / name / "graph")
     earlier, batch = records(1, args.previous), records(args.previous + 1, args.records)
     request = {"revision": "a" * 64, "build": "stage-timing", "read_claims": False}
-    root = private_directory(graph / "generation-1")
-    build(checkout, settings, root, {**request, "records": earlier}, args.parallelism)
+    # A batch holds at most 100 records, so the earlier records are published batch by batch.
+    root = None
+    for number in itertools.count(1):
+        previous = {"previous": str(root)} if root else {}
+        root = private_directory(graph / f"earlier-{number}")
+        reply, _ = build(checkout, settings, root, {**request, "records": earlier, **previous}, args.parallelism)
+        if not reply["remaining"]:
+            break
     results = {}
-    for scenario, generation in (("cold", "generation-2"), ("warm", "generation-3")):
+    for scenario in ("cold", "warm"):
         call(f"http://127.0.0.1:{server}/latency", {"chat": args.chat_latency, "summary": args.summary_latency,
                                                      "embedding": args.embedding_latency})
         before = call(f"http://127.0.0.1:{server}/counts")
-        reply, seconds = build(checkout, settings, private_directory(graph / generation),
+        reply, seconds = build(checkout, settings, private_directory(graph / scenario),
                                {**request, "records": earlier + batch, "previous": str(root)}, args.parallelism)
         after = call(f"http://127.0.0.1:{server}/counts")
         call(f"http://127.0.0.1:{server}/latency", {"chat": 0, "summary": 0, "embedding": 0})
         results[scenario] = {"process_seconds": round(seconds, 3), "indexed": len(reply["indexed"]),
-                             "batch_chunks": sum(-(-len(row["text"]) // 1600) for row in batch), "server_calls": {k: after[k] - before[k] for k in after},
+                             "batch_chunks": sum(-(-len(row["text"]) // 1600) for row in batch),
+                             "server_calls": {k: after[k] - before[k] for k in after},
                              "stages": reply["stages"]}
         print(f"{name} {scenario}: {seconds:.1f} s", file=sys.stderr)
     return results
