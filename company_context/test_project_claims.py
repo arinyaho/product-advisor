@@ -1344,12 +1344,156 @@ def test_a_generic_name_with_a_client_is_not_listed(tmp_path, profile, name):
     ("client", "미정", "발주처: 미정 (추후 공고)"), ("client", "없음", "발주처: 없음, 내부 검토용"),
     ("client", "TBD", "ABC-1234 client: TBD"), ("participant_org", {"name": "TBD", "role": "주관"}, "주관기관: TBD 로 둔다"),
     ("participant_org", {"name": "미정", "role": "수요처"}, "수요처: 미정 (협의 중)"), ("total_budget", 0, "총사업비: 0원"),
-    ("org_budget", {"name": "미정", "amount": 100_000_000}, "| 미정 | 1억원 |")))
+    ("org_budget", {"name": "미정", "amount": 100_000_000}, "| 미정 | 1억원 |"),
+    ("participant_org", {"name": "○○대학교", "role": "공동"}, "공동연구기관: ○○대학교 (협약 후 기재)"),
+    ("client", "OO부", "발주처: OO부 산하 전문기관"), ("org_budget", {"name": "XX기관", "amount": 100_000_000}, "| XX기관 | 1억원 |"),
+    ("participant_org", {"name": FORMAL, "role": "수요처"}, f"| {FORMAL} | 수요처 | 1,200,000 |")),
+    ids=("client 미정", "client 없음", "client TBD", "organization TBD", "organization 미정", "budget 0", "budget of 미정",
+         "organization ○○", "client OO", "budget of XX", "organization named as the project itself"))
 def test_a_client_participant_or_budget_that_names_none_is_no_evidence(tmp_path, profile, attribute, value, quote):
     document = DOCUMENT | {"text": f"{FORMAL} 안내. {quote}"}
     models, _ = chat(stating((FORMAL, attribute, value, quote)), entities=((FORMAL, FORMAL, "Project"),))
     root, _ = build(tmp_path, "generation", [document], models, profile)
     assert listed(root, models, profile)["projects"] == []
+
+
+@pytest.mark.parametrize("name", ("○○연구개발과제", "○○연구개발사업", "OO 실증사업", "XX기관 협력 과제", "ㅇㅇ 과제", "◯◯ 과제",
+                                  "○ ○ 연구개발과제", "〇〇연구개발과제", "●●기관 협력 과제", "O O 기관 협력 과제",
+                                  "제XX회 가온 박람회 운영 용역"))
+def test_a_placeholder_name_of_a_form_is_not_listed(tmp_path, profile, name):
+    quote = f"{name} 공동연구기관: 가온소프트"
+    models, _ = chat(stating((name, "participant_org", {"name": "가온소프트", "role": "공동"}, quote)),
+                     entities=((name, name, "Project"),))
+    root, _ = build(tmp_path, "generation", [DOCUMENT | {"text": quote}], models, profile)
+    assert listed(root, models, profile)["projects"] == []
+
+
+def listed_names(tmp_path, profile, names, *stated):
+    document = DOCUMENT | {"text": " / ".join(names) + f" {ORDERED} " + " ".join(claim[3] for claim in stated)}
+    models, _ = chat(stating(*((name, "client", "미래기술진흥원", ORDERED) for name in names), *stated),
+                     entities=tuple((name, name, "Project") for name in names))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    return sorted(project["names"] for project in listed(root, models, profile)["projects"])
+
+
+@pytest.mark.parametrize("name", ("HTTP 5xx 장애 대응 용역", "20XX 가온 박람회 운영 용역", "OO-Link 연동 용역", "○ 가온 실증 과제"))
+def test_a_name_whose_xx_or_oo_is_part_of_a_word_or_whose_mark_is_one_bullet_is_listed(tmp_path, profile, name):
+    assert listed_names(tmp_path, profile, [name]) == [[name]]
+
+
+def test_names_that_carry_one_과제번호_or_differ_only_by_a_hyphen_are_one_project(tmp_path, profile):
+    numbered = ("RS-2024-00123456 하천 수위 예측 기술 개발", "하천수위 예측 기술개발 RS-2024-00123456")
+    hyphened = ("가온-누리 PoC", "가온누리 PoC")
+    apart = ("RS-2024-00654321 가온 실증", "2026-04-01 착수 점검 과제", "2026-04-01 중간 점검 과제")
+    assert listed_names(tmp_path, profile, (*numbered, *hyphened, *apart)) == sorted(
+        [sorted(numbered), sorted(hyphened), *([name] for name in apart)])
+
+
+@pytest.mark.parametrize("names", (
+    ("RS\u20102024\u201000123456 하천 수위 예측 기술 개발", "하천수위 예측 기술개발 RS-2024-00123456"),
+    ("RS\u20112024\u201100123456 하천 수위 예측 기술 개발", "하천수위 예측 기술개발 RS-2024-00123456"),
+    ("RS\u20132024\u201300123456 하천 수위 예측 기술 개발", "하천수위 예측 기술개발 RS-2024-00123456"),
+    ("RS\u22122024\u221200123456 하천 수위 예측 기술 개발", "하천수위 예측 기술개발 RS-2024-00123456"),
+    ("하천수위예측-RS-2024-00123456", "하천 수위 예측 기술 개발 RS-2024-00123456"),
+    ("2021-0-00123 가온 실증", "가온 실증 고도화 2021-0-00123"),
+), ids=("hyphen U+2010", "non-breaking hyphen", "en dash", "minus sign", "after a Hangul name and a hyphen", "one digit between"))
+def test_a_과제번호_joins_whatever_dash_writes_it_and_whatever_precedes_it(tmp_path, profile, names):
+    assert listed_names(tmp_path, profile, names) == [sorted(names)]
+
+
+@pytest.mark.parametrize("names", (
+    ("2026-04-01-2026-06-30 가온전자 PoC", "2026-04-01-2026-06-30 나래랩 PoC"),
+    ("20260401-20260630 가온전자 PoC", "20260401-20260630 나래랩 PoC"),
+    ("가온 실증 (202604-202612)", "누리 실증 (202604-202612)"),
+    ("2026-04-01-1차 착수 점검 과제", "2026-04-01-1차 보안 점검 용역"),
+    ("가온전자 PoC (문의 02-1234-5678)", "나래랩 실증 (문의 02-1234-5678)"),
+    ("가온 PoC 123-45-67890", "나래 PoC 123-45-67890"),
+    ("3-1공구 건설 감리 용역", "31공구 건설 감리 용역"),
+    ("가온 1-2차 실증", "가온 12차 실증"),
+    ("가온 PoC 2-11", "가온 PoC 21-1"),
+), ids=("a period of dates", "a period of compact dates", "a period of months", "a date and a round", "a phone number",
+        "a business registration number", "a section", "a round", "a dash moved between digits"))
+def test_names_sharing_a_date_a_period_or_a_phone_number_or_differing_by_a_dash_between_digits_stay_apart(
+        tmp_path, profile, names):
+    assert listed_names(tmp_path, profile, names) == sorted([name] for name in names)
+
+
+@pytest.mark.parametrize("names", (
+    ("3-1공구 건설 감리 용역", "3\u20131공구 건설 감리 용역"),
+    ("B1-2 실증", "B1\u20102 실증"),
+    ("1-2차 사업", "1\u22122차 사업"),
+), ids=("en dash", "hyphen U+2010", "minus sign"))
+def test_names_differing_only_in_the_dash_written_between_two_digits_are_one_project(tmp_path, profile, names):
+    assert listed_names(tmp_path, profile, names) == [sorted(names)]
+
+
+def test_a_name_carrying_two_과제번호_joins_by_neither(tmp_path, profile):
+    names = ("RS-2024-00123456 하천 수위 예측", "RS-2024-00654321 가온 실증", "RS-2024-00123456·RS-2024-00654321 성과 교류회 용역")
+    assert listed_names(tmp_path, profile, names) == sorted([name] for name in names)
+
+
+@pytest.mark.parametrize("attribute", ("formal_name", "alias"))
+def test_a_과제번호_in_a_formal_name_or_an_alias_joins_the_name_carrying_it(tmp_path, profile, attribute):
+    names = ("하천 수위 예측", "RS-2024-00123456 과제")
+    value = "하천 수위 예측 기술 개발(RS-2024-00123456)"
+    quote = f"{names[0]}의 정식 명칭은 {value}이다."
+    assert listed_names(tmp_path, profile, names, (names[0], attribute, value, quote)) == [sorted(names)]
+
+
+@pytest.mark.parametrize("organization", (FORMAL.removesuffix("사업"), "제조-문서 검색 플랫폼 개발 과제", SHORT),
+                         ids=("without its trailing 사업", "with a hyphen and 과제", "its alias"))
+def test_an_organization_named_as_any_name_of_its_사업_is_dropped_and_lists_no_사업(tmp_path, profile, organization):
+    row = f"| {organization} | 수요처 | 1,200,000 |"
+    document = DOCUMENT | {"text": f"{NAMED} {row}"}
+    models, _ = chat(stating((FORMAL, "alias", SHORT, NAMED),
+                             (FORMAL, "participant_org", {"name": organization, "role": "수요처"}, row)),
+                     entities=((FORMAL, FORMAL, "Project"),))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    assert listed(root, models, profile)["projects"] == []
+
+
+def test_a_client_named_as_its_사업_is_kept_since_a_private_deal_can_bear_its_buyers_name(tmp_path, profile):
+    quote = f"발주처: {FORMAL}"
+    document = DOCUMENT | {"text": f"{FORMAL} 안내. {quote}"}
+    models, _ = chat(stating((FORMAL, "client", FORMAL, quote)), entities=((FORMAL, FORMAL, "Project"),))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    assert about(root, models, profile)["client"]["value"] == FORMAL
+
+
+@pytest.mark.parametrize("organization", ("○○대학교", SHORT, FORMAL.removesuffix("사업")),
+                         ids=("a form's blank", "the 사업's alias", "the 사업's name"))
+def test_a_researchers_organization_that_is_a_blank_or_the_사업_itself_is_null(tmp_path, profile, organization):
+    row = f"| 홍가온 | {organization} | 참여연구원 |"
+    researcher = {"name": "홍가온", "org": organization, "role": "참여", "rate": None, "start": None, "end": None}
+    document = DOCUMENT | {"text": f"{NAMED} {row}"}
+    models, _ = chat(stating(*JOINED_CLAIMS, (FORMAL, "researcher", researcher, row)))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    assert [person["org"] for person in about(root, models, profile)["researchers"]] == [None]
+
+
+@pytest.mark.parametrize("quote", ("입찰 가이드라인에 따른 총사업비는 15억원이다.", "입찰 가이드에 따른 총사업비는 15억원이다.",
+                                   "총사업비 15억원 (입찰가산점 대상 사업)", "입찰 가점 기준: 총사업비 15억원 이상",
+                                   "총사업비는 15억원이며 입찰 가격평가 비중은 20%이다.", "낙찰가 15억원으로 계약", "예정 가격 15억원",
+                                   "제안 가치를 높인 총사업비 15억원", "제안 가중치 30%, 총사업비 15억원",
+                                   "입찰 가격점수 20점, 총사업비 15억원"))
+def test_a_total_budget_beside_a_bid_word_that_names_no_bid_is_kept(quote):
+    assert kept("total_budget", 1_500_000_000, quote) == 1_500_000_000
+
+
+@pytest.mark.parametrize("quote", ("입찰액 13억원", "입찰금 13억원으로 제출", "응찰가 13억원", "응찰가격 13억원", "제안가 13억원",
+                                   "견적가: 13억원"))
+def test_a_bid_price_by_any_bid_word_is_no_total_budget(quote):
+    assert kept("total_budget", 1_300_000_000, quote) is None
+
+
+def test_a_bid_price_whose_unit_header_names_the_bid_is_no_total_budget():
+    assert kept("total_budget", 1_350_000_000, "| 가온소프트 | 1,350,000 |", "투찰금액(천원)") is None
+
+
+@pytest.mark.parametrize(("attribute", "value"), (("org_budget", {"name": "가온소프트", "amount": 1_350_000_000}),
+                                                ("annual_budget", {"year": 1, "start": None, "end": None, "amount": 1_350_000_000})))
+def test_a_bid_price_is_no_organization_or_years_budget_either(attribute, value):
+    assert kept(attribute, value, "1차년도 가온소프트 투찰가: 13억 5천만원") is None
 
 
 def other_document(text, identity="Other_File-34"):
@@ -1628,6 +1772,11 @@ def test_a_table_number_is_converted_only_by_a_unit_its_window_states(tmp_path, 
     ("총사업비는 3천 정도", 3_000, False),
     ("단가는 5백 3천원이다", 3_500, False),
     ("총사업비는 15억 3천만원이다.", 1_500_000_000, False),
+    ("투찰가: 13억 5천만원", 1_350_000_000, False),
+    ("입찰가격 13.5억원으로 제출", 1_350_000_000, False),
+    ("입찰 금액은 13억원", 1_300_000_000, False),
+    ("13억원에 투찰했습니다", 1_300_000_000, False),
+    ("입찰 공고의 총사업비는 15억원이다.", 1_500_000_000, True),
     ("총사업비: 1,500,000", 1_500_000_000, False),
     ("총사업비: 1,500,000천원", 1_400_000_000, False),
     ("총사업비: 1,500,000천원", "1,500,000천원", False),

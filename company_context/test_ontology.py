@@ -45,6 +45,24 @@ def test_a_project_has_a_customer_funder_or_contract_and_the_prompts_name_what_i
         assert projects and not any(name in project for name in NOT_PROJECTS for project in projects)
 
 
+@pytest.mark.parametrize("words", (("work package", "B1"), ("goal", "목표"), ("quotation", "견적"), ("deliverable",),
+                                   ("funding programme",), ("designation", "지정")))
+def test_both_prompts_say_a_work_package_purchase_deliverable_programme_or_designation_is_no_project(words):
+    project = next(line for line in ontology.PROFILE["entity_types_guidance"].splitlines() if line.startswith("- Project: "))
+    for word in words:
+        assert word in project, word
+        assert word in project_claims.PROMPT, word
+
+
+def test_the_claim_prompt_ties_a_table_value_to_its_column_and_never_takes_a_bid_or_a_supplier():
+    lines = {line.split(":")[0][2:]: line for line in project_claims.PROMPT.splitlines() if line.startswith("- ")}
+    for attribute in ("client", "participant_org", "org_budget"):
+        assert "구분" in lines[attribute], attribute
+    assert "supplier" in lines["participant_org"] and "never 수요처" in lines["participant_org"]
+    assert all(word in lines["total_budget"] for word in ("입찰가", "투찰가", "제안가", "견적가"))
+    assert "work package" in lines["total_period"] and "work package" in lines["total_budget"]
+
+
 def test_every_example_relation_reads_back_as_its_directed_type():
     examples = ontology.PROFILE["entity_extraction_examples"]
     assert examples and all("{tuple_delimiter}" in example and "{completion_delimiter}" in example for example in examples)
