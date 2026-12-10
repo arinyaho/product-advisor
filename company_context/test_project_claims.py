@@ -455,13 +455,21 @@ def test_a_failed_claim_call_publishes_the_batch_and_neither_replies_nor_the_log
     assert json.loads(run("projects", "generation-2", {}))["pending_sources"] == 0
 
 
-@pytest.mark.parametrize("status", (401, 503))
-def test_a_claim_stage_the_endpoint_stopped_answers_the_status_and_role_of_the_refused_call(
-        tmp_path, monkeypatch, capsys, status):
+@pytest.mark.parametrize("status, keyed, refusal", [
+    (401, True, {"claims_http_status": 401, "claims_model_role": "chat", "claims_key_source": "saved"}),
+    (503, True, {"claims_http_status": 503, "claims_model_role": "chat", "claims_key_source": "saved"}),
+    (401, False, {"claims_http_status": 401, "claims_model_role": "chat", "claims_key_source": "none"}),
+    (600, True, {})])
+def test_a_claim_stage_the_endpoint_stopped_answers_the_status_role_and_key_of_the_refused_call(
+        tmp_path, monkeypatch, capsys, status, keyed, refusal):
     run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: httpx.Response(status, json={"error": {}}))
+    if not keyed:
+        settings = tmp_path / "settings" / "settings.json"
+        graph.private_textbooks.write(settings, {key: value for key, value in json.loads(settings.read_text()).items()
+                                                 if key != "chat_key"})
     reply = json.loads(run("build-batch", "generation-1", {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]}))
-    assert {key: reply.get(key) for key in ("claims_error", "claims_http_status", "claims_model_role")} == {
-        "claims_error": "local_model_http_error", "claims_http_status": status, "claims_model_role": "chat"}
+    assert reply["claims_error"] == "local_model_http_error"
+    assert {key: reply[key] for key in reply if key.startswith("claims_") and key.endswith(("_status", "_role", "_source"))} == refusal
 
 
 def test_a_build_batch_that_does_not_read_claims_asks_no_claim_and_writes_no_claims_store(tmp_path, monkeypatch, capsys):
@@ -752,7 +760,7 @@ def test_a_build_whose_every_claim_call_is_rejected_names_no_source_and_reports_
     logged = [json.loads(line) for line in (tmp_path / "generations" / graph.FAILURE_LOG).read_text().splitlines()
               if line.startswith("{")]
     assert logged == [{"claims_error": "local_model_http_error", "judged_code": "claim_request_rejected", "judged_sources": 2,
-                       "model_role": "chat", "endpoint": "/chat/completions", "model": SETTINGS["chat_model"], "http_status": 400,
+                       "model_role": "chat", "key_source": "saved", "endpoint": "/chat/completions", "model": SETTINGS["chat_model"], "http_status": 400,
                        "error_type": "HTTPStatusError", "failure_metadata": {"provider_error_type": "invalid_request_error"}}] * 2
 
 
