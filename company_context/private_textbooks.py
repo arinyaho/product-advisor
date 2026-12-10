@@ -287,7 +287,7 @@ class TextbookModels(context.Models):
             try:
                 # Routing metadata belongs to the selected endpoint.
                 request = {key: value for key, value in payload.items() if key != "provider"}
-                return await self.embedding_backup.request("embedding", endpoint, request)
+                return await self.embedding_backup.request("embedding", endpoint, request, role="embedding_backup")
             except (RuntimeError, ValueError, OSError):
                 failed = getattr(self.embedding_backup, "last_receipt", {})
                 if failed.get("status", "completed") != "completed":

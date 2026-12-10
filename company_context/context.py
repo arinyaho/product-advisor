@@ -515,8 +515,8 @@ class Models:
         if kind == "chat": payload["provider"]["require_parameters"] = True
         return amount + prices["request"] + .000001
 
-    async def request(self, kind, endpoint, payload, *, source_call=False):
-        with model_calls(kind):
+    async def request(self, kind, endpoint, payload, *, source_call=False, role=None):
+        with model_calls(role or kind):
             fallback = self.embedding_fallback_url if kind == "embedding" and self.authorize else None
             if self.ingestion and (kind == "chat" or self.authorize and self.config.get("external_provider") == "openrouter"):
                 if kind == "embedding":
@@ -529,7 +529,7 @@ class Models:
                     if delay is None:
                         return output
                     fallback = None
-                    with stage(kind + "_retries"):
+                    with counted(kind + "_retries"):
                         await asyncio.sleep(delay)
             output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback, source_call=source_call)
             return output
@@ -867,10 +867,17 @@ def stage(name):
         TIMING.reset(token)
 
 
-def model_calls(role):
-    """A model call's stage: its role and the stage that made it."""
+def counted(name):
+    """Time a row on the clock without making it the stage that encloses the code it runs."""
     timing = TIMING.get()
-    return stage(f"{role}_calls" + (f"_in_{timing[1]}" if timing and timing[1] else ""))
+    return timing[0](name) if timing else nullcontext()
+
+
+def model_calls(role):
+    """A model call's row: its role and the stage that made it. A call inside it, such as the backup embedding, sees the
+    same stage."""
+    timing = TIMING.get()
+    return counted(f"{role}_calls" + (f"_in_{timing[1]}" if timing and timing[1] else ""))
 
 
 def timed(name, function):

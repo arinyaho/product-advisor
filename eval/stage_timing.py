@@ -26,6 +26,8 @@ import zlib
 
 KINDS = (("가상기관", "Organization", 80), ("예시과제", "Project", 60), ("가상인물", "Person", 200), ("예시기술", "Technology", 100),
          ("예시산출물", "Deliverable", 120))
+# private_slack_graph.BATCH_SIZE: the most records one build batch indexes.
+BATCH_SIZE = 100
 NAME = re.compile("(" + "|".join(prefix for prefix, *_ in KINDS) + r")(\d{3})")
 SENTENCE = ("{0}가 {1} 회의에서 {2}와 {3} 적용 범위를 논의했고 {4} 일정을 다시 잡았습니다. "
             "세부 메모 {5}번에는 검토 의견과 후속 작업이 정리되어 있습니다.\n")
@@ -175,7 +177,7 @@ def measure_with(name, checkout, server, base, args):
     graph = private_directory(base / name / "graph")
     earlier, batch = records(1, args.previous), records(args.previous + 1, args.records)
     request = {"revision": "a" * 64, "build": "stage-timing", "read_claims": False}
-    # A batch holds at most 100 records, so the earlier records are published batch by batch.
+    # A batch holds at most BATCH_SIZE records, so the earlier records are published batch by batch.
     root = None
     for number in itertools.count(1):
         previous = {"previous": str(root)} if root else {}
@@ -236,6 +238,10 @@ def main():
         return serve(args.serve, args.dimensions)
     if not args.engine:
         parser.error("name at least one --engine")
+    if not 1 <= args.records <= BATCH_SIZE:
+        parser.error(f"--records must be 1 to {BATCH_SIZE}, the most one build batch indexes")
+    if args.previous < 1:
+        parser.error("--previous must be at least 1, as the measured batch builds on a published generation")
     engines = {name: Path(path).resolve() for name, _, path in (value.partition("=") for value in args.engine)}
     # The engines run at once, each against its own server; they wait on model latency most of the time.
     with tempfile.TemporaryDirectory() as temporary, ThreadPoolExecutor() as pool:
