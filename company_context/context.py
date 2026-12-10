@@ -333,8 +333,6 @@ def is_openrouter(url):
 
 
 def refusal(detail):
-    """The HTTP status, model role and key of a failed call's detail, for a reply naming the call an endpoint refused: only
-    for a status from 400 to 599, the range a caller reads, so a status beyond it answers as an endpoint failure alone."""
     status = (detail or {}).get("http_status")
     if type(status) is not int or not 400 <= status <= 599:
         return {}

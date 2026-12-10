@@ -46,8 +46,6 @@ MAX_JOINED, MAX_JOINED_NAMES, MAX_NAME_CHARACTERS = 1000, 100, 1000
 
 
 def failure_detail(receipt):
-    """The failed call of a receipt, the model role it served and the key it sent (`saved` or `none`): the backup embedding
-    endpoint's call, when it failed too."""
     role = "chat" if receipt.get("endpoint") == "/chat/completions" else "embedding"
     if "embedding_backup_failure" in receipt:
         receipt, role = receipt["embedding_backup_failure"], "embedding_backup"

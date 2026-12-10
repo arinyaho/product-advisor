@@ -289,8 +289,6 @@ class TextbookModels(context.Models):
                 request = {key: value for key, value in payload.items() if key != "provider"}
                 return await self.embedding_backup.request("embedding", endpoint, request)
             except (RuntimeError, ValueError, OSError):
-                # The backup's failure is what ends the call. Its receipt is the last one it recorded: nothing awaits
-                # between that record and this handler, and a backup that refuses calls after a failure recorded none.
                 failed = getattr(self.embedding_backup, "last_receipt", {})
                 if failed.get("status", "completed") != "completed":
                     receipt["embedding_backup_failure"] = failed
@@ -303,9 +301,6 @@ class ConnectionKeyRequired(ValueError):
 
 
 class ConnectionRefused(RuntimeError):
-    """A model endpoint answered the connection test with an HTTP error status. `key_source` says which key the test sent:
-    `entered` for the request's own, `saved` for the saved one, `none` for none."""
-
     def __init__(self, status, key_source):
         super().__init__("The model endpoint refused the connection test")
         self.http_status, self.key_source = status, key_source
