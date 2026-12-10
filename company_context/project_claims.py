@@ -35,12 +35,19 @@ SECTION = re.compile(r"\s*[절항조장]" + WORD_END)
 # The end of a period that leaves out the year of the date before it, as the 12.31 of 2026.04.01~12.31, but not the 28.12 of
 # 26.04.01~28.12.31.
 END = re.compile(r"\.?\s*[~∼-]\s*(?:([0-9]{1,2})\s*[./]\s*([0-9]{1,2})(?![0-9]|\s*[./]\s*[0-9]{1,2}(?![0-9,.]))|([0-9]{1,2})\s*월\s*([0-9]{1,2})\s*일)")
-# A month and day: 6월 30일, 6/30, or 6.30 before 까지, as in 6.30까지 and 6. 30.(화)까지, since 6.30 alone is as often a number.
+# A month and day: 6월 30일, 6/30, or 6.30 before 까지, as in 6.30까지 and 6. 30.(화)까지, since 6.30 alone is as often a number,
+# and not after a letter or 버전, as the versions v1.2까지 and 버전 2.10까지.
 YEARLESS = re.compile(r"(?<![0-9/])([0-9]{1,2})\s*(?:월\s*([0-9]{1,2})\s*일|/\s*([0-9]{1,2})(?![0-9/]))"
-                      r"|(?<![0-9/.])([0-9]{1,2})\s*\.\s*([0-9]{1,2})\s*\.?(?=\s*(?:\([^()]*\)\s*)?까지)")
-# A month's end, as 6월말 or 2026년 6월 말, which states the month's last day; 6월 말씀드린, 12월 말고 1월에 and 12월 말고는 state
-# none, while 6월말고지 is an end.
-MONTH_END = re.compile(r"(?<![0-9])(?:((?:19|20)[0-9]{2})\s*(?:년|[./-])\s*)?([0-9]{1,2})\s*월\s*말(?!씀|곤|고(?:\s|$|는))")
+                      r"|(?<![0-9/.])(?<![^\W\d_])(?<!버전)(?<!버전\s)([0-9]{1,2})\s*\.\s*([0-9]{1,2})\s*\.?(?=\s*(?:\([^()]*\)\s*)?까지)")
+# A year as written: four digits from 1900, or two from 2000 after an apostrophe or before 년, as '27 and 27년.
+WRITTEN_YEAR = r"(?:((?:19|20)[0-9]{2})|['‘’]?((?<=['‘’])[0-9]{2}|[0-9]{2}(?=\s*년(?!차))))"
+# A year a quote writes anywhere, but not four digits of an amount, as 2000만원.
+STATED_YEAR = re.compile(r"(?<![0-9])" + WRITTEN_YEAR + r"(?![0-9]|\s*(?:[십백천만억조]|원|%))")
+# A month's end, as 6월말 or 2026년 6월 말, with the year written just before it (2026년, 2026., 2026년도, 27년, '27.) if any,
+# which states the month's last day. 말 ends a month only before the quote's end, a space, punctuation or a word that goes on
+# with a date, so 6월 말씀드린, 12월 말고 1월에, 6월 말한 대로 and 6월 말레이시아 state none, nor does 6월말고지.
+MONTH_END = re.compile(r"(?<![0-9])(?:" + WRITTEN_YEAR + r"\s*(?:년도?|[./-])\s*)?([0-9]{1,2})\s*월\s*말"
+                       r"(?=$|\W|까지|경|쯤|께|즈음|에|로|부터|기준|일|이|을|은|의|과|도)")
 # The 연차 a quote states: N차년도, N차연도 or N년차, or a calendar year with its 연차 in parentheses, as 2027(2차), 2026년도(1차)
 # or 1차(2026).
 ORDINAL = re.compile(r"(?<![0-9])([0-9]{1,2})\s*(?:차\s*[연년]도|년차|년\s+차" + WORD_END + r")"
@@ -184,7 +191,7 @@ CODE = context.digest(Path(__file__).read_text(encoding="utf-8"))
 
 def read_stage(config):
     """What a claim call's reply depends on, the code that writes the request included; a change reads every source again."""
-    return context.digest({"prompt": PROMPT, "request": [parsed(part) for part in (request, windows, rendered)],
+    return context.digest({"prompt": PROMPT, "request": [parsed(part) for part in (request, windows, halves, rendered)],
                            "window": WINDOW_CHARACTERS, "names": MAX_NAMES, "chunk": context.CHUNK_CHARACTERS,
                            "model": context.chat_identity(config)})
 
@@ -365,18 +372,20 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             finally:
                 try_write(report, rechecked)
         if not isinstance(reply, TruncatedResponse):
+            if not context.utf8_encodable(reply):  # Half an emoji, which no store can write, fails the source as a refusal.
+                return SOURCE_FAILURES[context.ReplyRefused]
             replied = True
             return [reply]
         if len(window) == 1:
             return SOURCE_FAILURES[context.ReplyCutOff]
-        halves = await asyncio.gather(ask(source, window[:len(window) // 2]), ask(source, window[len(window) // 2:]))
-        for half in halves:
+        answers = await asyncio.gather(*(ask(source, half) for half in halves(window)))
+        for half in answers:
             if isinstance(half, str):
                 return half
         for outcome in (ENDPOINT_FAILED, UNASKED):
-            if outcome in halves:
+            if outcome in answers:
                 return outcome
-        return halves[0] + halves[1]
+        return answers[0] + answers[1]
 
     asks = {source: list(windows(corpus, corpus.source_chunks[source])) for source in chosen}
     replies, failed = {source: {} for source in chosen}, {}
@@ -446,6 +455,11 @@ def request(corpus, chunk_ids, names, window):
     text = "\n\n".join(f"[chunk {number}]\n{rendered(corpus, corpus.chunks[chunk_ids[number - 1]]['text'])}"
                        for number in window)
     return text, PROMPT + " " + json.dumps(names, ensure_ascii=False)
+
+
+def halves(window):
+    """The two windows a window whose reply is cut off is asked as."""
+    return window[:len(window) // 2], window[len(window) // 2:]
 
 
 def windows(corpus, chunk_ids):
@@ -693,8 +707,9 @@ def last_day(year, month):
 
 
 def day(value, quote, due=False):
-    """A date the quote writes with its year, or that a message writes as a month and day: the first such day on or after the
-    message's date for a due date, and the last on or before it for any other. A month's end states the month's last day."""
+    """A date the quote writes with its year, or that a message writes as a month and day: in a year the quote writes elsewhere
+    when it writes any, else the first such day on or after the message's date for a due date, and the last on or before it for
+    any other. A month's end states the month's last day."""
     try:
         stated = date.fromisoformat(value)
     except (TypeError, ValueError):
@@ -704,6 +719,10 @@ def day(value, quote, due=False):
         return stated.isoformat()
     yearless_end = last and (None, stated.month) in ends
     if quote.written is None or not yearless_end and (stated.month, stated.day) not in yearless(quote.text):
+        raise Unstated
+    if stated_years := years(quote.text):
+        if stated.year in stated_years:
+            return stated.isoformat()
         raise Unstated
     step = 1 if due else -1
     for year in range(quote.written.year, quote.written.year + 5 * step, step):  # Five years hold every day, 2월 29일 too.
@@ -731,8 +750,16 @@ def yearless(text):
             for month, number, slashed, dotted, dotted_day in YEARLESS.findall(DATE.sub(" ", text))}
 
 
+def full_year(four, two):
+    return int(four) if four else 2000 + int(two) if two else None
+
+
+def years(text):
+    return {full_year(four, two) for four, two in STATED_YEAR.findall(text)} | {stated for _, stated, _, _ in dated(text)}
+
+
 def month_ends(text):
-    return {(int(year) if year else None, int(month)) for year, month in MONTH_END.findall(text)}
+    return {(full_year(four, two), int(month)) for four, two, month in MONTH_END.findall(text)}
 
 
 def months(value, quote):

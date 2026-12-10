@@ -692,6 +692,26 @@ def test_a_source_the_model_refuses_in_two_builds_is_named_and_the_other_source_
         failing(DOCUMENT) | {"error": "claim_reply_refused", "failed_reads": 2}]
 
 
+def test_a_reply_holding_a_lone_surrogate_fails_only_its_source_and_the_batch_publishes(tmp_path, monkeypatch, capsys):
+    asked = []
+
+    def claim(prompt, system):
+        asked.append("thread" if THREAD["text"] in prompt else "document")
+        # Half an emoji, which a chat server can send as a valid JSON escape and which no UTF-8 file can store.
+        content = JOINED(prompt, system) + ("\n참고: 일정 확정 \ud83d" if asked[-1] == "document" else "")
+        body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}).encode()
+        return httpx.Response(200, content=body, headers={"content-type": "application/json"})
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch = {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]}
+    built = json.loads(run("build-batch", "generation-1", batch))
+    assert ("error" in built, built.get("claims_remaining"), built.get("claims_error")) == (False, 0, None)
+    run("build-batch", "generation-2", batch | after(tmp_path, 1))
+    assert sorted(asked) == ["document", "document", "thread"]
+    assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == [
+        failing(DOCUMENT) | {"error": "claim_reply_refused", "failed_reads": 2}]
+
+
 def test_a_rejected_request_fails_only_its_source_and_another_sources_retry_after_a_timeout_is_sent(
         tmp_path, monkeypatch, capsys):
     calls, rejected = [], []
@@ -1906,7 +1926,8 @@ def test_an_edit_to_a_check_function_changes_the_claim_stage(tmp_path):
     ('"\\n\\n".join(f"[chunk', '"\\n".join(f"[chunk'),
     ('PROMPT + " " + json.dumps(', 'PROMPT + "\\n" + json.dumps('),
     ("if window and size + length > WINDOW_CHARACTERS:", "if window and size + length >= WINDOW_CHARACTERS:"),
-), ids=("the chunk label", "the join of chunks", "the system prompt", "the window packing"))
+    ("window[:len(window) // 2]", "window[:(len(window) + 1) // 2]"),
+), ids=("the chunk label", "the join of chunks", "the system prompt", "the window packing", "the split of a cut-off window"))
 def test_an_edit_to_what_a_claim_call_sends_changes_the_read_digest(tmp_path, written, edited):
     source = Path(claims.__file__).read_text(encoding="utf-8")
     assert source.count(written) == 1
@@ -2172,22 +2193,66 @@ def test_a_decimal_amount_is_no_year_and_month_before_1900(quote, value, stated)
     ("slack", "중간보고서 점수는 6.30 이상이어야 합니다.", "2027-06-30", None),
     ("slack", "중간보고서는 12월 말고 1월에 제출해 주세요.", "2026-12-31", None),
     ("slack", "중간보고서는 12월 말고는 받지 않습니다.", "2026-12-31", None),
-    ("slack", "중간보고서는 6월말고지 예정입니다.", "2027-06-30", "2027-06-30"),
-    ("slack", "중간보고서는 6월말고시 예정입니다.", "2027-06-30", "2027-06-30"),
-    ("slack", "중간보고서는 6월 말고시 예정입니다.", "2027-06-30", "2027-06-30"),
-    ("slack", "중간보고서는 6월말고객에게 보냅니다.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 12월 말곤 안 됩니다.", "2026-12-31", None),
+    ("slack", "중간보고서는 12월 말고, 1월에 제출해 주세요.", "2026-12-31", None),
+    ("slack", "중간보고서는 12월 말고. 1월에 제출해 주세요.", "2026-12-31", None),
+    ("slack", "중간보고서는 12월 말고요, 1월에 제출해 주세요.", "2026-12-31", None),
+    ("slack", "중간보고서는 12월 말고도 1월에 제출해도 됩니다.", "2026-12-31", None),
+    ("slack", "중간보고서는 12월 말구 1월에 제출해 주세요.", "2026-12-31", None),
+    ("slack", "중간보고서 일정은 6월 말한 대로 변동 없습니다.", "2027-06-30", None),
+    ("slack", "중간보고서 일정은 6월 말했듯이 변동 없습니다.", "2027-06-30", None),
+    ("slack", "중간보고서는 6월 말레이시아 출장 뒤에 제출해 주세요.", "2027-06-30", None),
+    ("slack", "중간보고서는 12월 말뭉치 구축 결과와 함께 제출해 주세요.", "2026-12-31", None),
+    ("slack", "중간보고서는 6월말고지 예정입니다.", "2027-06-30", None),
+    ("slack", "중간보고서는 6월 말경에 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 6월말일 기준으로 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 6월 말, 늦어도 7월 초에 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 2026년 6월 1일~6월말까지 제출해 주세요.", "2026-06-30", "2026-06-30"),
+    ("slack", "중간보고서는 2026년 1~6월말 실적을 담아 주세요.", "2026-06-30", "2026-06-30"),
+    ("slack", "중간보고서는 2026년 1~6월말 실적을 담아 주세요.", "2027-06-30", None),
+    ("slack", "중간보고서는 2026년 실적을 6월 30일까지 제출해 주세요.", "2027-06-30", None),
+    ("slack", "중간보고서는 v1.2까지 반영해서 제출해 주세요.", "2027-01-02", None),
+    ("slack", "중간보고서는 버전 2.10까지 반영해서 제출해 주세요.", "2027-02-10", None),
     ("docs", "중간보고서는 6.30까지 제출한다.", "2027-06-30", None),
 ), ids=("a month and day after a period", "with spaces and a weekday", "a month's end", "February's end",
         "a month's end with its year", "a leap February's end with its year", "a document's month end needs its year",
         "a day before the month's end", "말씀 is no end", "a decimal without 까지", "말고 is no end", "말고는 is no end",
-        "a month end before 고지", "a month end before 고시", "a spaced month end before 고시", "a month end before 고객",
-        "a document's month and day needs its year"))
+        "말곤 is no end", "말고 before a comma is no end", "말고 before a period is no end", "말고요 is no end",
+        "말고도 is no end", "말구 is no end", "말한 is no end", "말했듯이 is no end", "말레이시아 is no end", "말뭉치 is no end",
+        "a month end joined to 고지 is dropped", "a month end before 경", "a month end before 일", "a month end before a comma",
+        "a month end in a period whose start writes the year", "a month end in a range after the year",
+        "a month end whose year the quote contradicts", "a month and day whose year the quote contradicts",
+        "a version after v", "a version after 버전", "a document's month and day needs its year"))
 def test_a_deadline_written_as_a_dotted_month_and_day_or_a_months_end_is_read(source_type, quote, claimed, date):
+    assert deadline(source_type, quote, claimed, "2026-07-10T09:00:00+09:00") == date
+
+
+@pytest.mark.parametrize(("source_type", "quote", "claimed", "date"), (
+    ("slack", "중간보고서는 27년 6월말까지 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 '27.6월말까지 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 2027년도 6월말까지 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 2027년 상반기(6월말)까지 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 27년 6월 30일까지 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 27년 6월말까지 제출해 주세요.", "2026-06-30", None),
+    ("slack", "중간보고서는 2027년 상반기(6월말)까지 제출해 주세요.", "2026-06-30", None),
+    ("docs", "중간보고서는 27년 6월말까지 제출한다.", "2027-06-30", "2027-06-30"),
+    ("docs", "중간보고서는 '27.6월말까지 제출한다.", "2027-06-30", "2027-06-30"),
+    ("docs", "중간보고서는 2027년도 6월말까지 제출한다.", "2027-06-30", "2027-06-30"),
+    ("docs", "중간보고서는 2027년 상반기(6월말)까지 제출한다.", "2027-06-30", None),
+), ids=("a two-digit year with 년", "an apostrophe year", "a year with 년도", "a year before the half", "a two-digit year's day",
+        "a message's reply a year before its two-digit year", "a message's reply a year before the half's year",
+        "a document's two-digit year", "a document's apostrophe year", "a document's year with 년도",
+        "a document's month end apart from its year"))
+def test_a_months_end_keeps_only_the_year_its_quote_writes(source_type, quote, claimed, date):
+    assert deadline(source_type, quote, claimed, "2025-11-10T09:00:00+09:00") == date
+
+
+def deadline(source_type, quote, claimed, written):
     corpus = SimpleNamespace(people={}, chunks={"chunk": {"text": f"{FORMAL} {quote}"}}, records={
-        "source": {"source_type": source_type, "occurred_at": "2026-07-10T09:00:00+09:00", "updated_at": None}})
+        "source": {"source_type": source_type, "occurred_at": written, "updated_at": None}})
     row = {"chunk": 1, "project": FORMAL, "attribute": "deadline", "value": {"date": claimed, "what": "중간보고서"}, "quote": quote}
     claim = claims.checked(row, "source", {1: "chunk"}, corpus, {claims.key(FORMAL): FORMAL})
-    assert (claim and claim.value) == ({"date": date, "what": "중간보고서"} if date else None)
+    return claim and claim.value["date"]
 
 
 def test_a_line_separator_inside_a_quote_leaves_the_reply_readable(tmp_path, profile):
