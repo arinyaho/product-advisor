@@ -13,15 +13,18 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import NamedTuple
+from functools import wraps
 import shutil
 import stat
 import sys
+import time
 import unicodedata
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
-from lightrag import LightRAG, QueryParam, operate
+from lightrag import LightRAG, QueryParam, operate, lightrag as lightrag_module, pipeline as lightrag_pipeline
 from lightrag.constants import DEFAULT_MAX_ENTITY_TOKENS, DEFAULT_MAX_RELATION_TOKENS, DEFAULT_MAX_TOTAL_TOKENS
 from lightrag.kg.shared_storage import commit_manual_retry_request, get_namespace_data, get_namespace_lock, get_pipeline_ingress
 from lightrag.prompt import PROMPTS
@@ -513,22 +516,24 @@ class Models:
         if kind == "chat": payload["provider"]["require_parameters"] = True
         return amount + prices["request"] + .000001
 
-    async def request(self, kind, endpoint, payload, *, source_call=False):
-        fallback = self.embedding_fallback_url if kind == "embedding" and self.authorize else None
-        if self.ingestion and (kind == "chat" or self.authorize and self.config.get("external_provider") == "openrouter"):
-            if kind == "embedding":
-                await asyncio.sleep(1)
-                backoffs = INDEX_EMBEDDING_BACKOFF
-            else:
-                backoffs = (5,)
-            for backoff in backoffs:
-                output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback, source_call=source_call)
-                if delay is None:
-                    return output
-                fallback = None
-                await asyncio.sleep(delay)
-        output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback, source_call=source_call)
-        return output
+    async def request(self, kind, endpoint, payload, *, source_call=False, role=None):
+        with model_calls(role or kind):
+            fallback = self.embedding_fallback_url if kind == "embedding" and self.authorize else None
+            if self.ingestion and (kind == "chat" or self.authorize and self.config.get("external_provider") == "openrouter"):
+                if kind == "embedding":
+                    await asyncio.sleep(1)
+                    backoffs = INDEX_EMBEDDING_BACKOFF
+                else:
+                    backoffs = (5,)
+                for backoff in backoffs:
+                    output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback, source_call=source_call)
+                    if delay is None:
+                        return output
+                    fallback = None
+                    with clock_row(kind + "_retries"):
+                        await asyncio.sleep(delay)
+            output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback, source_call=source_call)
+            return output
 
     def authorize_dispatch(self):
         if self.authorize:
@@ -804,6 +809,89 @@ async def cached_call(user_prompt, use_llm_func, *, system_prompt=None, cache_ty
 operate.use_llm_func_with_cache = cached_call
 
 
+class Timing(NamedTuple):
+    clock: "StageClock | None"
+    stage: str | None
+
+
+# LightRAG's call queue runs each model call under the context of the code that queued it, so a call counts toward the stage that made it.
+TIMING = ContextVar("timing", default=Timing(None, None))
+
+
+class StageClock:
+    def __init__(self):
+        self.stages, self.running = {}, {}
+
+    @contextmanager
+    def __call__(self, name):
+        row = self.stages.setdefault(name, {"count": 0, "wall_seconds": 0., "summed_seconds": 0., "peak_concurrency": 0})
+        started = time.perf_counter()
+        running, since = self.running.get(name, (0, started))
+        self.running[name] = (running + 1, since)
+        row["count"] += 1
+        row["peak_concurrency"] = max(row["peak_concurrency"], running + 1)
+        try:
+            yield
+        finally:
+            ended = time.perf_counter()
+            running, since = self.running.pop(name)
+            row["summed_seconds"] += ended - started
+            if running > 1:
+                self.running[name] = (running - 1, since)
+            else:
+                row["wall_seconds"] += ended - since
+
+    def report(self):
+        return {name: {key: round(value, 3) for key, value in row.items()} for name, row in self.stages.items()}
+
+
+@contextmanager
+def timing():
+    clock = StageClock()
+    token = TIMING.set(Timing(clock, None))
+    try:
+        with clock("total"):
+            yield clock
+    finally:
+        TIMING.reset(token)
+
+
+def clock_row(name):
+    clock = TIMING.get().clock
+    return clock(name) if clock else nullcontext()
+
+
+@contextmanager
+def stage(name):
+    token = TIMING.set(TIMING.get()._replace(stage=name))
+    try:
+        with clock_row(name):
+            yield
+    finally:
+        TIMING.reset(token)
+
+
+def model_calls(role):
+    stage = TIMING.get().stage
+    return clock_row(f"{role}_calls" + (f"_in_{stage}" if stage else ""))
+
+
+def timed(name, function):
+    @wraps(function)
+    async def run(*args, **kwargs):
+        with stage(name):
+            return await function(*args, **kwargs)
+    return run
+
+
+# pipeline.py (per-source pipeline) and lightrag.py (serial insert) each import merge_nodes_and_edges by name, and description summaries run inside it.
+lightrag_pipeline.merge_nodes_and_edges = timed("merge", lightrag_pipeline.merge_nodes_and_edges)
+lightrag_module.merge_nodes_and_edges = timed("merge", lightrag_module.merge_nodes_and_edges)
+LightRAG._process_extract_entities = timed("extraction", LightRAG._process_extract_entities)
+# LightRAG's vector stores call the embedding model at flush, so embedding calls count under storage_flush.
+LightRAG._flush_storages = timed("storage_flush", LightRAG._flush_storages)
+
+
 def engine(directory, models, *, building=False, workspace=None, parallelism=1, extraction_profile=None, **options):
     prompts = nullcontext()
     if extraction_profile:
@@ -1059,7 +1147,8 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         if reusable(ready, prior, models, corpus.extraction_profile):
             pipeline_documents.update(ready.get("pipeline_documents", []))
             old = Corpus(prior, pipeline_documents)
-            shutil.copytree(previous / "index", directory / "index")
+            with stage("previous_generation"):
+                shutil.copytree(previous / "index", directory / "index")
             (directory / "index" / ready.get("workspace", "company-context")).rename(directory / "index" / workspace)
             withdrawn = set(old.document_ids.values()) - set(corpus.document_ids.values())
             if withdrawn:
@@ -1105,14 +1194,17 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         corpus = Corpus(snapshot, pipeline_documents)
     seeded = ()
     if response_stores:
-        seeded = seed_responses(response_stores, cache, [row["source_id"] for row in requested_snapshot["records"]])
-    rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism,
-                 extraction_profile=corpus.extraction_profile, **options)
-    await rag.initialize_storages()
+        with stage("seed_responses"):
+            seeded = seed_responses(response_stores, cache, [row["source_id"] for row in requested_snapshot["records"]])
+    with stage("open_storages"):
+        rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism,
+                     extraction_profile=corpus.extraction_profile, **options)
+        await rag.initialize_storages()
     try:
         if old:
-            await verify_chunks(old, rag)
-            await withdraw(rag, sorted(withdrawn))
+            with stage("previous_generation"):
+                await verify_chunks(old, rag)
+                await withdraw(rag, sorted(withdrawn))
             if getattr(models, "failed", False) or getattr(models, "access_denied", False):
                 raise ValueError("Model processing failed; this candidate cannot be published")
         if options:
@@ -1137,7 +1229,8 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
                             "total_sources": len(corpus.records), "model_calls": models.calls}
                 (directory / "progress.json").write_text(json.dumps(progress))
 
-            await reporting(rag.apipeline_process_enqueue_documents(), report)
+            with stage("indexing"):
+                await reporting(rag.apipeline_process_enqueue_documents(), report)
             await report()
             if getattr(models, "failed", False) or getattr(models, "saw_access_denial", False):
                 raise ValueError("Model processing failed; this candidate cannot be published")
@@ -1151,25 +1244,30 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
 
             for position, source_id in enumerate(pending, len(corpus.records) - len(pending) + 1):
                 chunks = [corpus.render(corpus.chunks[key]) for key in corpus.source_chunks[source_id]]
-                await reporting(rag.ainsert_custom_chunks(corpus.records[source_id]["text"], chunks,
-                                                          doc_id=corpus.document_ids[source_id]), report)
+                with stage("indexing"):
+                    await reporting(rag.ainsert_custom_chunks(corpus.records[source_id]["text"], chunks,
+                                                              doc_id=corpus.document_ids[source_id]), report)
                 if getattr(models, "failed", False) or getattr(models, "access_denied", False):
                     raise ValueError("Model processing failed; this candidate cannot be published")
                 progress.update(source_id_hash=digest(source_id), completed_sources=position)
                 await report()
-        await verify_chunks(corpus, rag)
+        with stage("verify_chunks"):
+            await verify_chunks(corpus, rag)
     finally:
-        await close_engine(rag)
+        with stage("close_engine"):
+            await close_engine(rag)
     if seeded:
         # A seeded row no chunk used may hold an edited record's earlier text. A used one names the chunk that first
         # produced it, so it is pointed at a current chunk that used it, as withdrawal and LightRAG's rebuild look it up there.
-        text_chunks = cache.with_name("kv_store_text_chunks.json")
-        users = {key: chunk for chunk, row in (json.loads(text_chunks.read_text()) if text_chunks.is_file() else {}).items()
-                 for key in row.get("llm_cache_list", [])}
-        rows = json.loads(cache.read_text())
-        cache.write_text(json.dumps({key: {**row, "chunk_id": users[key]} if key in seeded else row
-                                     for key, row in rows.items() if key not in seeded or key in users}, ensure_ascii=False))
-    keywords.write(corpus, directory / keywords.FILE)
+        with stage("seed_responses"):
+            text_chunks = cache.with_name("kv_store_text_chunks.json")
+            users = {key: chunk for chunk, row in (json.loads(text_chunks.read_text()) if text_chunks.is_file() else {}).items()
+                     for key in row.get("llm_cache_list", [])}
+            rows = json.loads(cache.read_text())
+            cache.write_text(json.dumps({key: {**row, "chunk_id": users[key]} if key in seeded else row
+                                         for key, row in rows.items() if key not in seeded or key in users}, ensure_ascii=False))
+    with stage("keyword_index"):
+        keywords.write(corpus, directory / keywords.FILE)
     ready = {"snapshot": corpus.version, "principal": corpus.principal, "source_count": len(corpus.records), "chunk_count": len(corpus.chunks), "config": index_config(models, corpus), "model_calls": models.calls, "workspace": workspace}
     if pipeline_documents:
         ready["pipeline_documents"] = sorted(pipeline_documents)

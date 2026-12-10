@@ -1,7 +1,7 @@
 """Private graph index for an already authorized Slack or Workspace snapshot."""
 import argparse
 import asyncio
-from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
+from contextlib import asynccontextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import ipaddress
@@ -101,11 +101,12 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
             return await super()._request_once(kind, endpoint, payload, backoff, fallback, **options)
         loop = asyncio.get_running_loop()
         for attempt in range(CHAT_RATE_LIMIT_RETRIES + 1):
-            while (remaining := self.cooldown_until - loop.time()) > 0 and not self.failed:
-                try:
-                    await asyncio.wait_for(self.model_failed.wait(), remaining)
-                except TimeoutError:
-                    await asyncio.sleep(uniform(0, COOLDOWN_RELEASE_SPREAD))
+            with context.clock_row(kind + "_retries") if attempt else nullcontext():
+                while (remaining := self.cooldown_until - loop.time()) > 0 and not self.failed:
+                    try:
+                        await asyncio.wait_for(self.model_failed.wait(), remaining)
+                    except TimeoutError:
+                        await asyncio.sleep(uniform(0, COOLDOWN_RELEASE_SPREAD))
             retry = self.chat_rate_limit if kind == "chat" and attempt < CHAT_RATE_LIMIT_RETRIES else None
             limited = False
 
@@ -505,13 +506,15 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         return {"claim_stage": None, "claims_dropped": 0, "claims_remaining": None, "claims_error": None}
 
     try:
-        summary = await build_generation(root, request["revision"], source, profile=profile, parallelism=parallelism,
-                                         plan=choose, claim=claim if read_claims else skip,
-                                         seed_store=seed_store)
+        with context.timing() as clock:
+            summary = await build_generation(root, request["revision"], source, profile=profile, parallelism=parallelism,
+                                             plan=choose, claim=claim if read_claims else skip,
+                                             seed_store=seed_store)
     finally:
         progress.unlink(missing_ok=True)
     return {**summary, "indexed": [row["source_id"] for row in plan["indexed"]],
-            "retained": [row["source_id"] for row in plan["retained"]], "remaining": plan["remaining"]}
+            "retained": [row["source_id"] for row in plan["retained"]], "remaining": plan["remaining"],
+            "stages": clock.report()}
 
 
 async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1, plan=None, claim=None,
@@ -530,16 +533,19 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         models = ConfiguredModels(config, max_calls=100000, budget=100000, ingestion=True)
         request = source
         if plan is not None:
-            source, previous = plan(models)
+            with context.stage("plan"):
+                source, previous = plan(models)
         await context.build(source, index, models, previous=previous, parallelism=parallelism,
                             response_stores=[root.parent / RESPONSE_STORE] + ([seed_store] if seed_store else []),
                             requested_snapshot=request)
         # Stored before the claim stage, so a batch stopped while it reads claims keeps its extraction.
         try:
-            context.save_responses(root.parent / RESPONSE_STORE, index, request)
+            with context.stage("save_responses"):
+                context.save_responses(root.parent / RESPONSE_STORE, index, request)
         except Exception as failure:
             print(f"Extraction responses were not stored: {failure!r}", file=sys.stderr)
-        corpus, rag = await context.open_index(index, ConfiguredModels(config))
+        with context.stage("open_index"):
+            corpus, rag = await context.open_index(index, ConfiguredModels(config))
         try:
             nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
             edges = await rag.chunk_entity_relation_graph.get_all_edges()
@@ -547,7 +553,8 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
                       "chunk_count": len(corpus.chunks), "node_count": len(nodes), "relation_count": len(edges)}
             counts["profile_id"] = profile[0]
             if claim is not None:
-                counts.update(await claim(corpus, rag, models, nodes))
+                with context.stage("claims"):
+                    counts.update(await claim(corpus, rag, models, nodes))
             counts["cut_off_replies"] = models.cut_off_replies
         finally:
             await context.close_engine(rag)

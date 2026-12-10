@@ -314,7 +314,7 @@ def test_batch_reuses_verified_generation_and_preserves_unchanged_record_identit
     assert result["source_count"] == 3
     assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2", "slack:3"], [], 0)
     assert json.loads((candidate / "ready.json").read_text()) == {
-        key: value for key, value in result.items() if key not in ("indexed", "retained", "remaining")}
+        key: value for key, value in result.items() if key not in ("indexed", "retained", "remaining", "stages")}
 
 
 def planned_batch(candidate, request, profile, workspace_sources=False):
@@ -1263,6 +1263,75 @@ def test_unchanged_batch_copies_previous_generation_and_deletes_nothing(tmp_path
     caches = [json.loads(next((root / "index").rglob("kv_store_llm_response_cache.json")).read_text())
               for root in (previous, candidate)]
     assert caches[0].keys() <= caches[1].keys()
+
+
+def test_build_batch_reply_times_each_stage_and_counts_the_model_calls_the_endpoint_answered(tmp_path, profile):
+    latency, seen = .05, {"extraction": 0, "summary": 0, "embedding": 0, "refused": 0}
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        if url.endswith("/embeddings"):
+            seen["embedding"] += 1
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": [1.] * SETTINGS["dimensions"]} for index in range(len(json["input"]))]})
+        prompt = json["messages"][-1]["content"]
+        if not seen["refused"]:
+            seen["refused"] += 1
+            return httpx.Response(429, headers={"Retry-After": "0"}, request=request, json={"error": {}})
+        seen["summary" if '{"Description"' in prompt else "extraction"] += 1
+        await asyncio.sleep(latency)
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": await MarkerModels().extract(prompt)}}]})
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    root = tmp_path / "generation-1"
+    root.mkdir(mode=0o700)
+    records = [marker_record(number, marker) for number, marker in enumerate(("FIRSTMARK", "SECONDMARK", "THIRDMARK"), 1)]
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        stages = asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "records": records,
+                                                      "read_claims": False}, parallelism=2, profile=profile))["stages"]
+    extraction, summaries = stages["chat_calls_in_extraction"], stages["chat_calls_in_merge"]
+    assert extraction["count"] == seen["extraction"] and summaries["count"] == seen["summary"] > 0
+    assert stages["chat_retries"]["count"] == seen["refused"] == 1
+    assert sum(row["count"] for name, row in stages.items() if name.startswith("embedding_calls_in_")) == seen["embedding"]
+    assert extraction["peak_concurrency"] == 2
+    assert extraction["summed_seconds"] >= seen["extraction"] * latency
+    assert extraction["summed_seconds"] / 2 <= extraction["wall_seconds"] <= extraction["summed_seconds"]
+    assert {"seed_responses", "open_storages", "indexing", "extraction", "merge",
+            "storage_flush", "close_engine", "save_responses", "open_index"} <= stages.keys()
+    assert all(row["wall_seconds"] <= stages["total"]["wall_seconds"] for row in stages.values())
+
+
+def test_an_embedding_the_backup_answers_counts_as_a_backup_call_under_the_stage_that_made_it(tmp_path, tmp_path_factory):
+    backup, seen = "http://ollama-backup:11434/v1", {"primary": 0, "backup": 0}
+    settings = tmp_path_factory.mktemp("backup-settings")
+    settings.chmod(0o700)
+    graph.private_textbooks.write(settings / "settings.json", {**SETTINGS, "embedding_backup_url": backup})
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        if url.endswith("/embeddings"):
+            if not url.startswith(backup):
+                seen["primary"] += 1
+                return httpx.Response(503, request=request, json={"error": {}})
+            seen["backup"] += 1
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": [1.] * SETTINGS["dimensions"]} for index in range(len(json["input"]))]})
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": await MarkerModels().extract(json["messages"][-1]["content"])}}]})
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    root = tmp_path / "generation-1"
+    root.mkdir(mode=0o700)
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        stages = asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "records": [marker_record(1, "FIRSTMARK")],
+                                                      "read_claims": False}, profile=graph.configured_profile(settings)))["stages"]
+    assert stages["embedding_calls_in_storage_flush"]["count"] == seen["primary"] > 0
+    assert stages["embedding_backup_calls_in_storage_flush"]["count"] == seen["backup"] == seen["primary"]
+    calls = [name for name in stages if "_calls" in name]
+    assert not [(name, other) for name in calls for other in calls if name != other and other in name]
 
 
 def generation(tmp_path, name, records, profile, previous=None, parallelism=1, models=MarkerModels, **fields):
