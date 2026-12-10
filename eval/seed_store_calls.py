@@ -1,8 +1,4 @@
-"""Count the model calls of an audience graph built from scratch, without and with the unified graph's store as `seed_store`.
-
-A synthetic corpus of fake Slack records is built into a unified graph, then a subset of it into an audience graph twice:
-once without `seed_store` and once with the unified graph's `extraction-responses.json`. A counting fake model and
-embedder stand in for every endpoint, so no request leaves the process. Run from the repository root:
+"""Count the model calls of an audience graph built from scratch, without and with the unified graph's store as `seed_store`; a counting fake stands in for every model, so no request leaves the process.
 
     PYTHONPATH=. python eval/seed_store_calls.py [--records 24] [--audience 12]
 """
@@ -81,6 +77,8 @@ def main():
     parser.add_argument("--records", type=int, default=24)
     parser.add_argument("--audience", type=int, default=12)
     args = parser.parse_args()
+    if not 0 < args.audience <= args.records:
+        parser.error("--audience must be between 1 and --records")
     records = [fake_record(number) for number in range(1, args.records + 1)]
     with tempfile.TemporaryDirectory() as temporary:
         base = Path(temporary)

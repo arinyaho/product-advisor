@@ -36,7 +36,7 @@ Install the pinned `mcp/requirements.txt` and pytest in your local environment. 
 
 Scripts that reproduce the measurements in [docs/experiments.md](../docs/experiments.md), and the recorded results of the pooled evaluation. Nothing here contains book text: questions are written by a model, results hold page numbers and section titles, and judgments hold a one-sentence reason.
 
-All scripts need `BOOK_PDF` (the book's PDF) and `OPENROUTER_API_KEY`, and run with this directory's requirements:
+All scripts except `seed_store_calls.py` need `BOOK_PDF` (the book's PDF) and `OPENROUTER_API_KEY`, and run with this directory's requirements:
 
 ```sh
 uv run --python 3.13 --with-requirements eval/requirements.txt python eval/<script>.py
@@ -53,6 +53,7 @@ Caches go to `eval/.cache/` (git-ignored). A first run of a script that builds a
 | `pooled/make_questions.py` | Writes 30 questions from passages sampled across the book (`gpt-5.4-mini`) | Under a cent |
 | `pooled/run_system.py NAME [--server DIR]` | Saves one server version's top 5 pages per question as `run_NAME.json` | One index build |
 | `pooled/judge.py [--baseline NAME]` | Judges every new (question, page) pair blind (`gemini-3.5-flash`), then reports nDCG@5, the first result's grade, and the paired difference against the baseline with a bootstrap interval | Cents per new run |
+| `seed_store_calls.py [--records N] [--audience M]` | The extraction, other model and embedding calls of an audience graph of `M` of `N` synthetic records built from scratch, without and with the unified graph's store as `seed_store`; run from the repository root with `PYTHONPATH=.` | None: a counting fake stands in for every model |
 
 `sets.py` holds the hand-labeled question sets; `common.py` holds page extraction, OpenRouter calls, and loading any version of `mcp/server.py`.
 
