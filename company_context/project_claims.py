@@ -384,8 +384,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     if stopped:
         detail = models.failure_detail or {}
         error, logged = models.failure_code or "local_extraction_failed", (logged or {}) | detail
-        if type(status := detail.get("http_status")) is int and status >= 400:
-            refused = {"claims_http_status": status, "claims_model_role": detail["model_role"]}
+        refused = {"claims_" + field: value for field, value in context.refusal(detail).items()}
     save(store, read, failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
     entries |= read
     failing = failures | failed

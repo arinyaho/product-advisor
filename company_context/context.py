@@ -332,6 +332,15 @@ def is_openrouter(url):
     return host(url) == "openrouter.ai"
 
 
+def refusal(detail):
+    """The HTTP status, model role and key of a failed call's detail, for a reply naming the call an endpoint refused: only
+    for a status from 400 to 599, the range a caller reads, so a status beyond it answers as an endpoint failure alone."""
+    status = (detail or {}).get("http_status")
+    if type(status) is not int or not 400 <= status <= 599:
+        return {}
+    return {field: detail[field] for field in ("http_status", "model_role", "key_source")}
+
+
 def retryable_chat_reply(receipt):
     if receipt.get("refusal_present") is not False:
         return False
@@ -555,6 +564,7 @@ class Models:
         headers = self.model_headers(kind)
         receipt = self.reserve(payload["model"], endpoint, reserve)
         receipt["status"] = "failed_cost_unknown"
+        receipt["key_sent"] = bool(headers)
         failure = "Configured model request failed; inspect the private receipt"
         try:
             async with httpx.AsyncClient(timeout=MODEL_TIMEOUT_SECONDS, follow_redirects=False, trust_env=False) as client:

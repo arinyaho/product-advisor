@@ -350,7 +350,7 @@ async def test_connection(root, request):
         result = await asyncio.wait_for(models.embed(["Product Advisor connection test."]), timeout=45)
     except RuntimeError:
         status = getattr(models, "last_receipt", {}).get("http_status")
-        if type(status) is int and status >= 400:
+        if type(status) is int and 400 <= status <= 599:
             raise ConnectionRefused(status, "none" if not key.strip() else "entered" if "key" in request else "saved") from None
         raise
     return {"ok": True, "role": role, "dimensions": int(result.shape[1])}
