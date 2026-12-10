@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import importlib.util
 import inspect
 from io import StringIO
 import json
@@ -80,6 +81,10 @@ JOINED_CLAIMS = (FUNDED, (FORMAL, "formal_name", FORMAL, NAMED), (FORMAL, "total
 JOINED = stating(*JOINED_CLAIMS)
 
 
+def stage():
+    return claims.stage(SyntheticModels.config)
+
+
 def build(tmp_path, name, records, models, profile, previous=None, parallelism=1, **fields):
     root = tmp_path / name
     root.mkdir(mode=0o700)
@@ -123,7 +128,7 @@ def test_a_document_and_a_thread_naming_it_by_its_stated_short_name_give_one_pro
     models, _ = chat(JOINED)
     root, _ = build(tmp_path, "generation", [DOCUMENT, THREAD], models, profile, parallelism=parallelism)
     assert listed(root, models, profile) == {
-        "claim_stage": claims.stage(), "stage_current": True, "pending_sources": 0, "unreadable_sources": 0, "failed_sources": [],
+        "claim_stage": stage(), "stage_current": True, "pending_sources": 0, "unreadable_sources": 0, "failed_sources": [],
         "evidence_attributes": list(claims.EVIDENCE), "projects": [unstated(sorted([FORMAL, SHORT]), DOCUMENT, THREAD) | {
             "formal_name": shown(DOCUMENT, value=FORMAL, quote=NAMED), "period": shown(DOCUMENT, **WHOLE, quote=PERIOD),
             "aliases": [shown(DOCUMENT, value=SHORT, quote=NAMED)],
@@ -141,7 +146,7 @@ def test_a_period_on_a_page_that_does_not_name_the_project_is_found(tmp_path, pr
 def test_a_project_whose_sources_state_no_client_funder_or_contract_is_not_listed(tmp_path, profile):
     models, _ = chat(stating())
     root, _ = build(tmp_path, "generation", [THREAD], models, profile)
-    assert listed(root, models, profile) == {"claim_stage": claims.stage(), "stage_current": True, "pending_sources": 0,
+    assert listed(root, models, profile) == {"claim_stage": stage(), "stage_current": True, "pending_sources": 0,
                                             "unreadable_sources": 0, "failed_sources": [],
                                             "evidence_attributes": list(claims.EVIDENCE), "projects": []}
 
@@ -197,7 +202,7 @@ def test_a_total_period_needs_the_year_and_month_of_each_end_as_a_pair_in_its_qu
     {"attribute": "client", "value": "미래기술진흥원"},
     {"attribute": "sector", "value": "government"},
     {"attribute": "kind", "value": "consulting"},
-    {"attribute": "participant_org", "value": {"name": "가온소프트", "role": "협력"}},
+    {"attribute": "participant_org", "value": {"name": "가온소프트", "role": "후원"}},
     {"attribute": "participant_org", "value": "가온소프트"},
     {"attribute": "researcher",
      "value": {"name": "가온소프트", "org": "가온소프트", "role": "연구원", "rate": None, "start": None, "end": None}},
@@ -227,8 +232,9 @@ def test_an_excluded_document_contributes_no_value_and_a_project_only_it_names_l
         "participant_orgs": [shown(thread, name="가온소프트", role="주관", quote=HOSTED)]}]
 
 
-@pytest.mark.parametrize(("constant", "changed"), (("STAGE_NUMBER", claims.STAGE_NUMBER + 1), ("PROMPT", claims.PROMPT + "\n")))
-def test_a_changed_claim_stage_reruns_only_the_stage(tmp_path, profile, monkeypatch, constant, changed):
+@pytest.mark.parametrize(("constant", "changed", "reads"), (("PROMPT", claims.PROMPT + "\n", 2), ("CODE", "0" * 64, 0)),
+                         ids=("a changed prompt reads every source", "changed code checks the stored replies"))
+def test_a_changed_claim_stage_reruns_only_the_stage(tmp_path, profile, monkeypatch, constant, changed, reads):
     models, sent = chat(JOINED)
     first, built = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
     assert len(sent["claims"]) == 2
@@ -238,8 +244,8 @@ def test_a_changed_claim_stage_reruns_only_the_stage(tmp_path, profile, monkeypa
     assert (sent["extraction"], sent["claims"]) == ([], [])
     monkeypatch.setattr(claims, constant, changed)
     third, rerun = build(tmp_path, "generation-3", [DOCUMENT, THREAD], models, profile, previous=second)
-    assert sent["extraction"] == [] and len(sent["claims"]) == 2
-    assert rerun["profile_id"] == built["profile_id"] and rerun["claim_stage"] == claims.stage() != built["claim_stage"]
+    assert sent["extraction"] == [] and len(sent["claims"]) == reads
+    assert rerun["profile_id"] == built["profile_id"] and rerun["claim_stage"] == stage() != built["claim_stage"]
     assert listed(second, models, profile)["stage_current"] is False
     assert listed(third, models, profile)["stage_current"] is True
 
@@ -260,18 +266,73 @@ def test_a_changed_stage_keeps_a_sources_old_claims_until_it_is_read_again(tmp_p
     models, sent = chat(JOINED)
     first, _ = build(tmp_path, "generation-1", [THREAD, DOCUMENT], models, profile)
     before = listed(first, models, profile)["projects"]
-    monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
     monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)
     second, built = build(tmp_path, "generation-2", [THREAD, DOCUMENT], models, profile, previous=first)
-    assert listed(second, models, profile) == {"claim_stage": claims.stage(), "stage_current": False, "pending_sources": 1,
+    assert listed(second, models, profile) == {"claim_stage": stage(), "stage_current": False, "pending_sources": 1,
                                               "unreadable_sources": 0, "failed_sources": [],
                                               "evidence_attributes": list(claims.EVIDENCE), "projects": before}
     assert (len(sent["claims"]), built["claims_remaining"]) == (3, 1)
     third, built = build(tmp_path, "generation-3", [THREAD, DOCUMENT], models, profile, previous=second)
     assert (len(sent["claims"]), built["claims_remaining"]) == (4, 0)
-    assert listed(third, models, profile) == {"claim_stage": claims.stage(), "stage_current": True, "pending_sources": 0,
+    assert listed(third, models, profile) == {"claim_stage": stage(), "stage_current": True, "pending_sources": 0,
                                              "unreadable_sources": 0, "failed_sources": [],
                                              "evidence_attributes": list(claims.EVIDENCE), "projects": before}
+
+
+def test_a_change_to_the_checks_alone_checks_the_stored_replies_again_with_no_model_call(tmp_path, profile, monkeypatch):
+    models, sent = chat(JOINED)
+    monkeypatch.setattr(claims, "MIN_QUOTE", 100)  # A check that drops every claim of these sources.
+    first, built = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
+    assert (listed(first, models, profile)["projects"], built["claims_dropped"], len(sent["claims"])) == ([], 4, 2)
+    monkeypatch.setattr(claims, "MIN_QUOTE", 8)
+    monkeypatch.setattr(claims, "CODE", "0" * 64)  # What the edit to the file gives.
+    second, rerun = build(tmp_path, "generation-2", [DOCUMENT, THREAD], models, profile, previous=first)
+    assert (len(sent["claims"]), rerun["claims_remaining"], rerun["claims_dropped"]) == (2, 0, 0)
+    assert about(second, models, profile)["period"] == shown(DOCUMENT, **WHOLE, quote=PERIOD)
+
+
+def test_a_check_only_batch_journals_each_source_it_checks_again_and_counts_it_in_progress(tmp_path, monkeypatch, capsys):
+    asked, seen, store = [], [], tmp_path / "generations" / graph.CLAIM_STORE
+    progress = tmp_path / "generations" / "generation-2" / "index" / "progress.json"
+
+    def claim(prompt, system):
+        asked.append(prompt)
+        return answered(JOINED(prompt, system))
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch = {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]}
+    run("build-batch", "generation-1", batch)
+    earlier = {source: entry["stage"] for source, entry in claims.load(store)["entries"].items()}
+    asked.clear()
+    monkeypatch.setattr(claims, "CODE", "0" * 64)  # What an edit to a check gives.
+    checks = claims.claims_of
+
+    def stopping(corpus, source, names, replies):
+        if seen:  # A stopped batch removes its candidate, so the progress is read before it stops.
+            seen.append(json.loads(progress.read_text()).get("rechecked_sources"))
+            raise Stopped
+        seen.append(source)
+        return checks(corpus, source, names, replies)
+
+    monkeypatch.setattr(claims, "claims_of", stopping)
+    with pytest.raises(Stopped):
+        run("build-batch", "generation-2", batch)
+    first, counted = seen
+    held = claims.load(store)["entries"]
+    assert {source for source, entry in held.items() if entry["stage"] != earlier[source]} == {first}
+    assert counted == 1
+    monkeypatch.setattr(claims, "claims_of", checks)
+    reply = json.loads(run("build-batch", "generation-3", batch))
+    assert (reply["claims_remaining"], asked) == (0, [])
+
+
+def test_another_chat_model_reads_every_source_again(tmp_path, profile):
+    models, sent = chat(JOINED)
+    first, _ = build(tmp_path, "generation-1", [DOCUMENT, THREAD], models, profile)
+    other = type("Other", (models,), {"config": {**models.config, "chat_model": "other"}})
+    build(tmp_path, "generation-2", [DOCUMENT, THREAD], other, profile, previous=first)
+    assert len(sent["claims"]) == 4
 
 
 def test_a_rebuild_from_scratch_reuses_the_stored_claims(tmp_path, profile):
@@ -455,6 +516,14 @@ def test_a_failed_claim_call_publishes_the_batch_and_neither_replies_nor_the_log
     assert json.loads(run("projects", "generation-2", {}))["pending_sources"] == 0
 
 
+def test_the_profile_names_the_claim_stage_a_build_batch_runs_and_projects_compares(tmp_path, monkeypatch, capsys):
+    run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(JOINED(prompt, system)))
+    built = json.loads(run("build-batch", "generation-1", {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT]}))
+    listed_now = json.loads(run("projects", "generation-1", {}))
+    assert json.loads(run("profile", "generation-1", {}))["claim_stage"] == built["claim_stage"] == listed_now["claim_stage"]
+    assert listed_now["stage_current"] is True
+
+
 def test_a_build_batch_that_does_not_read_claims_asks_no_claim_and_writes_no_claims_store(tmp_path, monkeypatch, capsys):
     asked = []
 
@@ -524,7 +593,7 @@ def test_a_source_whose_read_failed_in_the_last_two_builds_is_named_with_its_fai
     assert reads == ["document", "thread", "document", "thread", "thread"]
     assert named == [[], [failing(THREAD) | {"error": "claim_reply_refused", "failed_reads": 2}], []]
     assert json.loads(run("projects", "generation-2", {"exclude": [THREAD["source_id"]]}))["failed_sources"] == []
-    monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
     assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == []
 
 
@@ -622,6 +691,26 @@ def test_a_source_the_model_refuses_in_two_builds_is_named_and_the_other_source_
         failing(DOCUMENT) | {"error": "claim_reply_refused", "failed_reads": 2}]
 
 
+def test_a_reply_holding_a_lone_surrogate_fails_only_its_source_and_the_batch_publishes(tmp_path, monkeypatch, capsys):
+    asked = []
+
+    def claim(prompt, system):
+        asked.append("thread" if THREAD["text"] in prompt else "document")
+        # Half an emoji, which a chat server can send as a valid JSON escape and which no UTF-8 file can store.
+        content = JOINED(prompt, system) + ("\n참고: 일정 확정 \ud83d" if asked[-1] == "document" else "")
+        body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}).encode()
+        return httpx.Response(200, content=body, headers={"content-type": "application/json"})
+
+    run = served(tmp_path, monkeypatch, capsys, claim)
+    batch = {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]}
+    built = json.loads(run("build-batch", "generation-1", batch))
+    assert ("error" in built, built.get("claims_remaining"), built.get("claims_error")) == (False, 0, None)
+    run("build-batch", "generation-2", batch | after(tmp_path, 1))
+    assert sorted(asked) == ["document", "document", "thread"]
+    assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == [
+        failing(DOCUMENT) | {"error": "claim_reply_refused", "failed_reads": 2}]
+
+
 def test_a_rejected_request_fails_only_its_source_and_another_sources_retry_after_a_timeout_is_sent(
         tmp_path, monkeypatch, capsys):
     calls, rejected = [], []
@@ -692,7 +781,7 @@ def test_a_generation_and_failed_reads_of_an_earlier_stage_name_no_source_and_th
     store = generations / graph.CLAIM_STORE
     held = json.loads(store.read_text())
     for failure in held["failures"].values():
-        failure["stage"] = earlier
+        failure["read"] = earlier
     store.write_text(json.dumps(held, ensure_ascii=False))
     assert json.loads(run("projects", "generation-2", {}))["failed_sources"] == []
     run("build-batch", "generation-3", batch | after(tmp_path, 2))
@@ -996,10 +1085,11 @@ def test_a_batch_of_unchanged_records_writes_progress_with_the_generations_sourc
     run = served(tmp_path, monkeypatch, capsys, claim)
     batch = {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]}
     run("build-batch", "generation-1", batch)
-    monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
     run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")})
-    assert seen == [(0, None), (0, {"completed_sources": 2, "total_sources": 2, "model_calls": 1})]
-    assert json.loads((index / "progress.json").read_text()) == {"completed_sources": 2, "total_sources": 2, "model_calls": 2}
+    assert seen == [(0, None), (0, {"completed_sources": 2, "total_sources": 2, "model_calls": 1, "rechecked_sources": 0})]
+    assert json.loads((index / "progress.json").read_text()) == {
+        "completed_sources": 2, "total_sources": 2, "model_calls": 2, "rechecked_sources": 0}
 
 
 class Stopped(BaseException):
@@ -1151,7 +1241,7 @@ def test_storing_each_finished_source_writes_about_its_entry_not_the_whole_store
         return [{"entity_names": ["P"]} for _ in ids]
 
     class Models:
-        failed, failure_code = False, None
+        failed, failure_code, config = False, None, SyntheticModels.config
 
         async def extract(self, text, system_prompt=None, **kwargs):
             return "NONE"
@@ -1162,7 +1252,7 @@ def test_storing_each_finished_source_writes_about_its_entry_not_the_whole_store
     before = written()
     asyncio.run(claims.extract(corpus, SimpleNamespace(full_entities=SimpleNamespace(get_by_ids=get_by_ids)), Models(),
                                [{"id": "P", "entity_type": claims.PROJECT}], store, set(names) | set(json.loads(store.read_text())["entries"]),
-                               8, lambda: None, "a" * 64))
+                               8, lambda *_: None, "a" * 64))
     entry = len(json.dumps(claims.load(store)["entries"][names[0]], ensure_ascii=False).encode())
     assert written() - before <= store.stat().st_size + len(names) * 2 * entry
 
@@ -1543,8 +1633,11 @@ def test_a_total_budget_is_kept_only_when_the_quote_writes_it_in_원_or_with_its
     ("2년 차에 500,000원", 2, True),
     ("26년 차기 사업 예산\t500,000", 26, False),
     ("26년\t500,000", 26, False),
+    ("2026년도(1차)\t500,000", 1, True),
+    ("1차(2026)\t500,000", 1, True),
 ), ids=("N차년도", "a year the row does not state", "a calendar year with its 연차", "a calendar year alone",
-        "N년 차 spaced", "N년 차 before a particle", "a two-digit year before 차기", "a two-digit year alone"))
+        "N년 차 spaced", "N년 차 before a particle", "a two-digit year before 차기", "a two-digit year alone",
+        "a 년도 with its 연차", "a 연차 with its calendar year"))
 def test_a_years_budget_is_kept_only_when_its_quote_states_the_연차(tmp_path, profile, row, year, kept):
     document = DOCUMENT | {"text": f"{NAMED}\n{row}"}
     value = {"year": year, "start": None, "end": None, "amount": 500_000}
@@ -1814,12 +1907,51 @@ def test_a_month_and_day_without_a_year_count_from_a_message_forward_when_due_an
     assert (claim and claim.value) == kept
 
 
-@pytest.mark.parametrize("name", sorted(name for name, value in vars(claims).items()
-                                         if isinstance(value, re.Pattern) and name != "GENERIC"))  # Only `projects` uses it.
-def test_every_pattern_a_check_uses_is_in_the_stage_digest(monkeypatch, name):
-    before = claims.stage()
-    monkeypatch.setattr(claims, name, re.compile(getattr(claims, name).pattern + "|changed"))
-    assert claims.stage() != before
+def test_an_edit_to_a_check_function_changes_the_claim_stage(tmp_path):
+    source = Path(claims.__file__).read_text(encoding="utf-8")
+    condition = "    if type(value) is not int or value <= 0 or value not in stated:\n"
+    assert condition in source
+    edited = tmp_path / "edited_claims.py"
+    edited.write_text(source.replace(condition, condition.replace("value <= 0", "value < 0")), encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("edited_claims", edited)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.read_stage(SyntheticModels.config) == claims.read_stage(SyntheticModels.config)
+    assert module.stage(SyntheticModels.config) != stage()
+
+
+@pytest.mark.parametrize(("written", "edited"), (
+    ('f"[chunk {number}]\\n', 'f"[part {number}]\\n'),
+    ('"\\n\\n".join(f"[chunk', '"\\n".join(f"[chunk'),
+    ('PROMPT + " " + json.dumps(', 'PROMPT + "\\n" + json.dumps('),
+    ("if window and size + length > WINDOW_CHARACTERS:", "if window and size + length >= WINDOW_CHARACTERS:"),
+    ("window[:len(window) // 2]", "window[:(len(window) + 1) // 2]"),
+), ids=("the chunk label", "the join of chunks", "the system prompt", "the window packing", "the split of a cut-off window"))
+def test_an_edit_to_what_a_claim_call_sends_changes_the_read_digest(tmp_path, written, edited):
+    source = Path(claims.__file__).read_text(encoding="utf-8")
+    assert source.count(written) == 1
+    changed = tmp_path / "edited_request.py"
+    changed.write_text(source.replace(written, edited), encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("edited_request", changed)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.read_stage(SyntheticModels.config) != claims.read_stage(SyntheticModels.config)
+
+
+@pytest.mark.parametrize(("written", "edited"), (
+    ('    """A claim call\'s user message and system prompt."""\n', '    """The user message and system prompt of a claim call."""\n'),
+    ('    return text, PROMPT + " " + json.dumps(names, ensure_ascii=False)\n',
+     '    # The names follow the prompt.\n    return text, PROMPT + " " + json.dumps(names, ensure_ascii=False)  # one line\n'),
+), ids=("a docstring", "a comment"))
+def test_an_edit_to_a_comment_or_docstring_of_what_a_claim_call_sends_keeps_the_read_digest(tmp_path, written, edited):
+    source = Path(claims.__file__).read_text(encoding="utf-8")
+    assert source.count(written) == 1
+    changed = tmp_path / "edited_comment.py"
+    changed.write_text(source.replace(written, edited), encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("edited_comment", changed)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.read_stage(SyntheticModels.config) == claims.read_stage(SyntheticModels.config)
 
 
 OUTPUT_LIMIT = 8192
@@ -1942,6 +2074,21 @@ def test_a_row_takes_the_unit_a_header_in_another_chunk_of_its_window_states(tmp
     assert [row["amount"] for row in about(root, models, profile)["org_budgets"]] == amounts
 
 
+def test_a_half_of_a_split_window_takes_the_unit_a_header_in_the_other_half_states(tmp_path, profile):
+    replies, sizes = stating(FUNDED, (FORMAL, "org_budget", {"name": "가온소프트", "amount": 900_000_000}, GAON_ROW,
+                                        THOUSANDS)), []
+
+    def reply(window, system_prompt):
+        sizes.append(window.count("[chunk "))
+        full = replies(window, system_prompt)
+        return TruncatedResponse(full.partition("\n")[0]) if sizes[-1] == 2 else full
+
+    models = chat(reply)[0]
+    root, _ = build(tmp_path, "generation", [crossing()], models, profile)
+    assert sizes == [2, 1, 1]
+    assert [row["amount"] for row in about(root, models, profile)["org_budgets"]] == [900_000_000]
+
+
 @pytest.mark.parametrize(("quote", "year", "amount"), (
     ("구분 1차년도 2차년도 3차년도 합계 연구개발비 500,000 600,000 700,000 1,800,000", 1, 700_000_000),
     ("구분 1차년도 2차년도 3차년도 합계 연구개발비 500,000 600,000 700,000 1,800,000", 1, 500_000_000),
@@ -2001,9 +2148,110 @@ def test_a_rate_written_as_a_fraction_is_kept_as_its_percentage(claimed):
     "총 사업 수행기간: 2026.04.01 ~ 2028.12.31 (1차년도: 2026.04.01 ~ 2026.12.31)",
     "전체 연구개발기간은 2026.04.01 ~ 2028.12.31이며 2년차부터 확대한다.",
     "연구개발기간: 2026.04.01 ~ 2028.12.31 (연차별 협약 체결)",
+    "연구개발기간: 2026.04.01 ~ 2028.12.31 (연차평가는 매년 11월)",
+    "연구개발기간: 2026.04.01 ~ 2028.12.31, 연차 평가 후 계속 지원",
+    "연구개발기간: 2026.04.01 ~ 2028.12.31 (연차보고서 매년 제출)",
+    "연구개발기간: 2026.04.01 ~ 2028.12.31 (연차점검 결과에 따라 조정)",
+    "연구개발기간: 2026.04.01 ~ 2028.12.31, 연차 실적 점검 후 계속 지원",
 ))
-def test_a_total_period_is_kept_beside_a_years_after_any_total_period_phrase_or_beside_연차별(quote):
+def test_a_total_period_is_kept_beside_a_years_after_any_total_period_phrase_or_beside_연차별_연차평가_or_연차보고(quote):
     assert kept("total_period", WHOLE, quote) == WHOLE
+
+
+@pytest.mark.parametrize("quote", ("2026년도(1차) 연구개발기간: 2026.04.01 ~ 2026.12.31",
+                                   "1차(2026) 연구개발기간: 2026.04.01 ~ 2026.12.31",
+                                   "2026(1차) 연구개발기간: 2026.04.01 ~ 2026.12.31"))
+def test_a_period_labelled_by_a_calendar_year_and_its_연차_is_one_years(quote):
+    assert kept("total_period", FIRST_YEAR, quote) is None
+
+
+@pytest.mark.parametrize("role", ("참여", "협력"))
+def test_a_participating_or_cooperating_organization_keeps_its_role(role):
+    value = {"name": "가온소프트", "role": role}
+    assert kept("participant_org", value, f"{role}기관: 가온소프트") == value
+
+
+@pytest.mark.parametrize(("quote", "value", "stated"), (
+    ("총사업비(백만원) 1500.5", 1_500_500_000, 1_500_500_000),
+    ("총사업비(백만원) 1999.5", 1_999_500_000, None),
+), ids=("a number before any year", "a number that reads as a year and month"))
+def test_a_decimal_amount_is_no_year_and_month_before_1900(quote, value, stated):
+    assert kept("total_budget", value, quote) == stated
+
+
+@pytest.mark.parametrize(("source_type", "quote", "claimed", "date"), (
+    ("slack", "중간보고서는 6.30까지 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 6. 30.(화)까지 제출해 주세요.", "2026-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 6월말까지 제출해 주세요.", "2026-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 2월 말까지 제출해 주세요.", "2028-02-29", "2027-02-28"),
+    ("docs", "중간보고서는 2027년 6월말까지 제출한다.", "2027-06-30", "2027-06-30"),
+    ("docs", "중간보고서는 2028. 2월 말까지 제출한다.", "2028-02-29", "2028-02-29"),
+    ("docs", "중간보고서는 6월말까지 제출한다.", "2027-06-30", None),
+    ("slack", "중간보고서는 6월말까지 제출해 주세요.", "2027-06-29", None),
+    ("slack", "중간보고서는 6월 말씀드린 대로 제출해 주세요.", "2027-06-30", None),
+    ("slack", "중간보고서 점수는 6.30 이상이어야 합니다.", "2027-06-30", None),
+    ("slack", "중간보고서는 12월 말고 1월에 제출해 주세요.", "2026-12-31", None),
+    ("slack", "중간보고서는 12월 말고는 받지 않습니다.", "2026-12-31", None),
+    ("slack", "중간보고서는 12월 말곤 안 됩니다.", "2026-12-31", None),
+    ("slack", "중간보고서는 12월 말고, 1월에 제출해 주세요.", "2026-12-31", None),
+    ("slack", "중간보고서는 12월 말고. 1월에 제출해 주세요.", "2026-12-31", None),
+    ("slack", "중간보고서는 12월 말고요, 1월에 제출해 주세요.", "2026-12-31", None),
+    ("slack", "중간보고서는 12월 말고도 1월에 제출해도 됩니다.", "2026-12-31", None),
+    ("slack", "중간보고서는 12월 말구 1월에 제출해 주세요.", "2026-12-31", None),
+    ("slack", "중간보고서 일정은 6월 말한 대로 변동 없습니다.", "2027-06-30", None),
+    ("slack", "중간보고서 일정은 6월 말했듯이 변동 없습니다.", "2027-06-30", None),
+    ("slack", "중간보고서는 6월 말레이시아 출장 뒤에 제출해 주세요.", "2027-06-30", None),
+    ("slack", "중간보고서는 12월 말뭉치 구축 결과와 함께 제출해 주세요.", "2026-12-31", None),
+    ("slack", "중간보고서는 6월말고지 예정입니다.", "2027-06-30", None),
+    ("slack", "중간보고서는 6월 말경에 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 6월말일 기준으로 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 6월 말, 늦어도 7월 초에 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 2026년 6월 1일~6월말까지 제출해 주세요.", "2026-06-30", "2026-06-30"),
+    ("slack", "중간보고서는 2026년 1~6월말 실적을 담아 주세요.", "2026-06-30", "2026-06-30"),
+    ("slack", "중간보고서는 2026년 1~6월말 실적을 담아 주세요.", "2027-06-30", None),
+    ("slack", "중간보고서는 2026년 실적을 6월 30일까지 제출해 주세요.", "2027-06-30", None),
+    ("slack", "중간보고서는 v1.2까지 반영해서 제출해 주세요.", "2027-01-02", None),
+    ("slack", "중간보고서는 버전 2.10까지 반영해서 제출해 주세요.", "2027-02-10", None),
+    ("docs", "중간보고서는 6.30까지 제출한다.", "2027-06-30", None),
+), ids=("a month and day after a period", "with spaces and a weekday", "a month's end", "February's end",
+        "a month's end with its year", "a leap February's end with its year", "a document's month end needs its year",
+        "a day before the month's end", "말씀 is no end", "a decimal without 까지", "말고 is no end", "말고는 is no end",
+        "말곤 is no end", "말고 before a comma is no end", "말고 before a period is no end", "말고요 is no end",
+        "말고도 is no end", "말구 is no end", "말한 is no end", "말했듯이 is no end", "말레이시아 is no end", "말뭉치 is no end",
+        "a month end joined to 고지 is dropped", "a month end before 경", "a month end before 일", "a month end before a comma",
+        "a month end in a period whose start writes the year", "a month end in a range after the year",
+        "a month end whose year the quote contradicts", "a month and day whose year the quote contradicts",
+        "a version after v", "a version after 버전", "a document's month and day needs its year"))
+def test_a_deadline_written_as_a_dotted_month_and_day_or_a_months_end_is_read(source_type, quote, claimed, date):
+    assert deadline(source_type, quote, claimed, "2026-07-10T09:00:00+09:00") == date
+
+
+@pytest.mark.parametrize(("source_type", "quote", "claimed", "date"), (
+    ("slack", "중간보고서는 27년 6월말까지 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 '27.6월말까지 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 2027년도 6월말까지 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 2027년 상반기(6월말)까지 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 27년 6월 30일까지 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 27년 6월말까지 제출해 주세요.", "2026-06-30", None),
+    ("slack", "중간보고서는 2027년 상반기(6월말)까지 제출해 주세요.", "2026-06-30", None),
+    ("docs", "중간보고서는 27년 6월말까지 제출한다.", "2027-06-30", "2027-06-30"),
+    ("docs", "중간보고서는 '27.6월말까지 제출한다.", "2027-06-30", "2027-06-30"),
+    ("docs", "중간보고서는 2027년도 6월말까지 제출한다.", "2027-06-30", "2027-06-30"),
+    ("docs", "중간보고서는 2027년 상반기(6월말)까지 제출한다.", "2027-06-30", None),
+), ids=("a two-digit year with 년", "an apostrophe year", "a year with 년도", "a year before the half", "a two-digit year's day",
+        "a message's reply a year before its two-digit year", "a message's reply a year before the half's year",
+        "a document's two-digit year", "a document's apostrophe year", "a document's year with 년도",
+        "a document's month end apart from its year"))
+def test_a_months_end_keeps_only_the_year_its_quote_writes(source_type, quote, claimed, date):
+    assert deadline(source_type, quote, claimed, "2025-11-10T09:00:00+09:00") == date
+
+
+def deadline(source_type, quote, claimed, written):
+    corpus = SimpleNamespace(people={}, chunks={"chunk": {"text": f"{FORMAL} {quote}"}}, records={
+        "source": {"source_type": source_type, "occurred_at": written, "updated_at": None}})
+    row = {"chunk": 1, "project": FORMAL, "attribute": "deadline", "value": {"date": claimed, "what": "중간보고서"}, "quote": quote}
+    claim = claims.checked(row, "source", {1: "chunk"}, corpus, {claims.key(FORMAL): FORMAL})
+    return claim and claim.value["date"]
 
 
 def test_a_line_separator_inside_a_quote_leaves_the_reply_readable(tmp_path, profile):
@@ -2088,7 +2336,7 @@ def test_a_reread_that_writes_another_spelling_of_a_value_keeps_its_key(tmp_path
     for number in (1, 2):
         run("build-batch", f"generation-{number}", batch | ({"previous": str(tmp_path / "generations" / "generation-1")} if number == 2 else {}))
         read.append(json.loads(run("projects", f"generation-{number}", {}))["projects"][0])
-        monkeypatch.setattr(claims, "STAGE_NUMBER", claims.STAGE_NUMBER + 1)
+        monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
         spellings.pop(0)
     assert [(project["formal_name"]["value"], project["org_budgets"][0]["name"]) for project in read] == [
         (f"「{FORMAL}」", "(주)가온소프트"), (FORMAL, "가온소프트")]
