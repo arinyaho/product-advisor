@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import calendar
 from contextlib import contextmanager, suppress
@@ -37,8 +38,9 @@ END = re.compile(r"\.?\s*[~∼-]\s*(?:([0-9]{1,2})\s*[./]\s*([0-9]{1,2})(?![0-9]
 # A month and day: 6월 30일, 6/30, or 6.30 before 까지, as in 6.30까지 and 6. 30.(화)까지, since 6.30 alone is as often a number.
 YEARLESS = re.compile(r"(?<![0-9/])([0-9]{1,2})\s*(?:월\s*([0-9]{1,2})\s*일|/\s*([0-9]{1,2})(?![0-9/]))"
                       r"|(?<![0-9/.])([0-9]{1,2})\s*\.\s*([0-9]{1,2})\s*\.?(?=\s*(?:\([^()]*\)\s*)?까지)")
-# A month's end, as 6월말 or 2026년 6월 말, which states the month's last day; 6월 말씀드린 and 12월 말고 1월에 state none.
-MONTH_END = re.compile(r"(?<![0-9])(?:((?:19|20)[0-9]{2})\s*(?:년|[./-])\s*)?([0-9]{1,2})\s*월\s*말(?!씀|고|곤)")
+# A month's end, as 6월말 or 2026년 6월 말, which states the month's last day; 6월 말씀드린, 12월 말고 1월에 and 12월 말고는 state
+# none, while 6월말고지 is an end.
+MONTH_END = re.compile(r"(?<![0-9])(?:((?:19|20)[0-9]{2})\s*(?:년|[./-])\s*)?([0-9]{1,2})\s*월\s*말(?!씀|곤|고(?:\s|$|는))")
 # The 연차 a quote states: N차년도, N차연도 or N년차, or a calendar year with its 연차 in parentheses, as 2027(2차), 2026년도(1차)
 # or 1차(2026).
 ORDINAL = re.compile(r"(?<![0-9])([0-9]{1,2})\s*(?:차\s*[연년]도|년차|년\s+차" + WORD_END + r")"
@@ -182,9 +184,17 @@ CODE = context.digest(Path(__file__).read_text(encoding="utf-8"))
 
 def read_stage(config):
     """What a claim call's reply depends on, the code that writes the request included; a change reads every source again."""
-    return context.digest({"prompt": PROMPT, "request": [inspect.getsource(part) for part in (request, windows, rendered)],
+    return context.digest({"prompt": PROMPT, "request": [parsed(part) for part in (request, windows, rendered)],
                            "window": WINDOW_CHARACTERS, "names": MAX_NAMES, "chunk": context.CHUNK_CHARACTERS,
                            "model": context.chat_identity(config)})
+
+
+def parsed(function):
+    """A function's code without its docstring; comments never reach the tree, so neither edit reads every source again."""
+    tree = ast.parse(inspect.getsource(function)).body[0]
+    if ast.get_docstring(tree) is not None:
+        tree.body = tree.body[1:]
+    return ast.dump(tree)
 
 
 def stage(config):

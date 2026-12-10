@@ -1918,6 +1918,22 @@ def test_an_edit_to_what_a_claim_call_sends_changes_the_read_digest(tmp_path, wr
     assert module.read_stage(SyntheticModels.config) != claims.read_stage(SyntheticModels.config)
 
 
+@pytest.mark.parametrize(("written", "edited"), (
+    ('    """A claim call\'s user message and system prompt."""\n', '    """The user message and system prompt of a claim call."""\n'),
+    ('    return text, PROMPT + " " + json.dumps(names, ensure_ascii=False)\n',
+     '    # The names follow the prompt.\n    return text, PROMPT + " " + json.dumps(names, ensure_ascii=False)  # one line\n'),
+), ids=("a docstring", "a comment"))
+def test_an_edit_to_a_comment_or_docstring_of_what_a_claim_call_sends_keeps_the_read_digest(tmp_path, written, edited):
+    source = Path(claims.__file__).read_text(encoding="utf-8")
+    assert source.count(written) == 1
+    changed = tmp_path / "edited_comment.py"
+    changed.write_text(source.replace(written, edited), encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("edited_comment", changed)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.read_stage(SyntheticModels.config) == claims.read_stage(SyntheticModels.config)
+
+
 OUTPUT_LIMIT = 8192
 ENCODING = tiktoken.get_encoding("o200k_base")
 
@@ -2155,10 +2171,16 @@ def test_a_decimal_amount_is_no_year_and_month_before_1900(quote, value, stated)
     ("slack", "중간보고서는 6월 말씀드린 대로 제출해 주세요.", "2027-06-30", None),
     ("slack", "중간보고서 점수는 6.30 이상이어야 합니다.", "2027-06-30", None),
     ("slack", "중간보고서는 12월 말고 1월에 제출해 주세요.", "2026-12-31", None),
+    ("slack", "중간보고서는 12월 말고는 받지 않습니다.", "2026-12-31", None),
+    ("slack", "중간보고서는 6월말고지 예정입니다.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 6월말고시 예정입니다.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 6월 말고시 예정입니다.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서는 6월말고객에게 보냅니다.", "2027-06-30", "2027-06-30"),
     ("docs", "중간보고서는 6.30까지 제출한다.", "2027-06-30", None),
 ), ids=("a month and day after a period", "with spaces and a weekday", "a month's end", "February's end",
         "a month's end with its year", "a leap February's end with its year", "a document's month end needs its year",
-        "a day before the month's end", "말씀 is no end", "a decimal without 까지", "말고 is no end",
+        "a day before the month's end", "말씀 is no end", "a decimal without 까지", "말고 is no end", "말고는 is no end",
+        "a month end before 고지", "a month end before 고시", "a spaced month end before 고시", "a month end before 고객",
         "a document's month and day needs its year"))
 def test_a_deadline_written_as_a_dotted_month_and_day_or_a_months_end_is_read(source_type, quote, claimed, date):
     corpus = SimpleNamespace(people={}, chunks={"chunk": {"text": f"{FORMAL} {quote}"}}, records={
