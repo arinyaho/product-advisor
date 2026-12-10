@@ -1265,11 +1265,12 @@ def test_unchanged_batch_copies_previous_generation_and_deletes_nothing(tmp_path
     assert caches[0].keys() <= caches[1].keys()
 
 
-def generation(tmp_path, name, records, profile, previous=None, parallelism=1, models=MarkerModels):
-    """Build `records` as the sibling generation `name`, over `previous` when given."""
+def generation(tmp_path, name, records, profile, previous=None, parallelism=1, models=MarkerModels, **fields):
+    """Build `records` as the sibling generation `name`, over `previous` when given, with further request `fields`."""
     root = tmp_path / name
     root.mkdir(mode=0o700)
-    request = {"revision": "a" * 64, "build": "build-a", "records": records, **({"previous": str(previous)} if previous else {})}
+    request = {"revision": "a" * 64, "build": "build-a", "records": records, **({"previous": str(previous)} if previous else {}),
+               **fields}
     with patch.object(graph, "ConfiguredModels", models):
         asyncio.run(graph.build_batch(root, request, parallelism=parallelism, profile=profile))
     return root
@@ -1533,6 +1534,59 @@ def test_an_unreadable_store_counts_as_empty_and_is_rewritten(tmp_path, content,
     (tmp_path / "extraction-responses.json").write_text(content)
     first = generation(tmp_path, "generation-1", [marker_record(1, "KEPTMARK")], profile)
     assert stored_keys(tmp_path) == generation_extractions(first)
+
+
+def graph_directories(tmp_path):
+    """The directories of a unified graph and of an audience graph, each holding its own response store."""
+    for name in ("unified", "audience"):
+        (tmp_path / name).mkdir(mode=0o700)
+    return tmp_path / "unified", tmp_path / "audience"
+
+
+def test_an_audience_build_takes_its_sources_extractions_from_the_seed_store_and_nothing_else(tmp_path, profile):
+    MarkerModels.prompts = []
+    unified, audience = graph_directories(tmp_path)
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK"), marker_record(3, "HIDDENMARK")]
+    generation(unified, "generation-1", records, profile)
+    seed = unified / "extraction-responses.json"
+    before, modified = seed.read_bytes(), seed.stat().st_mtime_ns
+    MarkerModels.prompts.clear()
+    built = generation(audience, "generation-1", records[:2], profile, seed_store=str(seed))
+    assert extractions() == []
+    assert set(stored_responses(audience)) == {"slack:1", "slack:2"}
+    assert "HIDDENMARK" not in stored_text(built) + (audience / "extraction-responses.json").read_text()
+    assert (seed.read_bytes(), seed.stat().st_mtime_ns) == (before, modified)
+
+
+def test_the_graphs_own_row_wins_over_the_seed_stores_row_of_the_same_key(tmp_path, profile):
+    MarkerModels.prompts = []
+    unified, audience = graph_directories(tmp_path)
+    records = [marker_record(1, "FIRSTMARK")]
+    generation(unified, "generation-1", records, profile)
+    own = {source: {key: {**row, "return": row["return"].replace("FIRSTMARK", "OWNMARK")} for key, row in rows.items()}
+           for source, rows in stored_responses(unified).items()}
+    (audience / "extraction-responses.json").write_text(json.dumps(own))
+    MarkerModels.prompts.clear()
+    # The edited first reply changes the gleaning prompt that quotes it, so only the gleaning call is sent again.
+    built = generation(audience, "generation-1", records, profile, seed_store=str(unified / "extraction-responses.json"))
+    assert any("OWNMARK" in name for name in entities_and_relations(built)[0])
+    assert not any("FIRSTMARK" in name for name in entities_and_relations(built)[0])
+
+
+def test_a_missing_seed_store_counts_as_empty(tmp_path, profile):
+    MarkerModels.prompts = []
+    missing = tmp_path / "unified" / "extraction-responses.json"
+    generation(tmp_path, "generation-1", [marker_record(1, "FIRSTMARK")], profile, seed_store=str(missing))
+    assert MarkerModels.extracted() == {"FIRSTMARK"}
+    assert not missing.parent.exists()
+
+
+@pytest.mark.parametrize("seed_store", ("extraction-responses.json", "", 7))
+def test_a_seed_store_that_is_not_an_absolute_path_is_refused(tmp_path, profile, seed_store):
+    MarkerModels.prompts = []
+    with pytest.raises(ValueError, match="seed_store"):
+        generation(tmp_path, "generation-1", [marker_record(1, "FIRSTMARK")], profile, seed_store=seed_store)
+    assert MarkerModels.prompts == []
 
 
 def test_a_response_store_needs_the_requested_snapshot(tmp_path):

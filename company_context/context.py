@@ -960,11 +960,16 @@ def read_store(store):
     return rows if valid else {}
 
 
-def seed_responses(store, cache, sources):
-    """Add the stored rows of `sources` that `cache` lacks, and return their keys."""
+def seed_responses(stores, cache, sources):
+    """Add the rows of `sources` in `stores` that `cache` lacks, and return their keys; an earlier store's row of a key wins."""
     rows = json.loads(cache.read_text()) if cache.is_file() else {}
-    stored = read_store(store)
-    seeded = {key: row for source in sources for key, row in stored.get(source, {}).items() if key not in rows}
+    seeded = {}
+    for store in stores:
+        stored = read_store(store)
+        for source in sources:
+            for key, row in stored.get(source, {}).items():
+                if key not in rows:
+                    seeded.setdefault(key, row)
     cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     cache.write_text(json.dumps(rows | seeded, ensure_ascii=False))
     return seeded.keys()
@@ -1008,7 +1013,8 @@ async def reporting(work, report):
 
 
 async def build(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, response_store=None,
-                requested_snapshot=None):
+                requested_snapshot=None, seed_store=None):
+    """`seed_store`, another graph's response store, is only read: the build seeds from it after `response_store`."""
     if (response_store is None) != (requested_snapshot is None):
         raise ValueError("A response store and the requested snapshot go together")
     corpus = Corpus(snapshot)
@@ -1080,7 +1086,8 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
         corpus = Corpus(snapshot, pipeline_documents)
     seeded = ()
     if response_store:
-        seeded = seed_responses(response_store, cache, [row["source_id"] for row in requested_snapshot["records"]])
+        seeded = seed_responses([store for store in (response_store, seed_store) if store], cache,
+                                [row["source_id"] for row in requested_snapshot["records"]])
     rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism,
                  extraction_profile=corpus.extraction_profile, **options)
     await rag.initialize_storages()
