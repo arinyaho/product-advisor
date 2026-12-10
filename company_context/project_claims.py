@@ -87,6 +87,14 @@ LIABILITY = r"\)?(?:\([^()]*\))?\s*(?:법|보험)(?:에서|에|으로|로)?(?:�
 ROLE = re.compile(rf"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:PM|PL(?!{LIABILITY})|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
                   r"|담당자?|(?:사업|총괄)\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
 UNNAMED = ("미정", "공석", "미지정", "미배정", "없음", "추후", "예정", "TBD", "TBA", "TBC", "N/A")
+DASH = r"[-\u2010-\u2015\u2212]"
+# NFKC turns the compatibility jamo ㅇ (U+3147) into U+110B.
+PLACEHOLDER = re.compile(rf"([○◯〇●△□\u110b])(?:\s*\1)+|(?<![A-Za-z0-9])(?<![A-Za-z]{DASH})([OXx])(?:\s*\2)+(?![A-Za-z0-9])"
+                         rf"(?!{DASH}[A-Za-z])")
+BID = re.compile(r"투찰|(?:입찰|응찰|제안|견적)\s*가(?:격(?!\s*(?:평가|점수))|(?![격산점능치중]|이드))|입찰\s*금액|입찰액|입찰금(?!지)")
+GRANT_NUMBER = re.compile(rf"(?<![0-9A-Za-z])(?<![0-9A-Za-z]{DASH})(?:[A-Za-z]{{1,4}}{DASH})?(?:19|20)[0-9]{{2}}{DASH}"
+                          rf"(?:[0-9]{DASH}[0-9]{{4,}}|[0-9]{{5,}})(?![0-9])")
+DIGIT_DASH = re.compile(rf"(?<![0-9]){DASH}|{DASH}(?![0-9])")
 NAMED_KIND = re.compile(r"(?P<change_approval>변경\s*(?:승인|협약))|(?P<agreement_plan>협약|계획서)|(?P<proposal>제안서|신청서)")
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 # A 사업 has a customer, a funder or a contract, so `projects` lists a group only once a claim states one, and its reply names
@@ -104,20 +112,20 @@ The user message holds the source's text as chunks, each after a line "[chunk N]
 For each project in the list at the end of this message, report each of these that the text states. Write a name as written and a date as "YYYY-MM-DD", also a date written without its year or with two digits of it (6월 30일, 6.30까지, 27.6.30), and a month's end (6월말) as its last day.
 Write an amount as a whole number of 원, converting 천원, 만원, 백만원 or 억원 and an amount written in parts such as 15억 3천만원. A table's numbers are in the unit stated nearest above them, in its header or a cell, such as (단위: 천원): look for it, convert the number, and copy the text that states the unit as "unit_quote".
 - formal_name: the project's full official name.
-- total_period: the period of the whole project, as {"start": date, "end": date}. When a date has no day, take the first day of the month for the start and the last day of the month for the end. Never report the period of one year (1차년도, 2년차) or of one stage.
+- total_period: the period of the whole project, as {"start": date, "end": date}. When a date has no day, take the first day of the month for the start and the last day of the month for the end. Never report the period of one year (1차년도, 2년차), of one stage or of one work package.
 - alias: another name the text gives the project, such as the short name in "(이하 …)".
-- client: the body that orders or funds the project (발주처, 전문기관), or the buyer of a private deal.
+- client: the body that orders or funds the project (발주처, 전문기관), or the buyer of a private deal, by its name, never a sentence or a table's category cell (구분, 항목, 비목).
 - sector: "public" or "private", only when the quote names a public or private body or program.
 - kind: "rnd" for research and development, "service" for a 용역, "sale" for a sale of goods.
-- total_budget: the whole project's budget as stated (총사업비, 총 연구개발비), an amount.
-- org_budget: one organization's budget, one per organization row of a budget table, as {"name": name, "amount": amount}.
+- total_budget: the whole project's budget as stated (총사업비, 총 연구개발비), an amount, never the budget of one year, stage or work package, nor a bid, proposal or quoted price (입찰가, 투찰가, 제안가, 견적가).
+- org_budget: one organization's budget, one per organization row of a budget table, as {"name": name, "amount": amount}, the name from the row's organization cell, never its category cell (구분, 항목, 비목).
 - annual_budget: one year's budget, one per year (연차), as {"year": N, "start": date or null, "end": date or null, "amount": amount}, only when the quote states the year as N차년도 or N년차, or a calendar year with its 연차 as 2027(2차), 2026년도(1차) or 1차(2026), and no other year.
 - deadline: a stated due date, as {"date": date, "what": the report, evaluation or delivery due, as written without the verb}.
-- participant_org: an organization taking part, as {"name": name, "role": "주관", "공동", "위탁", "수요처", "협력" for a 협력기관, or "참여" for one the text calls only a 참여기관}.
+- participant_org: an organization taking part, as {"name": name, "role": "주관", "공동", "위탁", "수요처", "협력" for a 협력기관, or "참여" for one the text calls only a 참여기관}. A table row's value is the value of its column: a category cell (구분, 항목, 비목) is never an organization. 수요처 is an organization the text says will use or buy the project's result; a supplier or vendor the company buys from (공급사, 견적 업체) is never 수요처.
 - researcher: one row of a researcher table (참여연구원), as {"name": name, "org": the organization (소속기관) or null, "role": "책임" for a 연구책임자, 공동연구책임자 or 위탁연구책임자 and "참여" for any other researcher, "rate": the participation rate in percent (30 for 0.30 where no % is written) or null, "start": date or null, "end": date or null}.
 - manager: the person of the organization that keeps this source who runs the project (PM, 사업 담당), as their name alone without a title, only from a sentence or row that gives that person the role (PM: 홍가온, 사업책임자 홍가온, 홍가온 님이 PM을 맡습니다), and after a handover the new PM (PM이 홍가온 님에서 이나래 님으로 바뀝니다 gives 이나래); never a researcher, a person in charge of one task, or a participating organization's person.
 - document: what this source is, as {"kind": "proposal", "agreement_plan" (협약서 or 협약 사업계획서), "change_approval" (변경 승인) or "other", "date": the document's date or null}, quoting the sentence that names the kind (제안서, 신청서, 협약, 사업계획서, 변경 승인, 변경 협약), with the date when it states one; when the date stands on another line, as on a cover page, add a second document claim with the same kind that quotes the date's line.
-The list may hold a name that is not itself a project: a ticket, task, sprint, meeting, document or file, product, repository, team, a bare generic word (""" + ", ".join(ontology.GENERIC_WORDS) + """), or a stage or year of a project (1단계, 1차년도). Report nothing about such a name, and report what the text states of a stage or year under its project when the list holds it.
+The list may hold a name that is not itself a project: """ + ontology.NOT_PROJECT + """. Report nothing about such a name, and report what the text states of a stage, year or work package under its project when the list holds it.
 Write one JSON object per line and nothing else: {"chunk": N, "project": "<a name from the list, copied exactly>", "attribute": "<one of the above>", "value": <the value>, "quote": "<the sentence or table row that states it, copied exactly from chunk N>", "unit_quote": "<for an amount whose unit the quote does not write, the header or cell text that states it, copied exactly from any chunk, else null>"}.
 If the text states none of these, reply with exactly NONE.
 Projects:"""
@@ -217,12 +225,20 @@ def key(name):
 
 
 def name_key(name):
-    stated = key(name).casefold()
+    stated = DIGIT_DASH.sub("", re.sub(DASH, "-", key(name))).casefold()
     return next((stated.removesuffix(suffix) for suffix in SUFFIXES if stated.endswith(suffix)), stated)
 
 
+def placeholder(name):
+    return PLACEHOLDER.search(unicodedata.normalize("NFKC", name)) is not None
+
+
 def generic(name):
-    return GENERIC.fullmatch(name_key(name)) is not None
+    return GENERIC.fullmatch(name_key(name)) is not None or placeholder(name)
+
+
+def grant_numbers(name):
+    return {re.sub(r"[^0-9]", "", match[0]) for match in GRANT_NUMBER.finditer(unicodedata.normalize("NFKC", name))}
 
 
 async def project_names(corpus, rag, nodes):
@@ -518,7 +534,8 @@ def checked(row, source, window, corpus, names) -> Claim | None:
              if attribute in AMOUNTS else {})
     held, quote, unit_quote = normal(rendered(corpus, corpus.chunks[window[chunk]]["text"])), normal(quote), normal(unit_quote or "") or None
     if (len(quote) < MIN_QUOTE or quote not in held
-            or unit_quote is not None and all(unit_quote not in text for text in texts.values())):
+            or unit_quote is not None and all(unit_quote not in text for text in texts.values())
+            or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}")):
         return None
     try:
         before = [held[:held.index(quote)], *(texts[number] for number in sorted(texts, reverse=True) if number < chunk)]
@@ -605,7 +622,7 @@ def bare(word):
 
 
 def unnamed(name):
-    return not {bare(word) for word in re.split(r"[\s()\[\]{}<>]+", name)}.isdisjoint(map(bare, UNNAMED))
+    return placeholder(name) or not {bare(word) for word in re.split(r"[\s()\[\]{}<>]+", name)}.isdisjoint(map(bare, UNNAMED))
 
 
 def real_name(value, quote):
@@ -816,7 +833,7 @@ CHECKS = {
     "annual_budget": annual_budget,
     "deadline": lambda value, quote: fields(value, quote, date=lambda value, quote: day(value, quote, due=True), what=text),
     "participant_org": lambda value, quote: fields(value, quote, name=real_name, role=one_of(*ORGANIZATION_ROLES)),
-    "researcher": lambda value, quote: fields(value, quote, name=text, org=optional(text), role=one_of(*RESEARCHER_ROLES),
+    "researcher": lambda value, quote: fields(value, quote, name=text, org=optional(real_name), role=one_of(*RESEARCHER_ROLES),
                                               rate=nullable(rate)) | span(value, quote),
     "manager": manager,
     "document": lambda value, quote: fields(value, quote, kind=document_kind, date=optional(day)),
@@ -869,13 +886,17 @@ def groups(names, claims, named, declared):
     def join(first, second):
         parent[find(first)] = find(second)
 
-    spelled = {}
+    spelled, numbered = {}, {}
     for name in names:
         join(spelled.setdefault(name_key(name), name), name)
+        if len(numbers := grant_numbers(name)) == 1:
+            join(numbered.setdefault(*numbers, name), name)
     formal = {}
     for claim in claims:
         if claim.attribute not in ("formal_name", "alias") or generic(claim.value):
             continue
+        if len(numbers := grant_numbers(claim.value)) == 1:
+            join(numbered.setdefault(*numbers, claim.project), claim.project)
         stated = name_key(claim.value)
         if claim.attribute == "formal_name":
             join(formal.setdefault(stated, claim.project), claim.project)
@@ -890,6 +911,16 @@ def groups(names, claims, named, declared):
     for name in sorted(names):
         grouped.setdefault(find(name), []).append(name)
     return sorted(grouped.values())
+
+
+def names_itself(claim, own):
+    return claim.attribute in ("participant_org", "org_budget") and name_key(claim.value["name"]) in own
+
+
+def without_own_org(claim, own):
+    if claim.attribute == "researcher" and claim.value["org"] and name_key(claim.value["org"]) in own:
+        return claim._replace(value=claim.value | {"org": None})
+    return claim
 
 
 def same(value):
@@ -1013,6 +1044,9 @@ async def projects(corpus, rag, config, claimed: Claims, exclude, declared, appr
     listed = []
     for names in groups(held, found, named, declared):
         stated = [claim for claim in found if claim.project in names]
+        own = {name_key(name) for name in names} | {name_key(claim.value) for claim in stated
+                                                     if claim.attribute in ("formal_name", "alias") and not generic(claim.value)}
+        stated = [without_own_org(claim, own) for claim in stated if not names_itself(claim, own)]
         if not any(claim.attribute in EVIDENCE for claim in stated):
             continue
         project, conflicts = {"names": names}, []

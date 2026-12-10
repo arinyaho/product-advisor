@@ -8,7 +8,7 @@ The ontology lives in `company_context/ontology.py` as data: each entity type an
 
 | Entity type | Definition |
 |---|---|
-| Project | A business engagement with a customer, funder or contract: an R&D program with its funder (과제), a contracted service or task (용역, 과업) or a private deal with a buyer (사업). Named by its established short name. Not a project: a ticket, task, sprint, meeting, document or file, product, repository, team, a bare generic word (PoC, BMT, MOU), or a stage or year of a project (1단계, 1차년도), which goes in its project's description |
+| Project | A business engagement with a customer, funder or contract: an R&D program with its funder (과제), a contracted service or task (용역, 과업) or a private deal with a buyer (사업). Named by its established short name. Not a project: a ticket, task, sprint, meeting, document or file, product, repository, team, a bare generic word (PoC, BMT, MOU), a stage or year of a project (1단계, 1차년도), a work package of one (B1 …, also where the text writes it without its code) or its goal (목표), a deliverable or result a report names, a purchase of goods or its quotation (견적), a funding programme or 사업 category that funds many projects, or a designation or certification granted to a company (지정, 인증). A stage, year or work package goes in its project's description |
 | Organization | A customer, partner, agency, institution or company, and the company's own departments and teams |
 | Person | A named individual, by full name |
 | Requirement | A capability, condition or performance target imposed from outside by a customer, RFP, contract, program or regulation. Named as a short noun phrase without the project name or numbers; target values go in the description. Internal to-dos are not requirements |
