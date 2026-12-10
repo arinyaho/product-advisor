@@ -14,6 +14,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import stat
 import sys
 import unicodedata
 from urllib.parse import urlsplit
@@ -948,10 +949,30 @@ async def withdraw(rag, documents):
             raise ValueError("A withdrawn source could not be removed from the copied index")
 
 
-def read_store(store):
-    """Rows by source ID, then by LightRAG cache key; a store that cannot be read counts as empty."""
+def open_store(store):
+    """`store` open for reading, or None when it does not exist; anything but a regular file of ours that only we may read
+    is refused."""
     try:
-        rows = json.loads(store.read_text())
+        descriptor = os.open(store, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise ValueError("A response store must be a regular file") from error
+    opened = os.fstat(descriptor)
+    if not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid() or opened.st_mode & 0o077:
+        os.close(descriptor)
+        raise ValueError("A response store must be a regular file of ours that only we may read")
+    return open(descriptor)
+
+
+def read_store(store):
+    """Rows by source ID, then by LightRAG cache key; a store that is refused or cannot be read counts as empty."""
+    try:
+        stream = open_store(store)
+        if stream is None:
+            return {}
+        with stream:
+            rows = json.load(stream)
     except (OSError, ValueError):
         return {}
     valid = isinstance(rows, dict) and all(
@@ -961,7 +982,6 @@ def read_store(store):
 
 
 def seed_responses(stores, cache, sources):
-    """Add the rows of `sources` in `stores` that `cache` lacks, and return their keys; an earlier store's row of a key wins."""
     rows = json.loads(cache.read_text()) if cache.is_file() else {}
     seeded = {}
     for store in stores:
@@ -1012,10 +1032,9 @@ async def reporting(work, report):
             await asyncio.gather(task, return_exceptions=True)
 
 
-async def build(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, response_store=None,
-                requested_snapshot=None, seed_store=None):
-    """`seed_store`, another graph's response store, is only read: the build seeds from it after `response_store`."""
-    if (response_store is None) != (requested_snapshot is None):
+async def build(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, response_stores=None,
+                requested_snapshot=None):
+    if (not response_stores) != (requested_snapshot is None):
         raise ValueError("A response store and the requested snapshot go together")
     corpus = Corpus(snapshot)
     directory = Path(directory)
@@ -1085,9 +1104,8 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
     if pipeline_documents:
         corpus = Corpus(snapshot, pipeline_documents)
     seeded = ()
-    if response_store:
-        seeded = seed_responses([store for store in (response_store, seed_store) if store], cache,
-                                [row["source_id"] for row in requested_snapshot["records"]])
+    if response_stores:
+        seeded = seed_responses(response_stores, cache, [row["source_id"] for row in requested_snapshot["records"]])
     rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism,
                  extraction_profile=corpus.extraction_profile, **options)
     await rag.initialize_storages()

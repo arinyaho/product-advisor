@@ -449,8 +449,12 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
     if not isinstance(build_id, str) or not 0 < len(build_id) <= 128 or not build_id.isprintable():
         raise ValueError("Invalid build")
     seed_store = request.get("seed_store")
-    if seed_store is not None and not (isinstance(seed_store, str) and os.path.isabs(seed_store)):
-        raise ValueError("seed_store must be an absolute path")
+    if seed_store is not None:
+        if not (isinstance(seed_store, str) and os.path.isabs(seed_store)):
+            raise ValueError("seed_store must be an absolute path")
+        seed_store = Path(seed_store)
+        if stream := context.open_store(seed_store):
+            stream.close()
     source = snapshot(request, workspace_sources=workspace_sources)
     previous = prior = None
     if "previous" in request:
@@ -503,7 +507,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
     try:
         summary = await build_generation(root, request["revision"], source, profile=profile, parallelism=parallelism,
                                          plan=choose, claim=claim if read_claims else skip,
-                                         seed_store=Path(seed_store) if seed_store else None)
+                                         seed_store=seed_store)
     finally:
         progress.unlink(missing_ok=True)
     return {**summary, "indexed": [row["source_id"] for row in plan["indexed"]],
@@ -528,7 +532,8 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         if plan is not None:
             source, previous = plan(models)
         await context.build(source, index, models, previous=previous, parallelism=parallelism,
-                            response_store=root.parent / RESPONSE_STORE, requested_snapshot=request, seed_store=seed_store)
+                            response_stores=[root.parent / RESPONSE_STORE] + ([seed_store] if seed_store else []),
+                            requested_snapshot=request)
         # Stored before the claim stage, so a batch stopped while it reads claims keeps its extraction.
         try:
             context.save_responses(root.parent / RESPONSE_STORE, index, request)
