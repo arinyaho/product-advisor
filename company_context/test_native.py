@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from starlette.testclient import TestClient
 
-from company_context.context import Corpus, build, close_engine, digest, engine, open_index, search
+from company_context.context import Corpus, LightRAG, build, close_engine, digest, engine, open_index, search
 from company_context.server import create_app
 from company_context.test_context import corpus, record
 
@@ -241,6 +241,28 @@ def test_parallel_build_extends_legacy_index_and_overlaps_extraction(tmp_path):
                 assert {row["source_id"] for row in result["results"]} == set(expected.records)
         finally:
             await close_engine(rag)
+
+    asyncio.run(run())
+
+
+def test_a_build_stopped_while_it_writes_its_stores_cannot_be_resumed(tmp_path, monkeypatch):
+    class Stopped(BaseException):
+        pass
+
+    async def stop(*_):
+        raise Stopped
+
+    async def run():
+        models = SyntheticModels()
+        expected = corpus([record("first", text="First document."), record("second", text="Second document.")])
+        checkpoint = tmp_path / "checkpoint"
+        with monkeypatch.context() as patched:
+            patched.setattr(LightRAG, "_insert_done", stop)
+            with pytest.raises(Stopped):
+                await build(expected.snapshot, checkpoint, models, parallelism=2)
+        resumed = {**expected.snapshot, "collection": {**expected.snapshot.get("collection", {}), "resumed_from": expected.version}}
+        with pytest.raises(ValueError, match="stopped while it wrote its stores"):
+            await build(resumed, tmp_path / "candidate", models, parallelism=2, resume=checkpoint)
 
     asyncio.run(run())
 

@@ -1303,6 +1303,20 @@ def test_build_batch_reply_times_each_stage_and_counts_the_model_calls_the_endpo
     assert all(row["wall_seconds"] <= stages["total"]["wall_seconds"] for row in stages.values())
 
 
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_batch_writes_its_stores_as_often_however_many_records_it_holds(tmp_path, parallelism, profile):
+    def flushes(name, markers):
+        root = tmp_path / name
+        root.mkdir(mode=0o700)
+        records = [marker_record(number, marker) for number, marker in enumerate(markers, 1)]
+        with patch.object(graph, "ConfiguredModels", MarkerModels):
+            stages = asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "records": records,
+                                                          "read_claims": False}, parallelism=parallelism, profile=profile))["stages"]
+        return stages["storage_flush"]["count"]
+
+    assert flushes("one", ["FIRSTMARK"]) == flushes("five", ["FIRSTMARK", "SECONDMARK", "THIRDMARK", "FOURTHMARK", "FIFTHMARK"])
+
+
 def test_an_embedding_the_backup_answers_counts_as_a_backup_call_under_the_stage_that_made_it(tmp_path, tmp_path_factory):
     backup, seen = "http://ollama-backup:11434/v1", {"primary": 0, "backup": 0}
     settings = tmp_path_factory.mktemp("backup-settings")

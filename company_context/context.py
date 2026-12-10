@@ -1,7 +1,7 @@
 """Source-preserving snapshots and native LightRAG retrieval for an internal service."""
 
 import asyncio
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
@@ -50,6 +50,7 @@ CHAT_REFUSALS = {"content_filter", "refusal", "safety"}
 CHAT_TIMEOUTS = {"ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout"}
 CHUNK_CHARACTERS = 1600
 PROGRESS_SECONDS = 3
+FLUSHING = "flushing"
 MAX_SNAPSHOT_RECORDS = 100_000
 MAX_SNAPSHOT_CHARACTERS = 300_000_000
 JIRA_TENANT = re.compile(r"[a-z0-9-]+\.atlassian\.net")
@@ -987,6 +988,8 @@ def validate_checkpoint(corpus, models, checkpoint, parallelism):
     config_path = checkpoint / "checkpoint-config.json"
     if not config_path.is_file() or digest(json.loads(config_path.read_text())) != digest(index_config(models, corpus)):
         raise ValueError("The checkpoint index configuration is missing or differs from the reviewed configuration")
+    if (checkpoint / FLUSHING).exists():
+        raise ValueError("The checkpoint stopped while it wrote its stores")
     index = (checkpoint / "index").resolve()
     workspace = index / ("company-" + digest(str(index))[:20])
     statuses = json.loads((workspace / "kv_store_doc_status.json").read_text())
@@ -1105,6 +1108,34 @@ def save_responses(store, directory, requested_snapshot):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(partial, store)
+
+
+@asynccontextmanager
+async def one_flush(rag, directory):
+    """Hold LightRAG's store writes while documents are indexed, then write every store once.
+
+    LightRAG writes every changed store after each document and the JSON stores rewrite themselves whole, so a batch's
+    writes would grow with its documents times the size of the graph. Held writes stay in memory, and a vector store
+    embeds what it holds when it is written, so each changed row is embedded once. The stores are written one after
+    another, so FLUSHING marks the write: a build stopped during it leaves a checkpoint that recovery refuses."""
+    storages = rag._index_storages()
+
+    async def held(*_):
+        pass
+
+    rag._flush_storages = held
+    for storage in storages:
+        storage.index_done_callback = held
+    try:
+        yield
+    finally:
+        del rag._flush_storages
+        for storage in storages:
+            del storage.index_done_callback
+        marker = directory / FLUSHING
+        marker.touch(mode=0o600)
+        await rag._insert_done()
+        marker.unlink()
 
 
 async def reporting(work, report):
@@ -1230,7 +1261,8 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
                 (directory / "progress.json").write_text(json.dumps(progress))
 
             with stage("indexing"):
-                await reporting(rag.apipeline_process_enqueue_documents(), report)
+                async with one_flush(rag, directory):
+                    await reporting(rag.apipeline_process_enqueue_documents(), report)
             await report()
             if getattr(models, "failed", False) or getattr(models, "saw_access_denial", False):
                 raise ValueError("Model processing failed; this candidate cannot be published")
@@ -1242,15 +1274,16 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
                 progress["model_calls"] = models.calls
                 (directory / "progress.json").write_text(json.dumps(progress))
 
-            for position, source_id in enumerate(pending, len(corpus.records) - len(pending) + 1):
-                chunks = [corpus.render(corpus.chunks[key]) for key in corpus.source_chunks[source_id]]
-                with stage("indexing"):
-                    await reporting(rag.ainsert_custom_chunks(corpus.records[source_id]["text"], chunks,
-                                                              doc_id=corpus.document_ids[source_id]), report)
-                if getattr(models, "failed", False) or getattr(models, "access_denied", False):
-                    raise ValueError("Model processing failed; this candidate cannot be published")
-                progress.update(source_id_hash=digest(source_id), completed_sources=position)
-                await report()
+            async with one_flush(rag, directory):
+                for position, source_id in enumerate(pending, len(corpus.records) - len(pending) + 1):
+                    chunks = [corpus.render(corpus.chunks[key]) for key in corpus.source_chunks[source_id]]
+                    with stage("indexing"):
+                        await reporting(rag.ainsert_custom_chunks(corpus.records[source_id]["text"], chunks,
+                                                                  doc_id=corpus.document_ids[source_id]), report)
+                    if getattr(models, "failed", False) or getattr(models, "access_denied", False):
+                        raise ValueError("Model processing failed; this candidate cannot be published")
+                    progress.update(source_id_hash=digest(source_id), completed_sources=position)
+                    await report()
         with stage("verify_chunks"):
             await verify_chunks(corpus, rag)
     finally:
