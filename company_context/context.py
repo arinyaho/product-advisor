@@ -25,6 +25,10 @@ from uuid import uuid4
 
 import httpx
 from lightrag import LightRAG, QueryParam, operate, lightrag as lightrag_module, pipeline as lightrag_pipeline
+from lightrag.kg.json_doc_status_impl import JsonDocStatusStorage
+from lightrag.kg.json_kv_impl import JsonKVStorage
+from lightrag.kg.nano_vector_db_impl import NanoVectorDBStorage
+from lightrag.kg.networkx_impl import NetworkXStorage
 from lightrag.constants import DEFAULT_MAX_ENTITY_TOKENS, DEFAULT_MAX_RELATION_TOKENS, DEFAULT_MAX_TOTAL_TOKENS
 from lightrag.kg.shared_storage import (commit_manual_retry_request, get_namespace_data, get_namespace_lock, get_pipeline_ingress,
                                         set_all_update_flags, try_initialize_namespace)
@@ -989,6 +993,27 @@ async def stop_model_calls(rag):
         if hasattr(function, "shutdown"):
             await function.shutdown()
     await rag.embedding_func.func.shutdown()
+
+
+# LightRAG 1.5.7 fixes each store's file when it constructs the store, in these attributes.
+STORE_FILES = {JsonKVStorage: "_file_name", JsonDocStatusStorage: "_file_name", NanoVectorDBStorage: "_client_file_name",
+               NetworkXStorage: "_graphml_xml_file"}
+
+
+def retarget(rag, folder):
+    """Point every store of the open `rag` at a file of the same name in `folder`, so its next flush writes every store
+    there in full and none where it wrote before."""
+    folder.mkdir(mode=0o700, parents=True)
+    for storage in rag._index_storages():
+        name = STORE_FILES[type(storage)]
+        path = str(folder / Path(getattr(storage, name)).name)
+        setattr(storage, name, path)
+        if isinstance(storage, NanoVectorDBStorage):
+            # The client saves to its own copy of the path.
+            storage._client.storage_file = str(folder / Path(storage._client.storage_file).name)
+        elif not isinstance(storage, NetworkXStorage):
+            # JSON stores write only when marked changed; the graph and vector stores always write.
+            storage.storage_updated.value = True
 
 
 async def close_engine(rag):

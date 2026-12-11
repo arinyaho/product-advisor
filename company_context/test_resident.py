@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -13,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 import zlib
 
 import httpx
+from lightrag import LightRAG
 import pytest
 
 from company_context import context, private_slack_graph as graph, project_claims
@@ -89,6 +91,27 @@ def test_a_read_opens_a_generation_without_the_stores_only_builds_use_and_writes
     reply = json.loads(process.stdout.splitlines()[-1])
     assert reply == {"held": {"llm_response_cache": 0, "full_docs": 0, "full_relations": 0}, "found": 1, "packed": 1}
     assert files(directory) == before
+
+
+def test_a_kept_build_engine_writes_every_store_into_the_next_generation_and_leaves_the_last_one_as_it_was(tmp_path):
+    """The build mode relies on LightRAG 1.5.7's private attributes that name each store's file: this fails when one is gone
+    or no longer decides where its store writes, so an upgrade cannot write into a published generation."""
+    async def run():
+        first = await build(corpus([record(text="The pilot evaluation was completed.")]).snapshot, tmp_path / "first",
+                            SyntheticModels())
+        last = tmp_path / "last" / "index"
+        shutil.copytree(tmp_path / "first" / "index", last)
+        rag = context.engine(last, SyntheticModels(), building=True, workspace=first["workspace"])
+        await rag.initialize_storages()
+        before = files(last)
+        context.retarget(rag, tmp_path / "next")
+        await LightRAG._flush_storages(rag, rag._index_storages())
+        await context.stop_model_calls(rag)
+        return before, files(last)
+
+    before, after = asyncio.run(run())
+    assert after == before
+    assert files(tmp_path / "next") == {name.rpartition("/")[2]: digest for name, digest in before.items()} and len(before) == 12
 
 
 ORGANIZATION, PROJECT = re.compile(r"\b[A-Z][a-z]+corp\b"), re.compile(r"\b[A-Z][a-z]+ Project\b")
