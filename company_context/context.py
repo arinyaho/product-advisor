@@ -40,6 +40,10 @@ from company_context import keywords, ontology
 ENGINE_VERSION = "1.5.7"
 MODEL_TIMEOUT_SECONDS = 180
 INDEX_EMBEDDING_BACKOFF = (30, 60, 120, 240)
+# Texts per embedding call. LightRAG cuts each text to 8192 tokens (max_token_size below), so a call holds at most 262,144
+# tokens, under the 300,000 per request that OpenAI-compatible embedding APIs commonly allow; OpenRouter documents no limit
+# of its own beyond each model's per-text context. LightRAG 1.5.7 sends 10.
+EMBEDDING_TEXTS_PER_CALL = 32
 CHAT_FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call", "error", "refusal"}
 CHAT_NATIVE_STOPS = (None, "stop", "end_turn", "stop_sequence")
 CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
@@ -930,7 +934,7 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
             # ponytail: an unpaced embedding 429 is not waited out, so embeddings stay at the four concurrent calls
             # production has run without one; give them the chat retry before raising this.
             llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else min(parallelism, 4),
-            max_parallel_insert=parallelism,
+            max_parallel_insert=parallelism, embedding_batch_num=EMBEDDING_TEXTS_PER_CALL,
             **options,
             default_embedding_timeout=embedding_timeout,
             enable_llm_cache=building, enable_llm_cache_for_entity_extract=building,

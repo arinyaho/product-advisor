@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from contextlib import contextmanager
 import json
 import logging
@@ -10,11 +11,13 @@ import signal
 import stat
 import subprocess
 import sys
+import zlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import networkx
+import numpy as np
 import pytest
 
 from company_context import context, private_slack_graph as graph
@@ -1405,6 +1408,39 @@ def test_an_embedding_the_backup_answers_counts_as_a_backup_call_under_the_stage
     assert stages["embedding_backup_calls_in_storage_flush"]["count"] == seen["backup"] == seen["primary"]
     calls = [name for name in stages if "_calls" in name]
     assert not [(name, other) for name in calls for other in calls if name != other and other in name]
+
+
+def test_a_batch_embeds_32_texts_per_call_and_stores_the_vector_each_text_has_alone(tmp_path, profile):
+    def alone(text):
+        vector = np.random.default_rng(zlib.crc32(text.encode())).standard_normal(SETTINGS["dimensions"])
+        return vector / np.linalg.norm(vector)
+
+    sizes = []
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        if url.endswith("/embeddings"):
+            sizes.append(len(json["input"]))
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": alone(text).tolist()} for index, text in enumerate(json["input"])]})
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": await MarkerModels().extract(json["messages"][-1]["content"])}}]})
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    root = tmp_path / "generation-1"
+    root.mkdir(mode=0o700)
+    # Forty markers make forty topic entities and eighty relations, so each vector store holds more than one call's texts.
+    markers = [f"{chr(65 + i // 26)}{chr(65 + i % 26)}MARK" for i in range(40)]
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "read_claims": False,
+                                             "records": [marker_record(1, " ".join(markers))]}, parallelism=2, profile=profile))
+    assert max(sizes) == 32 and sum(sizes) > 64
+    stored = [row for path in (root / "index").rglob("vdb_*.json") for row in json.loads(path.read_text())["data"]]
+    assert len(stored) == sum(sizes)
+    for row in stored:
+        vector = np.frombuffer(zlib.decompress(base64.b64decode(row["vector"])), dtype=np.float16)
+        assert np.array_equal(vector, alone(row["content"]).astype(np.float32).astype(np.float16))
 
 
 def generation(tmp_path, name, records, profile, previous=None, parallelism=1, models=MarkerModels, **fields):
