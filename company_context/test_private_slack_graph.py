@@ -647,6 +647,7 @@ SOURCE_TEXT_CODE = int.from_bytes(b"synthetic private source text", "big")
 ])
 def test_a_model_http_failure_answers_its_status_and_logs_the_provider_error_type_without_text(
         tmp_path, monkeypatch, capsys, provider_error, logged):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
     settings = tmp_path / "settings"
     settings.mkdir(mode=0o700)
     graph.private_textbooks.write(settings / "settings.json", SETTINGS)
@@ -1023,7 +1024,7 @@ def test_a_terminal_failure_releases_requests_waiting_on_cooldown(monkeypatch):
                 return httpx.Response(429, headers={"Retry-After": "15"}, request=request, json={"error": {}})
             second_started.set()
             await asyncio.sleep(.02)
-            return httpx.Response(503, request=request, json={"error": {}})
+            return httpx.Response(400, request=request, json={"error": {}})
 
         client = AsyncMock()
         client.__aenter__.return_value = SimpleNamespace(post=post)
@@ -1053,6 +1054,58 @@ def test_a_chat_retry_caps_attempts_and_long_waits(monkeypatch, retry_after, exp
             asyncio.run(models.extract("Synthetic prompt"))
     assert models.calls == expected_requests
     assert models.failure_code == "local_model_rate_limit"
+
+
+def build_answering_5xx(root, profile, endpoint, failures, status=503):
+    """Build a batch whose first `failures` requests to `endpoint` answer `status`; return the reply and those requests."""
+    sent = []
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        if url.endswith(endpoint):
+            sent.append(url)
+            if len(sent) <= failures:
+                return httpx.Response(status, request=request, json={"error": {}})
+        if url.endswith("/embeddings"):
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": [1.] * SETTINGS["dimensions"]} for index in range(len(json["input"]))]})
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": await MarkerModels().extract(json["messages"][-1]["content"])}}]})
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    root.mkdir(mode=0o700, parents=True)
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        try:
+            return asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "records": records,
+                                                        "read_claims": False}, profile=profile)), sent
+        except graph.BuildFailure as failure:
+            return failure.result, sent
+
+
+@pytest.mark.parametrize("endpoint, role", (("/chat/completions", "chat"), ("/embeddings", "embedding")))
+@pytest.mark.parametrize("status", (500, 502, 503, 504))
+def test_a_batch_whose_model_call_answers_a_5xx_once_replies_as_if_it_had_not(tmp_path, monkeypatch, profile, endpoint,
+                                                                               role, status):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    clean, _ = build_answering_5xx(tmp_path / "clean" / "generation", profile, endpoint, 0)
+    retried, _ = build_answering_5xx(tmp_path / "retried" / "generation", profile, endpoint, 1, status)
+    assert "error" not in retried
+    assert {key: value for key, value in retried.items() if key != "stages"} == {
+        key: value for key, value in clean.items() if key != "stages"}
+    counts = [{name: row["count"] for name, row in reply["stages"].items()} for reply in (clean, retried)]
+    assert counts[1] == {**counts[0], role + "_retries": 1}
+
+
+@pytest.mark.parametrize("endpoint, role", (("/chat/completions", "chat"), ("/embeddings", "embedding")))
+def test_a_batch_whose_model_call_answers_503_on_every_attempt_fails_with_its_status(tmp_path, monkeypatch, profile,
+                                                                                      endpoint, role):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    reply, sent = build_answering_5xx(tmp_path / "generation", profile, endpoint, 100)
+    assert {key: value for key, value in reply.items() if key in ("error", "http_status", "model_role", "key_source")} == {
+        "error": "local_model_http_error", "http_status": 503, "model_role": role, "key_source": "none"}
+    assert len(sent) == 3
 
 
 def test_native_batch_reopens_previous_and_extracts_only_new_source(tmp_path, profile):

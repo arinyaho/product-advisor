@@ -50,6 +50,7 @@ CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
 }
 CHAT_REFUSALS = {"content_filter", "refusal", "safety"}
 CHAT_TIMEOUTS = {"ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout"}
+TRANSIENT_STATUSES = (500, 502, 503, 504)
 CHUNK_CHARACTERS = 1600
 PROGRESS_SECONDS = 3
 MAX_SNAPSHOT_RECORDS = 100_000
@@ -563,7 +564,7 @@ class Models:
         key_file = self.config.get(kind + "_key_file")
         return {"Authorization": "Bearer " + Path(key_file).read_text().strip()} if key_file else {}
 
-    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, *, chat_rate_limit=None, source_call=False):
+    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, *, retry_wait=None, source_call=False):
         self.authorize_dispatch()
         reserve = self.price_reservation(kind, payload)
         base = validate_model_url(self.config[kind + "_url"])
@@ -608,10 +609,12 @@ class Models:
                             diagnostics["provider_code_present"] = True
                     if diagnostics:
                         receipt["failure_metadata"] = diagnostics
-                    if kind == "chat" and response.status_code in (429, 529) and chat_rate_limit:
-                        delay = chat_rate_limit(response.headers)
+                    if retry_wait and (response.status_code in TRANSIENT_STATUSES
+                                       or kind == "chat" and response.status_code in (429, 529)):
+                        delay = retry_wait(response.headers)
                         if delay is not None:
-                            receipt["status"] = "chat_retry_cost_reserved"
+                            # The reservation stays spent; the next attempt reserves its own.
+                            receipt["status"] = kind + "_retry_cost_reserved"
                             return None, delay
                     if response.status_code == 429 and fallback:
                         self.authorize_dispatch()

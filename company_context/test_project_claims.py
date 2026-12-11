@@ -471,6 +471,8 @@ def served(tmp_path, monkeypatch, capsys, claim, parallelism=1):
     client = AsyncMock()
     client.__aenter__.return_value = SimpleNamespace(post=post)
     monkeypatch.setattr(graph.os, "umask", lambda _: None)
+    # A 503 here stands for an outage that outlasts the 5xx retry test_private_slack_graph covers, so each read is sent once.
+    monkeypatch.setattr(graph.context, "TRANSIENT_STATUSES", ())
 
     def run(command, name, request):
         monkeypatch.setattr(sys, "stdin", StringIO(json.dumps(request, ensure_ascii=False)))
