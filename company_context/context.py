@@ -1349,18 +1349,18 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
         ready = {"snapshot": corpus.version, "principal": corpus.principal, "source_count": len(corpus.records), "chunk_count": len(corpus.chunks), "config": index_config(models, corpus), "model_calls": models.calls, "workspace": workspace}
         if pipeline_documents:
             ready["pipeline_documents"] = sorted(pipeline_documents)
-        (directory / "ready.json").write_text(json.dumps(ready, ensure_ascii=False))
+        if write_once:
+            # Nothing resumes a write-once candidate, and its caller reads the stores and claims after ready.json exists.
+            (directory / "ready.json").write_text(json.dumps(ready, ensure_ascii=False))
         # The build's model calls are over; the engine is handed on to read its stores.
         await stop_model_calls(rag)
         yield ready, corpus, rag
     finally:
-        try:
-            with stage("close_engine"):
-                await close_engine(rag)
-        except BaseException:
-            # ready.json marks a finished build, and a build whose engine did not close has not finished.
-            (directory / "ready.json").unlink(missing_ok=True)
-            raise
+        with stage("close_engine"):
+            await close_engine(rag)
+    if not write_once:
+        # Written once the engine has closed, so a build stopped before then stays a checkpoint recovery can resume.
+        (directory / "ready.json").write_text(json.dumps(ready, ensure_ascii=False))
 
 
 async def open_index(directory, models):
