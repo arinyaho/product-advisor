@@ -538,18 +538,15 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         if plan is not None:
             with context.stage("plan"):
                 source, previous = plan(models)
-        await context.build(source, index, models, previous=previous, parallelism=parallelism,
-                            response_stores=[root.parent / RESPONSE_STORE] + ([seed_store] if seed_store else []),
-                            requested_snapshot=request, write_once=True)
-        # Stored before the claim stage, so a batch stopped while it reads claims keeps its extraction.
-        try:
-            with context.stage("save_responses"):
-                context.save_responses(root.parent / RESPONSE_STORE, index, request)
-        except Exception as failure:
-            print(f"Extraction responses were not stored: {failure!r}", file=sys.stderr)
-        with context.stage("open_index"):
-            corpus, rag = await context.open_index(index, ConfiguredModels(config))
-        try:
+        async with context.building(source, index, models, previous=previous, parallelism=parallelism,
+                                    response_stores=[root.parent / RESPONSE_STORE] + ([seed_store] if seed_store else []),
+                                    requested_snapshot=request, write_once=True) as (_, corpus, rag):
+            # Stored before the claim stage, so a batch stopped while it reads claims keeps its extraction.
+            try:
+                with context.stage("save_responses"):
+                    context.save_responses(root.parent / RESPONSE_STORE, index, request)
+            except Exception as failure:
+                print(f"Extraction responses were not stored: {failure!r}", file=sys.stderr)
             nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
             edges = await rag.chunk_entity_relation_graph.get_all_edges()
             counts = {"revision": revision, "source_count": len(corpus.records),
@@ -559,8 +556,6 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
                 with context.stage("claims"):
                     counts.update(await claim(corpus, rag, models, nodes))
             counts["cut_off_replies"] = models.cut_off_replies
-        finally:
-            await context.close_engine(rag)
         private_textbooks.write(config_file, approved_model_fields(config))
         with temporary.open("x", encoding="utf-8") as stream:
             json.dump(counts, stream)

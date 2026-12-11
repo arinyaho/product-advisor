@@ -1,5 +1,6 @@
 import asyncio
-from contextlib import contextmanager
+import base64
+from contextlib import asynccontextmanager, contextmanager
 import json
 import logging
 import os
@@ -10,11 +11,13 @@ import signal
 import stat
 import subprocess
 import sys
+import zlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import networkx
+import numpy as np
 import pytest
 
 from company_context import context, private_slack_graph as graph
@@ -252,11 +255,22 @@ def test_a_previous_generation_without_a_profile_id_is_invalid_for_build_batch(t
     assert refused.value.code == "graph_generation_model_invalid"
 
 
+def fake_building(effect=None, corpus=None, rag=None):
+    @asynccontextmanager
+    async def building(*args, **kwargs):
+        building.calls.append(SimpleNamespace(args=args, kwargs=kwargs))
+        if effect:
+            await effect(*args, **kwargs)
+        yield None, corpus, rag
+    building.calls = []
+    return building
+
+
 def test_failed_build_leaves_no_ready_candidate(tmp_path, profile):
     async def fail(*args, **kwargs):
         (tmp_path / "index").mkdir()
         raise RuntimeError("synthetic sensitive details")
-    with patch.object(graph.context, "build", side_effect=fail):
+    with patch.object(graph.context, "building", fake_building(fail)):
         with pytest.raises(RuntimeError):
             asyncio.run(graph.build(tmp_path, {"revision": "a" * 64, "records": [record()]}, profile=profile))
     assert not (tmp_path / "index").exists()
@@ -270,7 +284,7 @@ def test_build_failure_reports_only_failure_category_and_last_progress(tmp_path,
         models.record_receipt({"call": 1, "status": "failed_cost_unknown", "error_type": "ReadTimeout"})
         raise RuntimeError("private diagnostic")
 
-    with patch.object(graph.context, "build", side_effect=fail):
+    with patch.object(graph.context, "building", fake_building(fail)):
         with pytest.raises(graph.BuildFailure) as raised:
             asyncio.run(graph.build(tmp_path, {"revision": "a" * 64, "records": [record()]}, profile=profile))
     assert raised.value.result == {"error": "local_model_timeout", "processed_count": 1, "total_count": 2}
@@ -304,14 +318,12 @@ def test_batch_reuses_verified_generation_and_preserves_unchanged_record_identit
     graph_store = SimpleNamespace(get_all_nodes=AsyncMock(return_value=[]), get_all_edges=AsyncMock(return_value=[]))
     rag = SimpleNamespace(chunk_entity_relation_graph=graph_store)
     corpus = SimpleNamespace(records=[original, edited, added], chunks=[1, 2, 3])
-    with patch.object(graph.context, "build", new_callable=AsyncMock) as build, \
-            patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, rag))), \
-            patch.object(graph.context, "close_engine", new_callable=AsyncMock), \
-            patch.object(graph.context, "save_responses"):
+    build = fake_building(corpus=corpus, rag=rag)
+    with patch.object(graph.context, "building", build), patch.object(graph.context, "save_responses"):
         result = asyncio.run(graph.build_batch(candidate, {"revision": "a" * 64, "build": "build-a",
                              "records": [refreshed, edited, added], "previous": str(previous)}, profile=profile))
-    assert build.await_args.args[0]["records"] == [original, edited, added]
-    assert build.await_args.kwargs["previous"] == previous / "index"
+    assert build.calls[-1].args[0]["records"] == [original, edited, added]
+    assert build.calls[-1].kwargs["previous"] == previous / "index"
     assert result["source_count"] == 3
     assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2", "slack:3"], [], 0)
     assert json.loads((candidate / "ready.json").read_text()) == {
@@ -329,10 +341,7 @@ def planned_batch(candidate, request, profile, workspace_sources=False):
 
     graph_store = SimpleNamespace(get_all_nodes=AsyncMock(return_value=[]), get_all_edges=AsyncMock(return_value=[]))
     corpus = SimpleNamespace(records=request["records"], chunks=[])
-    with patch.object(graph.context, "build", build), \
-            patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, SimpleNamespace(
-                chunk_entity_relation_graph=graph_store)))), \
-            patch.object(graph.context, "close_engine", new_callable=AsyncMock), \
+    with patch.object(graph.context, "building", fake_building(build, corpus, SimpleNamespace(chunk_entity_relation_graph=graph_store))), \
             patch.object(graph.context, "save_responses"):
         result = asyncio.run(graph.build_batch(candidate, request, profile=profile, workspace_sources=workspace_sources))
     assert not (candidate / "build-progress.json").exists()
@@ -472,11 +481,12 @@ def test_batch_rejects_unverified_previous_generation(tmp_path, kind, profile):
         (previous / "index" / "snapshot.json").write_text(json.dumps({"records": []}))
     elif kind == "public":
         previous.chmod(0o755)
-    with patch.object(graph.context, "build", new_callable=AsyncMock) as build:
+    build = fake_building()
+    with patch.object(graph.context, "building", build):
         with pytest.raises(ValueError):
             asyncio.run(graph.build_batch(candidate, {"revision": "a" * 64, "build": "build-a",
                                  "records": [record()], "previous": str(previous)}, profile=profile))
-    build.assert_not_awaited()
+    assert not build.calls
     assert not (candidate / "index").exists()
 
 
@@ -490,7 +500,7 @@ def test_failed_batch_does_not_touch_previous_generation(tmp_path, profile):
         index.mkdir()
         raise RuntimeError("synthetic failure")
 
-    with patch.object(graph.context, "build", side_effect=fail):
+    with patch.object(graph.context, "building", fake_building(fail)):
         with pytest.raises(RuntimeError):
             asyncio.run(graph.build_batch(candidate, {"revision": "a" * 64, "build": "build-a",
                                  "records": [record()], "previous": str(previous)}, parallelism=2, profile=profile))
@@ -656,7 +666,7 @@ def test_a_model_http_failure_answers_its_status_and_logs_the_provider_error_typ
     monkeypatch.setattr(graph.os, "umask", lambda _: None)
     args = SimpleNamespace(root=str(tmp_path / "graph"), model_settings_root=str(settings), parallelism=1,
                            workspace_sources=False, command="build")
-    with (patch.object(graph.context, "build", side_effect=extract_once),
+    with (patch.object(graph.context, "building", fake_building(extract_once)),
           patch.object(graph.context.httpx, "AsyncClient", return_value=client), pytest.raises(SystemExit)):
         graph.cli(args)
     assert json.loads(capsys.readouterr().out) == {
@@ -721,7 +731,7 @@ def test_a_build_that_fails_inside_the_engine_logs_the_frames_of_its_exception_w
     monkeypatch.setattr(graph.os, "umask", lambda _: None)
     args = SimpleNamespace(root=str(tmp_path / "graph"), model_settings_root=str(settings), parallelism=1,
                            workspace_sources=False, command="build")
-    with patch.object(graph.context, "build", side_effect=chained_failure), pytest.raises(SystemExit):
+    with patch.object(graph.context, "building", fake_building(chained_failure)), pytest.raises(SystemExit):
         graph.cli(args)
     assert json.loads(capsys.readouterr().out) == {"error": "graph_index_failed"}
     log = (tmp_path / graph.FAILURE_LOG).read_text()
@@ -749,7 +759,7 @@ def test_a_build_that_fails_after_an_ok_reply_answers_no_http_status_and_logs_it
     monkeypatch.setattr(graph.os, "umask", lambda _: None)
     args = SimpleNamespace(root=str(tmp_path / "graph"), model_settings_root=str(settings), parallelism=1,
                            workspace_sources=False, command="build")
-    with (patch.object(graph.context, "build", side_effect=extract_once),
+    with (patch.object(graph.context, "building", fake_building(extract_once)),
           patch.object(graph.context.httpx, "AsyncClient", return_value=client),
           patch.object(graph.context.asyncio, "sleep", AsyncMock()), pytest.raises(SystemExit)):
         graph.cli(args)
@@ -877,7 +887,7 @@ def test_a_rotated_key_reaches_a_built_generation_and_no_key_is_copied_into_it(t
     corpus = SimpleNamespace(records={"slack:1": record()}, chunks=[1], principal=graph.SLACK_PRINCIPAL)
     client = AsyncMock()
     client.__aenter__.return_value = SimpleNamespace(post=post)
-    with patch.object(graph.context, "build", new_callable=AsyncMock), \
+    with patch.object(graph.context, "building", fake_building(corpus=corpus, rag=rag)), \
             patch.object(graph.context, "open_index", open_index), \
             patch.object(graph.context, "save_responses"), \
             patch.object(graph.context, "search", AsyncMock(return_value={"retrieval": {"status": "ready"}})), \
@@ -908,20 +918,21 @@ def test_build_pins_profile_and_search_uses_frozen_models(tmp_path):
     graph_store = SimpleNamespace(get_all_nodes=AsyncMock(return_value=[]), get_all_edges=AsyncMock(return_value=[]))
     rag = SimpleNamespace(chunk_entity_relation_graph=graph_store)
     corpus = SimpleNamespace(records={"slack:1": record()}, chunks=[1], principal=graph.SLACK_PRINCIPAL)
-    with patch.object(graph.context, "build", new_callable=AsyncMock) as build, \
+    build = fake_building(corpus=corpus, rag=rag)
+    with patch.object(graph.context, "building", build), \
             patch.object(graph.context, "open_index", AsyncMock(return_value=(corpus, rag))) as open_index, \
             patch.object(graph.context, "save_responses"), \
             patch.object(graph.context, "search", AsyncMock(return_value={"retrieval": {"status": "ready"}})), \
             patch.object(graph.context, "close_engine", new_callable=AsyncMock):
         result = asyncio.run(graph.build_batch(candidate, request, profile=profile))
-        assert isinstance(build.await_args.args[2], graph.ConfiguredModels)
+        assert isinstance(build.calls[-1].args[2], graph.ConfiguredModels)
         assert result["profile_id"] == profile[0]
         graph.private_textbooks.write(settings_file, {**settings, "chat_model": "another-chat"})
         changed = graph.configured_profile(settings_root)
         assert changed[0] != profile[0]
         with pytest.raises(graph.ModelSettingsFailure, match="graph_model_profile_changed"):
             asyncio.run(graph.build_batch(tmp_path / "second", request, profile=changed))
-        build.assert_awaited_once()
+        assert len(build.calls) == 1
         assert asyncio.run(graph.search(candidate, {"query": "Original evidence"}, profile=profile)) == {"graph": [], "results": []}
         model = open_index.await_args.args[1]
         assert model.config["embedding_model"] == settings["embedding_model"]
@@ -1300,7 +1311,7 @@ def test_build_batch_reply_times_each_stage_and_counts_the_model_calls_the_endpo
     assert extraction["summed_seconds"] >= seen["extraction"] * latency
     assert extraction["summed_seconds"] / 2 <= extraction["wall_seconds"] <= extraction["summed_seconds"]
     assert {"seed_responses", "open_storages", "indexing", "extraction", "merge",
-            "storage_flush", "close_engine", "save_responses", "open_index"} <= stages.keys()
+            "storage_flush", "close_engine", "save_responses"} <= stages.keys()
     assert all(row["wall_seconds"] <= stages["total"]["wall_seconds"] for row in stages.values())
 
 
@@ -1345,7 +1356,7 @@ def test_a_batch_whose_model_call_failed_replies_with_that_failure_and_the_stage
     assert {key: value for key, value in reply.items() if key != "stages"} == {
         "error": "local_model_timeout", "processed_count": 1, "total_count": 2}
     assert {"total", "plan", "open_storages", "indexing", "extraction"} <= reply["stages"].keys()
-    assert not {"storage_flush", "open_index"} & reply["stages"].keys() and not (root / "index").exists()
+    assert "storage_flush" not in reply["stages"] and not (root / "index").exists()
 
 
 @pytest.mark.parametrize("parallelism", (1, 2))
@@ -1405,6 +1416,56 @@ def test_an_embedding_the_backup_answers_counts_as_a_backup_call_under_the_stage
     assert stages["embedding_backup_calls_in_storage_flush"]["count"] == seen["backup"] == seen["primary"]
     calls = [name for name in stages if "_calls" in name]
     assert not [(name, other) for name in calls for other in calls if name != other and other in name]
+
+
+def test_a_batch_embeds_32_texts_per_call_and_stores_the_vector_each_text_has_alone(tmp_path, profile):
+    def alone(text):
+        vector = np.random.default_rng(zlib.crc32(text.encode())).standard_normal(SETTINGS["dimensions"])
+        return vector / np.linalg.norm(vector)
+
+    sizes = []
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        if url.endswith("/embeddings"):
+            sizes.append(len(json["input"]))
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": alone(text).tolist()} for index, text in enumerate(json["input"])]})
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": await MarkerModels().extract(json["messages"][-1]["content"])}}]})
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    root = tmp_path / "generation-1"
+    root.mkdir(mode=0o700)
+    per_call = graph.context.EMBEDDING_TEXTS_PER_CALL
+    # Each marker makes one topic entity and two relations, so each vector store holds more than one call's texts.
+    markers = [f"{chr(65 + i // 26)}{chr(65 + i % 26)}MARK" for i in range(per_call + 8)]
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "read_claims": False,
+                                             "records": [marker_record(1, " ".join(markers))]}, parallelism=2, profile=profile))
+    assert max(sizes) == per_call and sum(sizes) > 2 * per_call
+    stored = [row for path in (root / "index").rglob("vdb_*.json") for row in json.loads(path.read_text())["data"]]
+    assert len(stored) == sum(sizes)
+    for row in stored:
+        vector = np.frombuffer(zlib.decompress(base64.b64decode(row["vector"])), dtype=np.float16)
+        assert np.array_equal(vector, alone(row["content"]).astype(np.float32).astype(np.float16))
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_batch_counts_the_graph_it_built_without_opening_it_again(tmp_path, parallelism, profile):
+    previous = generation(tmp_path, "batch-1", [marker_record(1, "FIRSTMARK")], profile, parallelism=parallelism)
+    root = tmp_path / "batch-2"
+    root.mkdir(mode=0o700)
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK THIRDMARK")]
+    with patch.object(graph, "ConfiguredModels", MarkerModels):
+        reply = asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "records": records,
+                                                     "previous": str(previous), "read_claims": False},
+                                              parallelism=parallelism, profile=profile))
+    built = networkx.read_graphml(next((root / "index").rglob("*.graphml")))
+    assert (reply["node_count"], reply["relation_count"]) == (built.number_of_nodes(), built.number_of_edges())
+    assert (reply["source_count"], reply["chunk_count"]) == (2, 2)
+    assert "open_index" not in reply["stages"]
 
 
 def generation(tmp_path, name, records, profile, previous=None, parallelism=1, models=MarkerModels, **fields):
@@ -1471,6 +1532,59 @@ def test_a_rebuild_from_scratch_reuses_every_extraction_of_the_graph(tmp_path, f
     assert entities_and_relations(second) == entities_and_relations(first)
     assert stored_keys(tmp_path) == generation_extractions(first)
     assert (tmp_path / "extraction-responses.json").stat().st_mode & 0o777 == 0o600
+
+
+def response_cache(root):
+    return next((root / "index").rglob("kv_store_llm_response_cache.json"))
+
+
+def test_a_generation_stores_no_prompt_in_its_response_cache_and_drops_those_an_earlier_one_kept(tmp_path, profile):
+    MarkerModels.prompts = []
+    first = generation(tmp_path, "generation-1", [marker_record(1, "FIRSTMARK")], profile)
+    rows = json.loads(response_cache(first).read_text())
+    assert rows and all("original_prompt" not in row for row in rows.values())
+    response_cache(first).write_text(json.dumps({key: {**row, "original_prompt": "Vendor update FIRSTMARK"}
+                                                 for key, row in rows.items()}))
+    second = generation(tmp_path, "generation-2", [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")], profile,
+                        previous=first)
+    later = json.loads(response_cache(second).read_text())
+    assert rows.keys() < later.keys()
+    assert all("original_prompt" not in row for row in later.values())
+
+
+cache_passes = None
+
+
+def count_cache_passes(event, args):
+    """`sys.addaudithook` hooks cannot be removed, so this one records only while `cache_passes` is a list."""
+    if cache_passes is None or event not in ("open", "os.rename") or not isinstance(args[1 if event == "os.rename" else 0], (str, Path)):
+        return
+    if event == "os.rename":
+        cache_passes.append((Path(args[1]), "write"))
+    elif isinstance(args[1], str):
+        cache_passes.append((Path(args[0]), "read" if args[1].strip("bt") == "r" else "write"))
+
+
+sys.addaudithook(count_cache_passes)
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_batch_that_seeds_responses_writes_its_response_cache_once(tmp_path, parallelism, profile):
+    global cache_passes
+    MarkerModels.prompts = []
+    kept, added = marker_record(1, "KEPTMARK"), marker_record(2, "ADDEDMARK")
+    first = generation(tmp_path, "generation-1", [kept], profile, parallelism=parallelism)
+    generation(tmp_path, "generation-2", [kept, added], profile, parallelism=parallelism)
+    MarkerModels.prompts.clear()
+    cache_passes = []
+    try:
+        third = generation(tmp_path, "generation-3", [kept, added], profile, previous=first, parallelism=parallelism)
+        passes = [kind for path, kind in cache_passes if path == response_cache(third)]
+    finally:
+        cache_passes = None
+    assert extractions() == [] and "ADDEDMARK" in stored_text(third)
+    # One read opens the engine and one stores the extraction responses.
+    assert sorted(passes) == ["read", "read", "write"]
 
 
 def test_a_capture_that_only_restamps_collected_at_reuses_every_extraction(tmp_path, profile):
@@ -1635,7 +1749,7 @@ def test_a_batch_over_a_generation_restores_the_rows_of_records_it_kept(tmp_path
 def test_a_batch_that_fails_after_its_extraction_stores_what_a_published_batch_would(tmp_path, profile):
     MarkerModels.prompts = []
     records = [marker_record(1, "KEPTMARK")]
-    with patch.object(graph.context, "open_index", side_effect=RuntimeError("synthetic failure")), \
+    with patch.object(graph.project_claims, "extract", side_effect=RuntimeError("synthetic failure")), \
             pytest.raises(graph.BuildFailure):
         generation(tmp_path, "generation-1", records, profile)
     stored = stored_responses(tmp_path)
@@ -1649,7 +1763,7 @@ def test_a_batch_that_undoes_the_edit_of_a_failed_batch_stores_the_responses_of_
     MarkerModels.prompts = []
     original = marker_record(1, "KEPTMARK")
     first = generation(tmp_path, "generation-1", [original], profile)
-    with patch.object(graph.context, "open_index", side_effect=RuntimeError("synthetic failure")), \
+    with patch.object(graph.project_claims, "extract", side_effect=RuntimeError("synthetic failure")), \
             pytest.raises(graph.BuildFailure):
         generation(tmp_path, "generation-2", [original | {"text": "Vendor update EDITMARK"}], profile, previous=first)
     third = generation(tmp_path, "generation-3", [original], profile, previous=first)

@@ -8,8 +8,10 @@ from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
+from lightrag import LightRAG
 from starlette.testclient import TestClient
 
+from company_context import context
 from company_context.context import CallRefused, Corpus, build, close_engine, digest, engine, open_index, search
 from company_context.server import create_app
 from company_context.test_context import corpus, record
@@ -46,6 +48,38 @@ def test_default_entity_types_and_extraction_prompt_are_not_overridden(tmp_path)
         finally:
             await close_engine(rag)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", [OSError("closing failed"), asyncio.CancelledError()])
+def test_a_build_whose_engine_fails_to_close_leaves_no_index_a_search_opens(tmp_path, monkeypatch, failure):
+    async def fail(self):
+        raise failure
+
+    async def run():
+        models = SyntheticModels()
+        directory = tmp_path / "candidate"
+        monkeypatch.setattr(LightRAG, "finalize_storages", fail)
+        with pytest.raises(type(failure)):
+            await build(corpus([record(text="The pilot evaluation was completed.")]).snapshot, directory, models)
+        monkeypatch.undo()
+        with pytest.raises(FileNotFoundError):
+            await open_index(directory, models)
+    asyncio.run(run())
+
+
+def test_a_build_is_not_marked_finished_while_its_engine_closes(tmp_path, monkeypatch):
+    directory = tmp_path / "candidate"
+    marked = []
+    close = context.close_engine
+
+    async def closing(rag):
+        marked.append((directory / "ready.json").exists())
+        await close(rag)
+
+    monkeypatch.setattr(context, "close_engine", closing)
+    asyncio.run(build(corpus([record(text="The pilot evaluation was completed.")]).snapshot, directory, SyntheticModels()))
+    assert marked == [False]
+    assert (directory / "ready.json").is_file()
 
 
 def test_native_build_reopen_and_retrieve_preserve_two_source_identities(tmp_path):
