@@ -1073,6 +1073,11 @@ def build_answering_5xx(root, profile, endpoint, failures, status=503, seconds=0
         return httpx.Response(200, request=request, json={"choices": [
             {"finish_reason": "stop", "message": {"content": await MarkerModels().extract(json["messages"][-1]["content"])}}]})
 
+    return build_two_records(root, profile, post), sent
+
+
+def build_two_records(root, profile, post):
+    """Build a batch of two records against a fake model that `post` answers; return the reply or the failure's."""
     client = AsyncMock()
     client.__aenter__.return_value = SimpleNamespace(post=post)
     root.mkdir(mode=0o700, parents=True)
@@ -1080,9 +1085,50 @@ def build_answering_5xx(root, profile, endpoint, failures, status=503, seconds=0
     with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
         try:
             return asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "records": records,
-                                                        "read_claims": False}, profile=profile)), sent
+                                                        "read_claims": False}, profile=profile))
         except graph.BuildFailure as failure:
-            return failure.result, sent
+            return failure.result
+
+
+def test_a_call_waits_once_per_attempt_while_other_calls_keep_extending_the_pause(tmp_path, monkeypatch, profile):
+    # On this scale a call takes at most 1.2 seconds and LightRAG stops it at 2.4.
+    monkeypatch.setattr(graph.context, "MODEL_TIMEOUT_SECONDS", .1)
+    monkeypatch.setattr(graph, "MAX_RETRY_WAIT", .2)
+    monkeypatch.setattr(graph, "COOLDOWN_RELEASE_SPREAD", .1)
+    models, first, first_sent, answered, others = [], [], [], set(), []
+    original_init = graph.ConfiguredModels.__init__
+
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        models.append(self)
+
+    def uniform(low, high):
+        # Each time the first chat call is released, another call answers 503 and extends the pause past its spread.
+        if low == 0 and first and asyncio.current_task() is first[0]:
+            others.append(asyncio.create_task(models[0].extract(f"Other call {len(others)}")))
+        return graph.MAX_RETRY_WAIT if low else high
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        if url.endswith("/embeddings"):
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": [1.] * SETTINGS["dimensions"]} for index in range(len(json["input"]))]})
+        prompt, task = json["messages"][-1]["content"], asyncio.current_task()
+        if not first:
+            first.append(task)
+        if task is first[0]:
+            first_sent.append(prompt)
+        if prompt not in answered and (task is first[0] or prompt.startswith("Other call")):
+            answered.add(prompt)
+            return httpx.Response(503, request=request, json={"error": {}})
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": await MarkerModels().extract(prompt)}}]})
+
+    monkeypatch.setattr(graph.ConfiguredModels, "__init__", init)
+    monkeypatch.setattr(graph, "uniform", uniform)
+    reply = build_two_records(tmp_path / "generation", profile, post)
+    assert "error" not in reply, {key: value for key, value in reply.items() if key != "stages"}
+    assert len(first_sent) == 2 and others
 
 
 @pytest.mark.parametrize("endpoint, role", (("/chat/completions", "chat"), ("/embeddings", "embedding")))
@@ -2191,9 +2237,9 @@ def test_requests_waiting_on_a_cooldown_resume_spread_out(monkeypatch):
     assert max(sent) - min(sent) >= .5
 
 
-def test_a_request_resuming_after_a_cooldown_honors_one_set_while_it_was_spread(monkeypatch):
+def test_a_request_released_from_a_cooldown_sends_while_a_new_one_holds_later_requests(monkeypatch):
     models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
-    spreads = iter([0, .5, 1])
+    spreads = iter([0, .3, .6])
     monkeypatch.setattr(graph, "uniform", lambda low, high: next(spreads, 0))
     sent = []
 
@@ -2202,21 +2248,29 @@ def test_a_request_resuming_after_a_cooldown_honors_one_set_while_it_was_spread(
         start = loop.time()
 
         async def post(url, json, headers):
-            sent.append(loop.time() - start)
+            sent.append((json["messages"][-1]["content"], loop.time() - start))
             request = httpx.Request("POST", url)
             if len(sent) == 1:
-                return httpx.Response(429, headers={"Retry-After": "2"}, request=request, json={"error": {}})
+                return httpx.Response(429, headers={"Retry-After": "1"}, request=request, json={"error": {}})
             return httpx.Response(200, request=request, json={
                 "choices": [{"finish_reason": "stop", "message": {"content": "synthetic result"}}]})
+
+        async def later():
+            await asyncio.sleep(.2)
+            return await models.extract("Later")
 
         client = AsyncMock()
         client.__aenter__.return_value = SimpleNamespace(post=post)
         models.cooldown_until = loop.time() + .1
         with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
-            await asyncio.gather(*(models.extract("Synthetic prompt") for _ in range(3)))
+            await asyncio.gather(*(models.extract(f"Released {number}") for number in range(3)), later())
 
     asyncio.run(run())
-    assert min(sent[1:]) >= 2
+    limited = sent[0][0]
+    # The other released requests keep the spread they drew; the new request and the limited one's retry wait.
+    released = [time for prompt, time in sent if prompt.startswith("Released") and prompt != limited]
+    assert len(released) == 2 and max(released) < .8
+    assert len(sent) == 5 and min(time for prompt, time in sent if prompt in (limited, "Later") and time > .2) >= 1.1
 
 
 def test_bizmap_graphs_extract_in_korean_with_business_entity_types(monkeypatch, tmp_path):

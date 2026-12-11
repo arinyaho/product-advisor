@@ -105,13 +105,15 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
         # a retryable reply takes the one `backoff` retry Models.request would give it, and Models.request sends no more.
         for attempt in range(RETRIES + 1):
             with context.clock_row(kind + "_retries") if attempt else nullcontext():
-                if pause:
-                    await asyncio.sleep(pause)
-                while (remaining := self.cooldown_until - loop.time()) > 0 and not self.failed:
+                # An attempt waits once, for its own retry wait or the shared pause, whichever ends later, and then
+                # sends even if another call extended the pause meanwhile, so call_seconds holds for every call.
+                shared = self.cooldown_until - loop.time()
+                if max(pause, shared) > 0:
                     try:
-                        await asyncio.wait_for(self.model_failed.wait(), remaining)
+                        await asyncio.wait_for(self.model_failed.wait(), max(pause, shared))
                     except TimeoutError:
-                        await asyncio.sleep(uniform(0, COOLDOWN_RELEASE_SPREAD))
+                        if shared > 0:
+                            await asyncio.sleep(uniform(0, COOLDOWN_RELEASE_SPREAD))
             retry = attempt < RETRIES
             limited = False
 
@@ -126,16 +128,15 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
                 retry_wait=wait if retry and (kind == "chat" or not self.embedding_backup) else None, **options)
             if delay is None:
                 return output, None
-            if limited:
-                pause = 0
-            else:
-                pause, backoff = delay, None
+            pause = delay
+            if not limited:
+                backoff = None
 
     def call_seconds(self, kind):
         if not self.ingestion:
             return super().call_seconds(kind)
-        # Before each attempt a call may wait out the shared pause and its release spread; the backup's one attempt
-        # replaces the primary's retries, and a `backoff` wait is shorter than the pause.
+        # Before each attempt a call waits once, at most MAX_RETRY_WAIT and its release spread; the backup's one attempt
+        # replaces the primary's retries.
         return (RETRIES + 1) * (context.MODEL_TIMEOUT_SECONDS + MAX_RETRY_WAIT + COOLDOWN_RELEASE_SPREAD)
 
     def retry_wait(self, headers, attempt):
