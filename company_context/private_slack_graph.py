@@ -723,7 +723,8 @@ async def projects(root, request, *, profile=None, workspace_sources=False, gene
                                        lambda row: row["source_id"] in approved)
 
 
-READS = {"search": (search, SEARCH_ROLES), "answer": (answer, ANSWER_ROLES), "projects": (projects, SEARCH_ROLES)}
+def reads():
+    return {"search": (search, SEARCH_ROLES), "answer": (answer, ANSWER_ROLES), "projects": (projects, SEARCH_ROLES)}
 
 
 async def serve(root, settings_root, workspace_sources, requests, replies):
@@ -740,10 +741,10 @@ async def serve(root, settings_root, workspace_sources, requests, replies):
             name = "serve"
             try:
                 request = json.loads(line)
-                if not isinstance(request, dict) or request.get("command") not in READS:
+                if not isinstance(request, dict) or request.get("command") not in reads():
                     raise ValueError("Invalid request")
                 name = request.pop("command")
-                read, roles = READS[name]
+                read, roles = reads()[name]
                 reply(await read(root, request, profile=configured_profile(settings_root, roles),
                                  workspace_sources=workspace_sources, generation=generation))
             except Exception as error:
@@ -777,8 +778,8 @@ def main(args=None, replies=None):
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
-    if args.command in READS:
-        read, roles = READS[args.command]
+    if args.command in reads():
+        read, roles = reads()[args.command]
         return asyncio.run(read(root, request, profile=configured_profile(args.model_settings_root, roles),
                                 workspace_sources=args.workspace_sources))
     operation = build if args.command == "build" else build_batch
