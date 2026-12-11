@@ -1553,6 +1553,41 @@ def test_a_generation_stores_no_prompt_in_its_response_cache_and_drops_those_an_
     assert all("original_prompt" not in row for row in later.values())
 
 
+cache_passes = None
+
+
+def count_cache_passes(event, args):
+    """Audit hook: every open of a response cache for reading, and every write of one, while `cache_passes` is a list."""
+    if cache_passes is None or event not in ("open", "os.rename") or not isinstance(args[1 if event == "os.rename" else 0], (str, Path)):
+        return
+    if event == "os.rename":
+        cache_passes.append((Path(args[1]), "write"))
+    elif isinstance(args[1], str):
+        cache_passes.append((Path(args[0]), "read" if args[1].strip("bt") == "r" else "write"))
+
+
+sys.addaudithook(count_cache_passes)
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_batch_that_seeds_responses_writes_its_response_cache_once(tmp_path, parallelism, profile):
+    global cache_passes
+    MarkerModels.prompts = []
+    kept, added = marker_record(1, "KEPTMARK"), marker_record(2, "ADDEDMARK")
+    first = generation(tmp_path, "generation-1", [kept], profile, parallelism=parallelism)
+    generation(tmp_path, "generation-2", [kept, added], profile, parallelism=parallelism)
+    MarkerModels.prompts.clear()
+    cache_passes = []
+    try:
+        third = generation(tmp_path, "generation-3", [kept, added], profile, previous=first, parallelism=parallelism)
+        passes = [kind for path, kind in cache_passes if path == response_cache(third)]
+    finally:
+        cache_passes = None
+    assert extractions() == [] and "ADDEDMARK" in stored_text(third)
+    # One read opens the engine and one stores the extraction responses.
+    assert sorted(passes) == ["read", "read", "write"]
+
+
 def test_a_capture_that_only_restamps_collected_at_reuses_every_extraction(tmp_path, profile):
     MarkerModels.prompts = []
     records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]

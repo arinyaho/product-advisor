@@ -1079,18 +1079,36 @@ def read_store(store):
     return rows if valid else {}
 
 
-def seed_responses(stores, cache, sources):
-    rows = json.loads(cache.read_text()) if cache.is_file() else {}
+async def seed_responses(cache, stores, sources):
+    """Add the stored rows of `sources` that `cache` lacks, the first store's row of a key first, and return their keys. The
+    rows go in unchanged, since LightRAG's upsert would restamp the `create_time` its rebuild orders extractions by."""
     seeded = {}
     for store in stores:
         stored = read_store(store)
         for source in sources:
             for key, row in stored.get(source, {}).items():
-                if key not in rows:
+                if key not in cache._data:
                     seeded.setdefault(key, row)
-    cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    cache.write_text(json.dumps(rows | seeded, ensure_ascii=False))
+    if seeded:
+        cache._data.update(seeded)
+        await set_all_update_flags(cache.namespace, workspace=cache.workspace)
     return seeded.keys()
+
+
+async def point_seeded(rag, seeded):
+    """A seeded row no chunk used may hold an edited record's earlier text, so it goes. A used one names the chunk that first
+    produced it, so it is pointed at a current chunk that used it, as withdrawal and LightRAG's rebuild look it up there."""
+    if not seeded:
+        return
+    with stage("seed_responses"):
+        users = {key: chunk for chunk, row in rag.text_chunks._data.items() for key in row.get("llm_cache_list", [])}
+        rows = rag.llm_response_cache._data
+        for key in seeded:
+            if key in users and key in rows:
+                rows[key] = {**rows[key], "chunk_id": users[key]}
+            else:
+                rows.pop(key, None)
+        await set_all_update_flags(rag.llm_response_cache.namespace, workspace=rag.llm_response_cache.workspace)
 
 
 async def drop_prompts(cache):
@@ -1204,8 +1222,7 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
     if parallelism > 1:
         (directory / "checkpoint-config.json").write_text(json.dumps(index_config(models, corpus)))
     workspace = "company-" + digest(str((directory / "index").resolve()))[:20]
-    cache = directory / "index" / workspace / "kv_store_llm_response_cache.json"
-    old = None
+    old = retained = None
     if previous:
         previous = Path(previous)
         prior = json.loads((previous / "snapshot.json").read_text())
@@ -1222,12 +1239,6 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
             if withdrawn:
                 retained = {key for document, keys in old.native_document_chunks.items()
                             if document not in withdrawn for key in keys}
-                if cache.exists():
-                    # Summaries name no chunk and can quote a withdrawn description; they are
-                    # only a cache, so keep extraction results of retained chunks alone.
-                    rows = json.loads(cache.read_text())
-                    cache.write_text(json.dumps({key: row for key, row in rows.items() if row.get("chunk_id") in retained},
-                                                ensure_ascii=False))
                 pipeline_documents.difference_update(withdrawn)
     pending = [source_id for source_id in corpus.records
                if not old or old.document_ids.get(source_id) != corpus.document_ids[source_id]]
@@ -1260,16 +1271,23 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
         options["chunking_func"] = chunking
     if pipeline_documents:
         corpus = Corpus(snapshot, pipeline_documents)
-    seeded = ()
-    if response_stores:
-        with stage("seed_responses"):
-            seeded = seed_responses(response_stores, cache, [row["source_id"] for row in requested_snapshot["records"]])
     with stage("open_storages"):
         rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism,
                      extraction_profile=corpus.extraction_profile, **options)
         await rag.initialize_storages()
         await drop_prompts(rag.llm_response_cache)
     try:
+        if retained is not None:
+            # Summaries name no chunk and can quote a withdrawn description; they are
+            # only a cache, so keep extraction results of retained chunks alone.
+            with stage("previous_generation"):
+                cache = rag.llm_response_cache
+                await cache.delete([key for key, row in cache._data.items() if row.get("chunk_id") not in retained])
+        seeded = ()
+        if response_stores:
+            with stage("seed_responses"):
+                seeded = await seed_responses(rag.llm_response_cache, response_stores,
+                                              [row["source_id"] for row in requested_snapshot["records"]])
         if old:
             with stage("previous_generation"):
                 await verify_chunks(old, rag)
@@ -1304,6 +1322,7 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
                 await report()
                 if getattr(models, "failed", False) or getattr(models, "saw_access_denial", False):
                     raise ValueError("Model processing failed; this candidate cannot be published")
+                await point_seeded(rag, seeded)
         else:
             # completed_sources counts whole sources; model_calls also moves while one source is inserted.
             progress = {"completed_sources": len(corpus.records) - len(pending), "total_sources": len(corpus.records)}
@@ -1322,19 +1341,9 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
                         raise ValueError("Model processing failed; this candidate cannot be published")
                     progress.update(source_id_hash=digest(source_id), completed_sources=position)
                     await report()
+                await point_seeded(rag, seeded)
         with stage("verify_chunks"):
             await verify_chunks(corpus, rag)
-        # Every store is on disk by now, so the files below are rewritten and read with the engine still open.
-        if seeded:
-            # A seeded row no chunk used may hold an edited record's earlier text. A used one names the chunk that first
-            # produced it, so it is pointed at a current chunk that used it, as withdrawal and LightRAG's rebuild look it up there.
-            with stage("seed_responses"):
-                text_chunks = cache.with_name("kv_store_text_chunks.json")
-                users = {key: chunk for chunk, row in (json.loads(text_chunks.read_text()) if text_chunks.is_file() else {}).items()
-                         for key in row.get("llm_cache_list", [])}
-                rows = json.loads(cache.read_text())
-                cache.write_text(json.dumps({key: {**row, "chunk_id": users[key]} if key in seeded else row
-                                             for key, row in rows.items() if key not in seeded or key in users}, ensure_ascii=False))
         with stage("keyword_index"):
             keywords.write(corpus, directory / keywords.FILE)
         ready = {"snapshot": corpus.version, "principal": corpus.principal, "source_count": len(corpus.records), "chunk_count": len(corpus.chunks), "config": index_config(models, corpus), "model_calls": models.calls, "workspace": workspace}
