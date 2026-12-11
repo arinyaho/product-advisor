@@ -263,8 +263,12 @@ class Reader:
         self.ready = self.process.stdout.readline()
 
     def ask(self, request):
-        self.process.stdin.write(json.dumps(request) + "\n")
-        self.process.stdin.flush()
+        if isinstance(request, bytes):
+            self.process.stdin.buffer.write(request + b"\n")
+            self.process.stdin.buffer.flush()
+        else:
+            self.process.stdin.write(json.dumps(request) + "\n")
+            self.process.stdin.flush()
         return self.process.stdout.readline()
 
     def close(self):
@@ -311,7 +315,7 @@ def test_a_read_whose_model_call_fails_replies_as_today_and_the_next_read_succee
 def test_a_read_process_answers_an_invalid_request_as_today_and_goes_on(published):
     reader = Reader(published)
     for request in ({"command": "search", "query": "x"}, {"command": "search", "query": "Aurora Project pilot", "exclude": "slack:1"},
-                    {"command": "build-batch"}, ["search"]):
+                    {"command": "build-batch"}, ["search"], b'{"command": "search", "query": "Aurora \xff pilot"}'):
         assert json.loads(reader.ask(request))["error"] in ("invalid_query", "slack_graph_failed")
     assert reader.ask(READS[0]) == one_shot(published, READS[0])
     reader.close()
@@ -349,6 +353,10 @@ class Builder:
         assert json.loads(self.process.stdout.readline()) == {"ready": True}
 
     def send(self, root, request):
+        if isinstance(request, bytes):
+            self.process.stdin.buffer.write(request + b"\n")
+            self.process.stdin.buffer.flush()
+            return
         line = request if isinstance(request, str) else json.dumps({**request, "root": str(root)} if isinstance(request, dict) else request)
         self.process.stdin.write(line + "\n")
         self.process.stdin.flush()
@@ -467,6 +475,7 @@ def test_a_build_process_refuses_a_request_before_it_changes_the_engine_as_today
     assert builder.ask(built / "generation-2", {**second, "profile_id": "x" * 64}) \
         == one_shot_batch(models, 1, expected / "generation-2", other_profile) == {"error": "graph_model_profile_changed"}
     for root, request in ((built / "generation-2", "{"), (built / "generation-2", ["records"]),
+                          (built / "generation-2", b'{"root": "\xff"}'),
                           (tmp_path / "generation-2", second), (built / "..", second),
                           (built / "generation-2", batch_request(2, BATCHES[1], None)),
                           (built / "generation-2", batch_request(2, BATCHES[1], expected / "generation-1")),

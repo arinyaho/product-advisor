@@ -820,10 +820,10 @@ def main(args=None, replies=None):
         profile_id, config = configured_profile(args.model_settings_root, ())
         return {"profile_id": profile_id, "claim_stage": project_claims.stage(runtime_config(config))}
     if args.command == "serve":
-        return asyncio.run(serve(root, args.model_settings_root, args.workspace_sources, sys.stdin, replies))
+        return asyncio.run(serve(root, args.model_settings_root, args.workspace_sources, sys.stdin.buffer, replies))
     if args.command == "build-serve":
-        return asyncio.run(serve_builds(root, args.model_settings_root, args.parallelism, args.workspace_sources, sys.stdin,
-                                        replies))
+        return asyncio.run(serve_builds(root, args.model_settings_root, args.parallelism, args.workspace_sources,
+                                        sys.stdin.buffer, replies))
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
