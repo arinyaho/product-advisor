@@ -27,7 +27,7 @@ import httpx
 from lightrag import LightRAG, QueryParam, operate, lightrag as lightrag_module, pipeline as lightrag_pipeline
 from lightrag.constants import DEFAULT_MAX_ENTITY_TOKENS, DEFAULT_MAX_RELATION_TOKENS, DEFAULT_MAX_TOTAL_TOKENS
 from lightrag.kg.shared_storage import (commit_manual_retry_request, get_namespace_data, get_namespace_lock, get_pipeline_ingress,
-                                        set_all_update_flags)
+                                        set_all_update_flags, try_initialize_namespace)
 from lightrag.prompt import PROMPTS
 from lightrag.query_validation import meets_min_rag_query_weight
 from lightrag.utils import EmbeddingFunc, TruncatedResponse, make_relation_chunk_key, sanitize_text_for_encoding
@@ -1398,6 +1398,11 @@ async def open_index(directory, models):
     keywords.check(index, corpus)
     corpus.keyword_index = index
     rag = engine(directory / "index", models, workspace=ready.get("workspace", "company-context"))
+    # Reads never use these stores, which hold about half of an open generation's memory. LightRAG loads a store only for
+    # the first instance of its workspace in a process, so marking them loaded leaves them empty; nothing marks them
+    # changed, so closing writes none of them back.
+    for store in (rag.llm_response_cache, rag.full_docs, rag.full_relations):
+        await try_initialize_namespace(store.namespace, workspace=store.workspace)
     await rag.initialize_storages()
     try:
         await verify_chunks(corpus, rag)
