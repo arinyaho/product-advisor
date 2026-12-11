@@ -51,6 +51,7 @@ CHAT_TIMEOUTS = {"ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout"}
 CHUNK_CHARACTERS = 1600
 PROGRESS_SECONDS = 3
 FLUSHING = "flushing"
+CHECKPOINT_SECONDS = 300
 MAX_SNAPSHOT_RECORDS = 100_000
 MAX_SNAPSHOT_CHARACTERS = 300_000_000
 JIRA_TENANT = re.compile(r"[a-z0-9-]+\.atlassian\.net")
@@ -1112,30 +1113,51 @@ def save_responses(store, directory, requested_snapshot):
 
 @asynccontextmanager
 async def one_flush(rag, directory):
-    """Hold LightRAG's store writes while documents are indexed, then write every store once.
+    """Hold LightRAG's store writes while documents are indexed; write every store when CHECKPOINT_SECONDS have passed
+    since the last write and once at the end.
 
     LightRAG writes every changed store after each document and the JSON stores rewrite themselves whole, so a batch's
     writes would grow with its documents times the size of the graph. Held writes stay in memory, and a vector store
-    embeds what it holds when it is written, so each changed row is embedded once. The stores are written one after
-    another, so FLUSHING marks the write: a build stopped during it leaves a checkpoint that recovery refuses."""
+    embeds what it holds when it is written. A process killed while it indexes loses what it did since the last write.
+    A batch that aborts makes LightRAG drop the vectors it holds, which would now include those of documents it already
+    finished, so that drop is held too and the next write stores them. The stores are written concurrently, so FLUSHING
+    marks a write: a build stopped during one leaves a checkpoint that recovery refuses."""
     storages = rag._index_storages()
+    written = time.monotonic()
 
-    async def held(*_):
+    async def held(*_, **__):
         pass
 
-    rag._flush_storages = held
-    for storage in storages:
-        storage.index_done_callback = held
-    try:
-        yield
-    finally:
-        del rag._flush_storages
+    def hold():
+        for storage in storages:
+            storage.index_done_callback = held
+
+    async def write():
+        nonlocal written
+        written = float("inf")  # no other write starts while this one runs
         for storage in storages:
             del storage.index_done_callback
         marker = directory / FLUSHING
         marker.touch(mode=0o600)
-        await rag._insert_done()
+        await LightRAG._flush_storages(rag, storages)
         marker.unlink()
+        written = time.monotonic()
+
+    async def checkpoint(_):
+        if time.monotonic() - written >= CHECKPOINT_SECONDS:
+            try:
+                await write()
+            finally:
+                hold()
+
+    rag._flush_storages = checkpoint
+    rag._discard_pending_index_ops = held
+    hold()
+    try:
+        yield
+    finally:
+        del rag._flush_storages, rag._discard_pending_index_ops
+        await write()
 
 
 async def reporting(work, report):
