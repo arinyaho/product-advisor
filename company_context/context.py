@@ -48,8 +48,8 @@ MODEL_TIMEOUT_SECONDS = 180
 INDEX_EMBEDDING_BACKOFF = (30, 60, 120, 240)
 LOCAL_FALLBACK_TIMEOUT_SECONDS = 30
 CHAT_BACKOFF = (5,)
-# A text is at most one chunk or an entity or relation content LightRAG cuts to max_token_size, so a call stays under
-# 32 x 8192 tokens; no OpenRouter limit on a request's inputs was found or measured.
+EMBEDDING_MAX_TOKENS = 8192
+# LightRAG cuts each chunk, entity and relation text to EMBEDDING_MAX_TOKENS, so a call carries at most EMBEDDING_TEXTS_PER_CALL x EMBEDDING_MAX_TOKENS tokens; the provider's per-request limit is unknown.
 EMBEDDING_TEXTS_PER_CALL = 32
 CHAT_FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call", "error", "refusal"}
 CHAT_NATIVE_STOPS = (None, "stop", "end_turn", "stop_sequence")
@@ -1023,7 +1023,7 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
     with prompts:
         return LightRAG(
             working_dir=str(directory), workspace=workspace or "company-" + digest(str(Path(directory).resolve()))[:20],
-            embedding_func=EmbeddingFunc(embedding_dim=models.config["dimensions"], max_token_size=8192, model_name=models.config["embedding_model"], func=embed),
+            embedding_func=EmbeddingFunc(embedding_dim=models.config["dimensions"], max_token_size=EMBEDDING_MAX_TOKENS, model_name=models.config["embedding_model"], func=embed),
             llm_model_func=extract, llm_model_name=chat_identity(models.config),
             # An embedding backup answers a 429 at once instead of waiting it out, so with one the calls stay at four at once.
             llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else (
@@ -1218,8 +1218,7 @@ async def seed_responses(cache, stores, sources):
 
 
 async def point_seeded(rag, seeded):
-    """A seeded row no chunk used may hold an edited record's earlier text, so it goes. A used one names the chunk that first
-    produced it, so it is pointed at a current chunk that used it, as withdrawal and LightRAG's rebuild look it up there."""
+    """A seeded row no current chunk used may hold an edited record's earlier text, so it is dropped; a used one is pointed at a current chunk that used it, where withdrawal and LightRAG's rebuild look it up by `chunk_id`."""
     if not seeded:
         return
     with stage("seed_responses"):
@@ -1335,10 +1334,10 @@ async def build(snapshot, directory, models, previous=None, **options):
 async def building(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, response_stores=None,
                    requested_snapshot=None, write_once=False, kept=None):
     """Yield the completed build's `ready`, its corpus and its engine, its model calls stopped and its stores still open; the engine closes when the block ends.
-    With `write_once` the stores on disk are no checkpoint until withdrawal and indexing succeed: the caller must remove the candidate
-    when the build fails or stops and never resume it.
-    With a `kept` engine the engine stays open and its model calls running; each build after the first must build on the
-    generation the one before completed."""
+
+    With `write_once` the stores on disk are no checkpoint until withdrawal and indexing succeed: the caller must remove the candidate when the build fails or stops and never resume it.
+
+    With a `kept` engine the engine stays open and its model calls running; each build after the first must build on the generation the one before completed."""
     if (not response_stores) != (requested_snapshot is None):
         raise ValueError("A response store and the requested snapshot go together")
     corpus = Corpus(snapshot)
@@ -1425,8 +1424,7 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
             await drop_prompts(rag.llm_response_cache)
     try:
         if retained is not None:
-            # Summaries name no chunk and can quote a withdrawn description; they are
-            # only a cache, so keep extraction results of retained chunks alone.
+            # LightRAG's summary rows name no chunk and can quote a withdrawn description, so only the extraction rows of retained chunks stay.
             with stage("previous_generation"):
                 cache = rag.llm_response_cache
                 await cache.delete([key for key, row in cache._data.items() if row.get("chunk_id") not in retained])

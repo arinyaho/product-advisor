@@ -1995,7 +1995,6 @@ def test_a_batch_embeds_32_texts_per_call_and_stores_the_vector_each_text_has_al
     root = tmp_path / "generation-1"
     root.mkdir(mode=0o700)
     per_call = 32
-    # Each marker makes one topic entity and two relations, so each vector store holds more than one call's texts.
     markers = [f"{chr(65 + i // 26)}{chr(65 + i % 26)}MARK" for i in range(per_call + 8)]
     with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
         asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "read_claims": False,
