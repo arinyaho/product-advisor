@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import cached_property
 import ipaddress
 import json
 from itertools import zip_longest
@@ -161,6 +162,13 @@ class ModelSettingsFailure(ValueError):
     def __init__(self, code="graph_model_settings_invalid"):
         super().__init__(code)
         self.code = code
+
+
+class BuildProcessRestart(Exception):
+    """A batch that only a new build process can build."""
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
 
 
 class BuildFailure(RuntimeError):
@@ -462,7 +470,7 @@ def plan_batch(records, old_records, people, old_people):
     return unchanged, batch, retained, len(later)
 
 
-async def build_batch(root, request, *, profile=None, parallelism=1, workspace_sources=False):
+async def build_batch(root, request, *, profile=None, parallelism=1, workspace_sources=False, kept=None):
     require_profile(request, profile)
     read_claims = request.get("read_claims", True)
     if type(read_claims) is not bool:
@@ -493,6 +501,8 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         """Plan over the previous generation only when context.build will reuse it with these models."""
         reuse = previous is not None and context.reusable(json.loads((previous / "ready.json").read_text()), prior, models,
                                                                    source["extraction_profile"])
+        if kept and kept.rag and not reuse:
+            raise BuildProcessRestart("previous_not_reusable")
         old_records = {row["source_id"]: row for row in prior["records"]} if reuse else {}
         unchanged, batch, retained, remaining = plan_batch(source["records"], old_records, context.directory(source["people"]),
                                                            context.directory(prior.get("people", {}) if reuse else {}))
@@ -530,7 +540,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         with context.timing() as clock:
             summary = await build_generation(root, request["revision"], source, profile=profile, parallelism=parallelism,
                                              plan=choose, claim=claim if read_claims else skip,
-                                             seed_store=seed_store)
+                                             seed_store=seed_store, kept=kept)
     except BuildFailure as failure:
         failure.result["stages"] = clock.report()
         raise
@@ -542,7 +552,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
 
 
 async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1, plan=None, claim=None,
-                           seed_store=None):
+                           seed_store=None, kept=None):
     index = root / "index"
     if index.exists() or (root / "ready.json").exists():
         raise ValueError("Candidate already exists")
@@ -559,31 +569,32 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         if plan is not None:
             with context.stage("plan"):
                 source, previous = plan(models)
-        async with context.building(source, index, models, previous=previous, parallelism=parallelism,
-                                    response_stores=[root.parent / RESPONSE_STORE] + ([seed_store] if seed_store else []),
-                                    requested_snapshot=request, write_once=True) as (_, corpus, rag):
-            # Stored before the claim stage, so a batch stopped while it reads claims keeps its extraction.
-            try:
-                with context.stage("save_responses"):
-                    context.save_responses(root.parent / RESPONSE_STORE, index, request)
-            except Exception as failure:
-                print(f"Extraction responses were not stored: {failure!r}", file=sys.stderr)
-            nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
-            edges = await rag.chunk_entity_relation_graph.get_all_edges()
-            counts = {"revision": revision, "source_count": len(corpus.records),
-                      "chunk_count": len(corpus.chunks), "node_count": len(nodes), "relation_count": len(edges)}
-            counts["profile_id"] = profile[0]
-            if claim is not None:
-                with context.stage("claims"):
-                    counts.update(await claim(corpus, rag, models, nodes))
-            counts["cut_off_replies"] = models.cut_off_replies
+        with context.calling(models):
+            async with context.building(source, index, models, previous=previous, parallelism=parallelism,
+                                        response_stores=[root.parent / RESPONSE_STORE] + ([seed_store] if seed_store else []),
+                                        requested_snapshot=request, write_once=True, kept=kept) as (_, corpus, rag):
+                # Stored before the claim stage, so a batch stopped while it reads claims keeps its extraction.
+                try:
+                    with context.stage("save_responses"):
+                        context.save_responses(root.parent / RESPONSE_STORE, index, request)
+                except Exception as failure:
+                    print(f"Extraction responses were not stored: {failure!r}", file=sys.stderr)
+                nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
+                edges = await rag.chunk_entity_relation_graph.get_all_edges()
+                counts = {"revision": revision, "source_count": len(corpus.records),
+                          "chunk_count": len(corpus.chunks), "node_count": len(nodes), "relation_count": len(edges)}
+                counts["profile_id"] = profile[0]
+                if claim is not None:
+                    with context.stage("claims"):
+                        counts.update(await claim(corpus, rag, models, nodes))
+                counts["cut_off_replies"] = models.cut_off_replies
         private_textbooks.write(config_file, approved_model_fields(config))
         with temporary.open("x", encoding="utf-8") as stream:
             json.dump(counts, stream)
         temporary.replace(root / "ready.json")
         published = True
         return counts
-    except ModelSettingsFailure:
+    except (ModelSettingsFailure, BuildProcessRestart):
         raise
     except Exception as error:
         detail = getattr(models, "failure_detail", None)
@@ -630,8 +641,32 @@ def safe_results(result, corpus, *, workspace_sources=False):
     return numbered_results(result, corpus, workspace_sources=workspace_sources)[0]
 
 
+class Generation:
+    """A published generation open for reads, caching what reads derive from it; a published generation never changes."""
+
+    def __init__(self, root, corpus, rag):
+        self.root, self.corpus, self.rag = root, corpus, rag
+        self.allowed, self.project_evidence = {}, None
+
+    @cached_property
+    def claims(self):
+        return private_textbooks.read(self.root / CLAIMS, NO_CLAIMS)
+
+    async def evidence(self):
+        if self.project_evidence is None:
+            self.project_evidence = await project_claims.evidence(self.corpus, self.rag, self.claims)
+        return self.project_evidence
+
+    def approved(self, workspace_sources):
+        if workspace_sources not in self.allowed:
+            self.allowed[workspace_sources] = {source for source, row in self.corpus.records.items()
+                                               if source_is_approved(row, workspace_sources)}
+        return self.allowed[workspace_sources]
+
+
 @asynccontextmanager
-async def opened(root, request, *, profile):
+async def opened(root, request, *, profile, generation=None):
+    """Yield the request's models, its exclusions and `generation`, or the generation at `root` opened for this request alone."""
     exclude = request.get("exclude", [])
     if not isinstance(exclude, list) or not all(isinstance(source, str) for source in exclude):
         raise context.InvalidQuery("exclude must be a list of source IDs")
@@ -639,11 +674,15 @@ async def opened(root, request, *, profile):
     if not ready_path.is_file():
         raise ValueError("Candidate not ready")
     models = ConfiguredModels(frozen_model(root, json.loads(ready_path.read_text()), profile))
-    corpus, rag = await context.open_index(root / "index", models)
-    try:
-        yield models, exclude, corpus, rag
-    finally:
-        await context.close_engine(rag)
+    with context.calling(models):
+        if generation:
+            yield models, exclude, generation
+            return
+        corpus, rag = await context.open_index(root / "index", models)
+        try:
+            yield models, exclude, Generation(root, corpus, rag)
+        finally:
+            await context.close_engine(rag)
 
 
 def check_principal(corpus, workspace_sources):
@@ -651,42 +690,118 @@ def check_principal(corpus, workspace_sources):
         raise ValueError("Graph index source scope differs")
 
 
-async def search(root, request, *, profile=None, workspace_sources=False):
+async def search(root, request, *, profile=None, workspace_sources=False, generation=None):
     query, k = request.get("query"), request.get("k", 10)
     context.check_search(query, "mix", k)
-    async with opened(root, request, profile=profile) as (_, exclude, corpus, rag):
+    async with opened(root, request, profile=profile, generation=generation) as (_, exclude, held):
+        corpus = held.corpus
         check_principal(corpus, workspace_sources)
-        result = await context.search(corpus, rag, query, "mix", k, exclude=exclude)
+        result = await context.search(corpus, held.rag, query, "mix", k, exclude=exclude)
         if result["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
         return safe_results(result, corpus, workspace_sources=workspace_sources)
 
 
-async def answer(root, request, *, profile=None, workspace_sources=False):
+async def answer(root, request, *, profile=None, workspace_sources=False, generation=None):
     if profile is None or not profile[1]["answer_model"]:
         raise ModelSettingsFailure("answer_model_unset")
     question = request.get("query")
     context.check_search(question, "mix", 1)
-    async with opened(root, request, profile=profile) as (models, exclude, corpus, rag):
+    async with opened(root, request, profile=profile, generation=generation) as (models, exclude, held):
+        corpus = held.corpus
         check_principal(corpus, workspace_sources)
-        packed = await context.pack_context(corpus, rag, question, exclude=exclude)
+        packed = await context.pack_context(corpus, held.rag, question, exclude=exclude)
         if packed["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
         found, number_by_chunk_id = numbered_results(packed, corpus, workspace_sources=workspace_sources)
         return {**await context.write_answer(models, question, packed["context"], number_by_chunk_id), **found}
 
 
-async def projects(root, request, *, profile=None, workspace_sources=False):
+async def projects(root, request, *, profile=None, workspace_sources=False, generation=None):
     joined = request.get("joined", [])
     if not (isinstance(joined, list) and len(joined) <= MAX_JOINED and all(
             isinstance(names, list) and len(names) <= MAX_JOINED_NAMES
             and all(isinstance(name, str) and len(name) <= MAX_NAME_CHARACTERS for name in names) for names in joined)):
         raise context.InvalidQuery(f"joined must be a list of at most {MAX_JOINED} lists of at most {MAX_JOINED_NAMES} "
                                    f"Project names of at most {MAX_NAME_CHARACTERS} characters")
-    async with opened(root, request, profile=profile) as (models, exclude, corpus, rag):
-        check_principal(corpus, workspace_sources)
-        return await project_claims.projects(corpus, rag, models.config, private_textbooks.read(root / CLAIMS, NO_CLAIMS),
-                                             exclude, joined, lambda row: source_is_approved(row, workspace_sources))
+    async with opened(root, request, profile=profile, generation=generation) as (models, exclude, held):
+        check_principal(held.corpus, workspace_sources)
+        approved = held.approved(workspace_sources)
+        return project_claims.projects(held.corpus, models.config, held.claims, await held.evidence(), exclude, joined,
+                                       lambda row: row["source_id"] in approved)
+
+
+def reads():
+    return {"search": (search, SEARCH_ROLES), "answer": (answer, ANSWER_ROLES), "projects": (projects, SEARCH_ROLES)}
+
+
+async def serve(root, settings_root, workspace_sources, requests, replies):
+    """Answer each read request line with one reply line, holding the generation at `root` open."""
+    def reply(value):
+        replies.write(json.dumps(value, ensure_ascii=False) + "\n")
+        replies.flush()
+
+    async with opened(root, {}, profile=configured_profile(settings_root, SEARCH_ROLES)) as (_, _, generation):
+        check_principal(generation.corpus, workspace_sources)
+        reply({"ready": True})
+        while line := await asyncio.to_thread(requests.readline):
+            name = "serve"
+            try:
+                request = json.loads(line)
+                if not isinstance(request, dict) or request.get("command") not in reads():
+                    raise ValueError("Invalid request")
+                name = request.pop("command")
+                read, roles = reads()[name]
+                reply(await read(root, request, profile=configured_profile(settings_root, roles),
+                                 workspace_sources=workspace_sources, generation=generation))
+            except Exception as error:
+                reply(failure(root, name, error))
+
+
+async def serve_builds(folder, settings_root, parallelism, workspace_sources, requests, replies):
+    """Answer each build-batch request line with one reply line, keeping one build's engine open across batches; return 1
+    when only a new process can go on."""
+    def reply(value):
+        replies.write(json.dumps(value, ensure_ascii=False) + "\n")
+        replies.flush()
+
+    kept, last = context.KeptEngine(), None
+    reply({"ready": True})
+    try:
+        while line := await asyncio.to_thread(requests.readline):
+            # A request that names no valid candidate logs its failure beside the generations as well.
+            root = folder / "build-batch"
+            try:
+                request = json.loads(line)
+                if not isinstance(request, dict):
+                    raise ValueError("Invalid request")
+                value = request.pop("root", None)
+                if not isinstance(value, str) or Path(value).parent != folder or Path(value).name == "..":
+                    raise ValueError("root must name a folder in the build folder")
+                previous = request.get("previous")
+                if kept.rag and not (isinstance(previous, str) and Path(previous) == last):
+                    raise BuildProcessRestart("previous_not_last_completed")
+                root = private_root(Path(value))
+                profile = configured_profile(settings_root) if settings_root is not None else None
+                reply(await build_batch(root, request, profile=profile, parallelism=parallelism,
+                                        workspace_sources=workspace_sources, kept=kept))
+                last, kept.changed = root, False
+            except Exception as error:
+                reply(failure(root, "build-batch", error))
+                if kept.changed or isinstance(error, BuildProcessRestart):
+                    return 1
+    finally:
+        if kept.rag:
+            await context.stop_model_calls(kept.rag)
+
+
+def private_root(root):
+    if not root.is_absolute() or root.is_symlink():
+        raise ValueError("Invalid root")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+        raise ValueError("Root must be private")
+    return root
 
 
 def parse_args():
@@ -695,28 +810,27 @@ def parse_args():
     parser.add_argument("--model-settings-root")
     parser.add_argument("--parallelism", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--workspace-sources", action="store_true")
-    parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "projects", "profile"))
+    parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "projects", "profile", "serve", "build-serve"))
     return parser.parse_args()
 
 
-def main(args=None):
+def main(args=None, replies=None):
     args = args or parse_args()
-    root = Path(args.root)
-    if not root.is_absolute() or root.is_symlink():
-        raise ValueError("Invalid root")
     os.umask(0o077)
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
-        raise ValueError("Root must be private")
+    root = private_root(Path(args.root))
     if args.command == "profile":
         profile_id, config = configured_profile(args.model_settings_root, ())
         return {"profile_id": profile_id, "claim_stage": project_claims.stage(runtime_config(config))}
+    if args.command == "serve":
+        return asyncio.run(serve(root, args.model_settings_root, args.workspace_sources, sys.stdin.buffer, replies))
+    if args.command == "build-serve":
+        return asyncio.run(serve_builds(root, args.model_settings_root, args.parallelism, args.workspace_sources,
+                                        sys.stdin.buffer, replies))
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
-    reads = {"search": (search, SEARCH_ROLES), "answer": (answer, ANSWER_ROLES), "projects": (projects, SEARCH_ROLES)}
-    if args.command in reads:
-        read, roles = reads[args.command]
+    if args.command in reads():
+        read, roles = reads()[args.command]
         return asyncio.run(read(root, request, profile=configured_profile(args.model_settings_root, roles),
                                 workspace_sources=args.workspace_sources))
     operation = build if args.command == "build" else build_batch
@@ -758,25 +872,31 @@ def record_failure(root, command, report):
         pass
 
 
+def failure(root, command, error):
+    """The reply to a command that raised `error`; a build failure or an unclassified one is logged beside the root."""
+    if isinstance(error, BuildFailure):
+        record_failure(root, command, "\n".join(filter(None, (json.dumps({**error.result, **error.detail}), error.frames))))
+        return error.result
+    if isinstance(error, ModelSettingsFailure):
+        return {"error": error.code}
+    if isinstance(error, BuildProcessRestart):
+        return {"error": "build_process_restart", "reason": error.reason}
+    if isinstance(error, context.InvalidQuery):
+        return {"error": "invalid_query"}
+    record_failure(root, command, failure_frames(error))
+    return {"error": "slack_graph_failed", "exception": type(error).__name__}
+
+
 def cli(args):
+    replies = sys.stdout
     try:
         with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
-            output = main(args)
+            output = main(args, replies)
+        if args.command in ("serve", "build-serve"):
+            sys.exit(output)
         print(json.dumps(output, ensure_ascii=False))
-    except BuildFailure as failure:
-        record_failure(args.root, args.command,
-                       "\n".join(filter(None, (json.dumps({**failure.result, **failure.detail}), failure.frames))))
-        print(json.dumps(failure.result))
-        sys.exit(1)
-    except ModelSettingsFailure as failure:
-        print(json.dumps({"error": failure.code}))
-        sys.exit(1)
-    except context.InvalidQuery:
-        print(json.dumps({"error": "invalid_query"}))
-        sys.exit(1)
     except Exception as error:
-        record_failure(args.root, args.command, failure_frames(error))
-        print(json.dumps({"error": "slack_graph_failed", "exception": type(error).__name__}))
+        print(json.dumps(failure(args.root, args.command, error)))
         sys.exit(1)
 
 

@@ -780,7 +780,7 @@ def test_a_classified_failure_answers_only_its_code(tmp_path, monkeypatch, capsy
 def test_cli_help_advertises_the_commands_to_callers():
     process = subprocess.run([sys.executable, "-B", graph.__file__, "--help"],
                              check=True, capture_output=True, text=True)
-    assert "{build,build-batch,search,answer,projects,profile}" in process.stdout
+    assert "{build,build-batch,search,answer,projects,profile,serve,build-serve}" in process.stdout
     assert "--model-settings-root" in process.stdout
     assert "--workspace-sources" in process.stdout
 
@@ -1502,6 +1502,51 @@ def test_a_batch_writes_its_stores_as_often_however_many_records_it_holds(tmp_pa
         return stages["storage_flush"]["count"]
 
     assert flushes("one", ["FIRSTMARK"]) == flushes("five", ["FIRSTMARK", "SECONDMARK", "THIRDMARK", "FOURTHMARK", "FIFTHMARK"])
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+@pytest.mark.parametrize("added", ([], [marker_record(5, "ADDEDMARK")]), ids=("withdrawn only", "withdrawn and added"))
+def test_a_batch_writes_its_stores_once_however_many_records_it_withdraws(tmp_path, parallelism, added, profile):
+    kept, withdrawn = marker_record(1, "KEPTMARK"), [marker_record(2, "FIRSTMARK"), marker_record(3, "SECONDMARK")]
+    previous = generation(tmp_path, "generation-1", [kept, *withdrawn, marker_record(4, "OTHERMARK")], profile,
+                          parallelism=parallelism)
+    root = tmp_path / "generation-2"
+    root.mkdir(mode=0o700)
+    request = {"revision": "b" * 64, "build": "build-a", "records": [kept, marker_record(4, "OTHERMARK"), *added],
+               "previous": str(previous), "read_claims": False}
+    with patch.object(graph, "ConfiguredModels", MarkerModels):
+        stages = asyncio.run(graph.build_batch(root, request, parallelism=parallelism, profile=profile))["stages"]
+    assert stages["storage_flush"]["count"] == 1
+    assert "FIRSTMARK" not in stored_text(root) and "SECONDMARK" not in stored_text(root)
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_batch_that_fails_while_it_withdraws_writes_nothing_and_leaves_the_previous_generation(tmp_path, parallelism,
+                                                                                                 profile):
+    class Failing(MarkerModels):
+        failing = False
+
+        async def extract(self, prompt, *args, **kwargs):
+            if Failing.failing and '{"Description"' in prompt:
+                self.failed, self.failure_code = True, "local_model_timeout"
+                raise RuntimeError("synthetic failure")
+            return await super().extract(prompt, *args, **kwargs)
+
+    records = [marker_record(number, marker) for number, marker in enumerate(("KEPTMARK", "OTHERMARK", "FIRSTMARK", "SECONDMARK"), 1)]
+    previous = generation(tmp_path, "generation-1", records, profile, parallelism=parallelism, models=Failing)
+    before = {path: path.read_bytes() for path in previous.rglob("*") if path.is_file()}
+    root = tmp_path / "generation-2"
+    root.mkdir(mode=0o700)
+    Failing.failing = True
+    with patch.object(graph, "ConfiguredModels", Failing), pytest.raises(graph.BuildFailure) as raised:
+        asyncio.run(graph.build_batch(root, {"revision": "b" * 64, "build": "build-a", "records": records[:2],
+                                             "previous": str(previous), "read_claims": False},
+                                      parallelism=parallelism, profile=profile))
+    stages = raised.value.result["stages"]
+    assert raised.value.result["error"] == "local_model_timeout"
+    assert "previous_generation" in stages and "storage_flush" not in stages
+    assert not (root / "index").exists() and not (root / "ready.json").exists()
+    assert {path: path.read_bytes() for path in previous.rglob("*") if path.is_file()} == before
 
 
 @pytest.mark.parametrize("parallelism", (1, 2))

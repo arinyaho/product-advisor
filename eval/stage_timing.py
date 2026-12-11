@@ -3,9 +3,10 @@
 A local fake model server answers every chat and embedding call after a set latency, so no request leaves the machine and
 every engine sees the same replies. Each engine first publishes a generation of earlier records with no latency, then
 builds the measured batch on top of it twice: cold, with no stored extraction responses for the batch, and warm, with the
-responses the cold build stored. The engines run their own command line, as Bizmap runs them.
+responses the cold build stored. The measured batch leaves out the first `--withdraw` earlier records, so it withdraws them
+from the published generation. The engines run their own command line, as Bizmap runs them.
 
-    PYTHONPATH=. python eval/stage_timing.py --engine new=. --engine old=/path/to/checkout [--records 100] [--chat-latency 23]
+    PYTHONPATH=. python eval/stage_timing.py --engine new=. --engine old=/path/to/checkout [--records 100] [--withdraw 10] [--chat-latency 23]
 """
 import argparse
 import asyncio
@@ -145,10 +146,11 @@ def build(checkout, settings, root, request, parallelism):
     return reply, time.perf_counter() - started
 
 
-def start_server(dimensions):
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+def start_server(dimensions, port=None):
+    if port is None:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
     server = subprocess.Popen([sys.executable, __file__, "--serve", str(port), "--dimensions", str(dimensions)])
     for _ in range(100):
         try:
@@ -193,7 +195,7 @@ def measure_with(name, checkout, server, base, args):
                                                      "embedding": args.embedding_latency})
         before = call(f"http://127.0.0.1:{server}/counts")
         reply, seconds = build(checkout, settings, private_directory(graph / scenario),
-                               {**request, "records": earlier + batch, "previous": str(root)}, args.parallelism)
+                               {**request, "records": earlier[args.withdraw:] + batch, "previous": str(root)}, args.parallelism)
         after = call(f"http://127.0.0.1:{server}/counts")
         call(f"http://127.0.0.1:{server}/latency", {"chat": 0, "summary": 0, "embedding": 0})
         results[scenario] = {"process_seconds": round(seconds, 3), "indexed": len(reply["indexed"]),
@@ -228,6 +230,7 @@ def main():
     parser.add_argument("--engine", action="append", help="name=checkout path")
     parser.add_argument("--records", type=int, default=100)
     parser.add_argument("--previous", type=int, default=100, help="records published before the measured batch")
+    parser.add_argument("--withdraw", type=int, default=0, help="earlier records the measured batch withdraws")
     parser.add_argument("--parallelism", type=int, default=16)
     parser.add_argument("--dimensions", type=int, default=2560)
     parser.add_argument("--chat-latency", type=float, default=23.)
@@ -243,6 +246,8 @@ def main():
         parser.error(f"--records must be 1 to {BATCH_SIZE}, the most one build batch indexes")
     if args.previous < 1:
         parser.error("--previous must be at least 1, as the measured batch builds on a published generation")
+    if not 0 <= args.withdraw < args.previous:
+        parser.error("--withdraw must be 0 or more and fewer than --previous, so the measured batch keeps an earlier record")
     engines = {name: Path(path).resolve() for name, _, path in (value.partition("=") for value in args.engine)}
     # The engines mostly wait on model latency, so they run at once.
     with tempfile.TemporaryDirectory() as temporary, ThreadPoolExecutor() as pool:

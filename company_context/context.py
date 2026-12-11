@@ -25,9 +25,13 @@ from uuid import uuid4
 
 import httpx
 from lightrag import LightRAG, QueryParam, operate, lightrag as lightrag_module, pipeline as lightrag_pipeline
+from lightrag.kg.json_doc_status_impl import JsonDocStatusStorage
+from lightrag.kg.json_kv_impl import JsonKVStorage
+from lightrag.kg.nano_vector_db_impl import NanoVectorDBStorage
+from lightrag.kg.networkx_impl import NetworkXStorage
 from lightrag.constants import DEFAULT_MAX_ENTITY_TOKENS, DEFAULT_MAX_RELATION_TOKENS, DEFAULT_MAX_TOTAL_TOKENS
 from lightrag.kg.shared_storage import (commit_manual_retry_request, get_namespace_data, get_namespace_lock, get_pipeline_ingress,
-                                        set_all_update_flags)
+                                        set_all_update_flags, try_initialize_namespace)
 from lightrag.prompt import PROMPTS
 from lightrag.query_validation import meets_min_rag_query_weight
 from lightrag.utils import EmbeddingFunc, TruncatedResponse, make_relation_chunk_key, sanitize_text_for_encoding
@@ -914,32 +918,40 @@ LightRAG._process_extract_entities = timed("extraction", LightRAG._process_extra
 LightRAG._flush_storages = timed("storage_flush", LightRAG._flush_storages)
 
 
+# A long-lived engine binds each request's model-call object here, so a call limit or a failed call stays with its request.
+MODELS = ContextVar("models")
+
+
+@contextmanager
+def calling(models):
+    token = MODELS.set(models)
+    try:
+        yield
+    finally:
+        MODELS.reset(token)
+
+
 def engine(directory, models, *, building=False, workspace=None, parallelism=1, extraction_profile=None, **options):
     prompts = nullcontext()
     if extraction_profile:
         if options.get("entity_extraction_use_json", os.getenv("ENTITY_EXTRACTION_USE_JSON", "false").lower() == "true"):
             raise ValueError("Extraction profiles carry text mode examples only; unset ENTITY_EXTRACTION_USE_JSON")
         profile = EXTRACTION_PROFILES[extraction_profile]
-        prompt_directory = Path(directory) / "prompts"
-        (prompt_directory / "entity_type").mkdir(mode=0o700, parents=True, exist_ok=True)
-        name = extraction_profile + ".yml"
-        (prompt_directory / "entity_type" / name).write_text(
-            yaml.safe_dump({"entity_extraction_examples": profile["entity_extraction_examples"]}, allow_unicode=True))
         options["addon_params"] = {"language": profile["language"], "entity_types_guidance": profile["entity_types_guidance"],
-                                   "entity_type_prompt_file": name}
-        prompts = environment("PROMPT_DIR", str(prompt_directory))
+                                   "entity_type_prompt_file": extraction_profile + ".yml"}
+        prompts = environment("PROMPT_DIR", str(write_prompts(directory, extraction_profile)))
     paced_embedding = (building and getattr(models, "ingestion", False) and getattr(models, "authorize", None)
                        and models.config.get("external_provider") == "openrouter")
     # LightRAG stops a call at twice its timeout, so a call's own retries always finish first.
     call_seconds = getattr(models, "call_seconds", None) if building else None
 
     async def embed(texts):
-        return await models.embed(texts)
+        return await MODELS.get(models).embed(texts)
 
     async def extract(*args, **kwargs):
         if not building:
             raise RuntimeError("Serving cannot generate answers or extract new entities")
-        return await models.extract(*args, **kwargs)
+        return await MODELS.get(models).extract(*args, **kwargs)
 
     # LightRAG 1.5.7 reads extraction examples only from a YAML file in PROMPT_DIR/entity_type, and reads PROMPT_DIR only while it is constructed.
     with prompts:
@@ -956,6 +968,14 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
             default_llm_timeout=call_seconds("chat") if call_seconds else MODEL_TIMEOUT_SECONDS,
             enable_llm_cache=building, enable_llm_cache_for_entity_extract=building,
         )
+
+
+def write_prompts(directory, extraction_profile):
+    folder = Path(directory) / "prompts"
+    (folder / "entity_type").mkdir(mode=0o700, parents=True, exist_ok=True)
+    (folder / "entity_type" / (extraction_profile + ".yml")).write_text(yaml.safe_dump(
+        {"entity_extraction_examples": EXTRACTION_PROFILES[extraction_profile]["entity_extraction_examples"]}, allow_unicode=True))
+    return folder
 
 
 @contextmanager
@@ -976,6 +996,28 @@ async def stop_model_calls(rag):
         if hasattr(function, "shutdown"):
             await function.shutdown()
     await rag.embedding_func.func.shutdown()
+
+
+# LightRAG 1.5.7 fixes each store's file when it constructs the store, in these attributes.
+STORE_FILES = {JsonKVStorage: "_file_name", JsonDocStatusStorage: "_file_name", NanoVectorDBStorage: "_client_file_name",
+               NetworkXStorage: "_graphml_xml_file"}
+
+
+def retarget(rag, folder):
+    """Point every store of `rag` at a same-named file in `folder`, so its next flush writes all of them there in full."""
+    folder.mkdir(mode=0o700, parents=True)
+    for storage in rag._index_storages():
+        name = STORE_FILES[type(storage)]
+        path = str(folder / Path(getattr(storage, name)).name)
+        setattr(storage, name, path)
+        if isinstance(storage, NanoVectorDBStorage):
+            # The client saves to its own copy of the path. It normalizes its vectors again whenever it loads them, which
+            # moves some in the last bit, so it does the same here and writes what reopening the last generation would.
+            storage._client.storage_file = str(folder / Path(storage._client.storage_file).name)
+            storage._client.pre_process()
+        elif not isinstance(storage, NetworkXStorage):
+            # JSON stores write only when marked changed; the graph and vector stores always write.
+            storage.storage_updated.value = True
 
 
 async def close_engine(rag):
@@ -1166,8 +1208,8 @@ def save_responses(store, directory, requested_snapshot):
 
 @asynccontextmanager
 async def written_once(rag):
-    """LightRAG 1.5.7 writes every changed store after each document and its JSON stores rewrite themselves whole, so a
-    batch's writes grow with its documents times the size of its graph. Closing the engine embeds whatever the vector
+    """LightRAG 1.5.7 writes every store after each document it indexes or deletes and after each repair of the graph, and
+    its JSON stores rewrite themselves whole, so a batch's writes grow with its documents times the size of its graph. Closing the engine embeds whatever the vector
     stores still buffer, so a failed batch drops that buffer first."""
     storages = rag._index_storages()
 
@@ -1209,6 +1251,12 @@ async def reporting(work, report):
             await asyncio.gather(task, return_exceptions=True)
 
 
+class KeptEngine:
+    """A build's engine kept open across batches; once `changed`, a failed batch leaves it holding no completed generation."""
+    rag = None
+    changed = False
+
+
 async def build(snapshot, directory, models, previous=None, **options):
     async with building(snapshot, directory, models, previous, **options) as (ready, _, _):
         return ready
@@ -1216,10 +1264,12 @@ async def build(snapshot, directory, models, previous=None, **options):
 
 @asynccontextmanager
 async def building(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, response_stores=None,
-                   requested_snapshot=None, write_once=False):
+                   requested_snapshot=None, write_once=False, kept=None):
     """Yield the completed build's `ready`, its corpus and its engine, its model calls stopped and its stores still open; the engine closes when the block ends.
-    With `write_once` the stores on disk are no checkpoint until indexing succeeds: the caller must remove the candidate
-    when the build fails or stops and never resume it."""
+    With `write_once` the stores on disk are no checkpoint until withdrawal and indexing succeed: the caller must remove the candidate
+    when the build fails or stops and never resume it.
+    With a `kept` engine the engine stays open and its model calls running; each build after the first must build on the
+    generation the one before completed."""
     if (not response_stores) != (requested_snapshot is None):
         raise ValueError("A response store and the requested snapshot go together")
     corpus = Corpus(snapshot)
@@ -1244,9 +1294,10 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
         if reusable(ready, prior, models, corpus.extraction_profile):
             pipeline_documents.update(ready.get("pipeline_documents", []))
             old = Corpus(prior, pipeline_documents)
-            with stage("previous_generation"):
-                shutil.copytree(previous / "index", directory / "index")
-            (directory / "index" / ready.get("workspace", "company-context")).rename(directory / "index" / workspace)
+            if not (kept and kept.rag):
+                with stage("previous_generation"):
+                    shutil.copytree(previous / "index", directory / "index")
+                (directory / "index" / ready.get("workspace", "company-context")).rename(directory / "index" / workspace)
             withdrawn = set(old.document_ids.values()) - set(corpus.document_ids.values())
             if withdrawn:
                 retained = {key for document, keys in old.native_document_chunks.items()
@@ -1283,11 +1334,26 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
         options["chunking_func"] = chunking
     if pipeline_documents:
         corpus = Corpus(snapshot, pipeline_documents)
-    with stage("open_storages"):
-        rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism,
-                     extraction_profile=corpus.extraction_profile, **options)
-        await rag.initialize_storages()
-        await drop_prompts(rag.llm_response_cache)
+    if kept and kept.rag:
+        if not old:
+            raise ValueError("A kept engine builds only on the generation it completed last")
+        rag, kept.changed = kept.rag, True
+        with stage("open_storages"):
+            retarget(rag, directory / "index" / workspace)
+            if corpus.extraction_profile:
+                write_prompts(directory / "index", corpus.extraction_profile)
+            if options:
+                rag.chunking_func = options["chunking_func"]
+    else:
+        if kept:
+            kept.changed = True
+        with stage("open_storages"):
+            rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism,
+                         extraction_profile=corpus.extraction_profile, **options)
+            if kept:
+                kept.rag = rag
+            await rag.initialize_storages()
+            await drop_prompts(rag.llm_response_cache)
     try:
         if retained is not None:
             # Summaries name no chunk and can quote a withdrawn description; they are
@@ -1300,50 +1366,49 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
             with stage("seed_responses"):
                 seeded = await seed_responses(rag.llm_response_cache, response_stores,
                                               [row["source_id"] for row in requested_snapshot["records"]])
-        if old:
-            with stage("previous_generation"):
-                await verify_chunks(old, rag)
-                await withdraw(rag, sorted(withdrawn))
-            if getattr(models, "failed", False) or getattr(models, "access_denied", False):
-                raise ValueError("Model processing failed; this candidate cannot be published")
-        if options:
-            # The pipeline deduplicates inputs by text. Use unique IDs as dispatch
-            # keys so identical source bodies keep separate provenance.
-            identities = list(sources)
-            if resume:
-                refusal = await commit_manual_retry_request(
-                    await get_namespace_data("pipeline_status", workspace=workspace),
-                    get_namespace_lock("pipeline_status", workspace=workspace),
-                    await get_pipeline_ingress(workspace), uuid4().hex, {},
-                )
-                if refusal is not None:
-                    raise ValueError("LightRAG refused recovery of the copied checkpoint")
-            else:
-                await rag.apipeline_enqueue_documents(identities, ids=identities, process_options="C")
+        async with written_once(rag) if write_once else nullcontext():
+            if old:
+                with stage("previous_generation"):
+                    await verify_chunks(old, rag)
+                    await withdraw(rag, sorted(withdrawn))
+                if getattr(models, "failed", False) or getattr(models, "access_denied", False):
+                    raise ValueError("Model processing failed; this candidate cannot be published")
+            if options:
+                # The pipeline deduplicates inputs by text. Use unique IDs as dispatch
+                # keys so identical source bodies keep separate provenance.
+                identities = list(sources)
+                if resume:
+                    refusal = await commit_manual_retry_request(
+                        await get_namespace_data("pipeline_status", workspace=workspace),
+                        get_namespace_lock("pipeline_status", workspace=workspace),
+                        await get_pipeline_ingress(workspace), uuid4().hex, {},
+                    )
+                    if refusal is not None:
+                        raise ValueError("LightRAG refused recovery of the copied checkpoint")
+                else:
+                    await rag.apipeline_enqueue_documents(identities, ids=identities, process_options="C")
 
-            async def report():
-                statuses = await rag.doc_status.get_by_ids(identities)
-                completed = sum(row is not None and row.get("status") == "processed" for row in statuses)
-                progress = {"completed_sources": len(corpus.records) - len(identities) + completed,
-                            "total_sources": len(corpus.records), "model_calls": models.calls}
-                (directory / "progress.json").write_text(json.dumps(progress))
+                async def report():
+                    statuses = await rag.doc_status.get_by_ids(identities)
+                    completed = sum(row is not None and row.get("status") == "processed" for row in statuses)
+                    progress = {"completed_sources": len(corpus.records) - len(identities) + completed,
+                                "total_sources": len(corpus.records), "model_calls": models.calls}
+                    (directory / "progress.json").write_text(json.dumps(progress))
 
-            async with written_once(rag) if write_once else nullcontext():
                 with stage("indexing"):
                     await reporting(rag.apipeline_process_enqueue_documents(), report)
                 await report()
                 if getattr(models, "failed", False) or getattr(models, "saw_access_denial", False):
                     raise ValueError("Model processing failed; this candidate cannot be published")
                 await point_seeded(rag, seeded)
-        else:
-            # completed_sources counts whole sources; model_calls also moves while one source is inserted.
-            progress = {"completed_sources": len(corpus.records) - len(pending), "total_sources": len(corpus.records)}
+            else:
+                # completed_sources counts whole sources; model_calls also moves while one source is inserted.
+                progress = {"completed_sources": len(corpus.records) - len(pending), "total_sources": len(corpus.records)}
 
-            async def report():
-                progress["model_calls"] = models.calls
-                (directory / "progress.json").write_text(json.dumps(progress))
+                async def report():
+                    progress["model_calls"] = models.calls
+                    (directory / "progress.json").write_text(json.dumps(progress))
 
-            async with written_once(rag) if write_once else nullcontext():
                 for position, source_id in enumerate(pending, len(corpus.records) - len(pending) + 1):
                     chunks = [corpus.render(corpus.chunks[key]) for key in corpus.source_chunks[source_id]]
                     with stage("indexing"):
@@ -1364,11 +1429,13 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
         if write_once:
             # Nothing resumes a write-once candidate, and its caller's stall watchdog takes ready.json as the start of the claim stage.
             (directory / "ready.json").write_text(json.dumps(ready, ensure_ascii=False))
-        await stop_model_calls(rag)
+        if not kept:
+            await stop_model_calls(rag)
         yield ready, corpus, rag
     finally:
-        with stage("close_engine"):
-            await close_engine(rag)
+        if not kept:
+            with stage("close_engine"):
+                await close_engine(rag)
     if not write_once:
         (directory / "ready.json").write_text(json.dumps(ready, ensure_ascii=False))
 
@@ -1385,6 +1452,11 @@ async def open_index(directory, models):
     keywords.check(index, corpus)
     corpus.keyword_index = index
     rag = engine(directory / "index", models, workspace=ready.get("workspace", "company-context"))
+    # Reads never use these stores, which hold about half of an open generation's memory. LightRAG loads a store only for
+    # the first instance of its workspace in a process, so marking them loaded leaves them empty; nothing marks them
+    # changed, so closing writes none of them back.
+    for store in (rag.llm_response_cache, rag.full_docs, rag.full_relations):
+        await try_initialize_namespace(store.namespace, workspace=store.workspace)
     await rag.initialize_storages()
     try:
         await verify_chunks(corpus, rag)

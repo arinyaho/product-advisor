@@ -11,7 +11,8 @@ def test_a_build_that_exits_without_json_reports_its_exit_status_and_stderr(tmp_
         stage_timing.build(tmp_path, tmp_path / "settings", tmp_path / "generation-1", {}, 1)
 
 
-@pytest.mark.parametrize("arguments", [["--records", "0"], ["--records", "101"], ["--previous", "0"]])
+@pytest.mark.parametrize("arguments", [["--records", "0"], ["--records", "101"], ["--previous", "0"],
+                                       ["--withdraw", "-1"], ["--withdraw", "100"]])
 def test_a_batch_the_engine_would_not_build_whole_or_on_an_empty_generation_is_refused(arguments, monkeypatch, capsys):
     monkeypatch.setattr("sys.argv", ["stage_timing.py", "--engine", "new=.", *arguments])
     monkeypatch.setattr(stage_timing, "measure", lambda *_: pytest.fail("the batch was measured"))

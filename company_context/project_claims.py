@@ -990,11 +990,24 @@ def joined(claims):
     return rows, sorted(conflicts, key=claims.index)
 
 
-async def projects(corpus, rag, config, claimed: Claims, exclude, declared, approved):
+class Evidence(NamedTuple):
+    """What every Projects list of one generation reads."""
+    sources: dict[str, set[str]]  # The sources of each Project entity whose name is not generic.
+    named: dict[str, list[str]]  # The Project names each source gives.
+    filed: dict[str, list[Claim]]  # The claims of each source, filed under the names it gives.
+
+
+async def evidence(corpus, rag, claimed: Claims):
     nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
+    named = await project_names(corpus, rag, nodes)
+    return Evidence({name: sources for name, sources in (await entity_sources(corpus, rag, nodes)).items() if not generic(name)},
+                    named, {source: resolved([Claim(**row) for row in entry["claims"]], named.get(source, ()))
+                            for source, entry in claimed["sources"].items() if source in corpus.records})
+
+
+def projects(corpus, config, claimed: Claims, evidence: Evidence, exclude, declared, approved):
     excluded = set(exclude)
-    held = {name: sources - excluded for name, sources in (await entity_sources(corpus, rag, nodes)).items()
-            if sources - excluded and not generic(name)}
+    held = {name: sources - excluded for name, sources in evidence.sources.items() if sources - excluded}
     entries = {source: entry for source, entry in claimed["sources"].items()
                if source in corpus.records and source not in excluded}
 
@@ -1002,9 +1015,8 @@ async def projects(corpus, rag, config, claimed: Claims, exclude, declared, appr
         value = corpus.records[claim.source_id]["updated_at"]
         return context.timestamp(value) if value else datetime.min.replace(tzinfo=timezone.utc)
 
-    named = await project_names(corpus, rag, nodes)
-    found = sorted((claim for source, entry in entries.items()
-                    for claim in resolved([Claim(**row) for row in entry["claims"]], named.get(source, ()))
+    named = evidence.named
+    found = sorted((claim for source in entries for claim in evidence.filed[source]
                     if claim.project in held and approved(corpus.records[source])), key=updated, reverse=True)
     stating = {}
     for claim in found:
@@ -1041,9 +1053,13 @@ async def projects(corpus, rag, config, claimed: Claims, exclude, declared, appr
                 **({"unit_quote": claim.unit_quote} if claim.attribute in AMOUNTS else {}), "key": stated,
                 "urls": list(by_key[stated]), "url": row["url"], "title": row["title"]}
 
-    listed = []
-    for names in groups(held, found, named, declared):
-        stated = [claim for claim in found if claim.project in names]
+    listed, grouped = [], groups(held, found, named, declared)
+    by_group = [[] for _ in grouped]
+    group = {name: number for number, names in enumerate(grouped) for name in names}
+    for claim in found:
+        if claim.project in group:
+            by_group[group[claim.project]].append(claim)
+    for names, stated in zip(grouped, by_group):
         own = {name_key(name) for name in names} | {name_key(claim.value) for claim in stated
                                                      if claim.attribute in ("formal_name", "alias") and not generic(claim.value)}
         stated = [without_own_org(claim, own) for claim in stated if not names_itself(claim, own)]
@@ -1075,8 +1091,9 @@ async def projects(corpus, rag, config, claimed: Claims, exclude, declared, appr
                 else:
                     keys.add(row_key)
                     rows.append(claim)
+            kept = [same(row.value) for row in rows]
             disagreeing += [claim for claim in given if claim.source_id != lead
-                            and all(same(claim.value) != same(row.value) for row in rows)]
+                            and all(same(claim.value) != value for value in kept)]
             by_key = {}
             for claim in given:  # Records split from one body share its url, and a review is stored by url.
                 by_key.setdefault(value_key(claim.value), {})[corpus.records[claim.source_id]["url"]] = None
