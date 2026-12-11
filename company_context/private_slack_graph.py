@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import cached_property
 import ipaddress
 import json
 from itertools import zip_longest
@@ -630,6 +631,30 @@ def safe_results(result, corpus, *, workspace_sources=False):
     return numbered_results(result, corpus, workspace_sources=workspace_sources)[0]
 
 
+class Generation:
+    """A published generation open for reads, with what reads derive from it alone: it never changes once published."""
+
+    def __init__(self, root, corpus, rag):
+        self.root, self.corpus, self.rag = root, corpus, rag
+        self.allowed, self.project_evidence = {}, None
+
+    @cached_property
+    def claims(self):
+        return private_textbooks.read(self.root / CLAIMS, NO_CLAIMS)
+
+    async def evidence(self):
+        if self.project_evidence is None:
+            self.project_evidence = await project_claims.evidence(self.corpus, self.rag, self.claims)
+        return self.project_evidence
+
+    def approved(self, workspace_sources):
+        """The IDs of the sources that pass the access check."""
+        if workspace_sources not in self.allowed:
+            self.allowed[workspace_sources] = {source for source, row in self.corpus.records.items()
+                                               if source_is_approved(row, workspace_sources)}
+        return self.allowed[workspace_sources]
+
+
 @asynccontextmanager
 async def opened(root, request, *, profile):
     exclude = request.get("exclude", [])
@@ -641,7 +666,7 @@ async def opened(root, request, *, profile):
     models = ConfiguredModels(frozen_model(root, json.loads(ready_path.read_text()), profile))
     corpus, rag = await context.open_index(root / "index", models)
     try:
-        yield models, exclude, corpus, rag
+        yield models, exclude, Generation(root, corpus, rag)
     finally:
         await context.close_engine(rag)
 
@@ -654,9 +679,10 @@ def check_principal(corpus, workspace_sources):
 async def search(root, request, *, profile=None, workspace_sources=False):
     query, k = request.get("query"), request.get("k", 10)
     context.check_search(query, "mix", k)
-    async with opened(root, request, profile=profile) as (_, exclude, corpus, rag):
+    async with opened(root, request, profile=profile) as (_, exclude, held):
+        corpus = held.corpus
         check_principal(corpus, workspace_sources)
-        result = await context.search(corpus, rag, query, "mix", k, exclude=exclude)
+        result = await context.search(corpus, held.rag, query, "mix", k, exclude=exclude)
         if result["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
         return safe_results(result, corpus, workspace_sources=workspace_sources)
@@ -667,9 +693,10 @@ async def answer(root, request, *, profile=None, workspace_sources=False):
         raise ModelSettingsFailure("answer_model_unset")
     question = request.get("query")
     context.check_search(question, "mix", 1)
-    async with opened(root, request, profile=profile) as (models, exclude, corpus, rag):
+    async with opened(root, request, profile=profile) as (models, exclude, held):
+        corpus = held.corpus
         check_principal(corpus, workspace_sources)
-        packed = await context.pack_context(corpus, rag, question, exclude=exclude)
+        packed = await context.pack_context(corpus, held.rag, question, exclude=exclude)
         if packed["retrieval"]["status"] != "ready":
             raise RuntimeError("Retrieval failed")
         found, number_by_chunk_id = numbered_results(packed, corpus, workspace_sources=workspace_sources)
@@ -683,10 +710,11 @@ async def projects(root, request, *, profile=None, workspace_sources=False):
             and all(isinstance(name, str) and len(name) <= MAX_NAME_CHARACTERS for name in names) for names in joined)):
         raise context.InvalidQuery(f"joined must be a list of at most {MAX_JOINED} lists of at most {MAX_JOINED_NAMES} "
                                    f"Project names of at most {MAX_NAME_CHARACTERS} characters")
-    async with opened(root, request, profile=profile) as (models, exclude, corpus, rag):
-        check_principal(corpus, workspace_sources)
-        return await project_claims.projects(corpus, rag, models.config, private_textbooks.read(root / CLAIMS, NO_CLAIMS),
-                                             exclude, joined, lambda row: source_is_approved(row, workspace_sources))
+    async with opened(root, request, profile=profile) as (models, exclude, held):
+        check_principal(held.corpus, workspace_sources)
+        approved = held.approved(workspace_sources)
+        return project_claims.projects(held.corpus, models.config, held.claims, await held.evidence(), exclude, joined,
+                                       lambda row: row["source_id"] in approved)
 
 
 def parse_args():
