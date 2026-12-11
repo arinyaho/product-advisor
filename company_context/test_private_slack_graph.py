@@ -1534,6 +1534,25 @@ def test_a_rebuild_from_scratch_reuses_every_extraction_of_the_graph(tmp_path, f
     assert (tmp_path / "extraction-responses.json").stat().st_mode & 0o777 == 0o600
 
 
+def response_cache(root):
+    return next((root / "index").rglob("kv_store_llm_response_cache.json"))
+
+
+def test_a_generation_stores_no_prompt_in_its_response_cache_and_drops_those_an_earlier_one_kept(tmp_path, profile):
+    MarkerModels.prompts = []
+    first = generation(tmp_path, "generation-1", [marker_record(1, "FIRSTMARK")], profile)
+    rows = json.loads(response_cache(first).read_text())
+    assert rows and all("original_prompt" not in row for row in rows.values())
+    # A generation built before the engine dropped prompts holds one in every row.
+    response_cache(first).write_text(json.dumps({key: {**row, "original_prompt": "Vendor update FIRSTMARK"}
+                                                 for key, row in rows.items()}))
+    second = generation(tmp_path, "generation-2", [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")], profile,
+                        previous=first)
+    later = json.loads(response_cache(second).read_text())
+    assert rows.keys() < later.keys()
+    assert all("original_prompt" not in row for row in later.values())
+
+
 def test_a_capture_that_only_restamps_collected_at_reuses_every_extraction(tmp_path, profile):
     MarkerModels.prompts = []
     records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]

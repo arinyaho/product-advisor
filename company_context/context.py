@@ -26,7 +26,8 @@ from uuid import uuid4
 import httpx
 from lightrag import LightRAG, QueryParam, operate, lightrag as lightrag_module, pipeline as lightrag_pipeline
 from lightrag.constants import DEFAULT_MAX_ENTITY_TOKENS, DEFAULT_MAX_RELATION_TOKENS, DEFAULT_MAX_TOTAL_TOKENS
-from lightrag.kg.shared_storage import commit_manual_retry_request, get_namespace_data, get_namespace_lock, get_pipeline_ingress
+from lightrag.kg.shared_storage import (commit_manual_retry_request, get_namespace_data, get_namespace_lock, get_pipeline_ingress,
+                                        set_all_update_flags)
 from lightrag.prompt import PROMPTS
 from lightrag.query_validation import meets_min_rag_query_weight
 from lightrag.utils import EmbeddingFunc, TruncatedResponse, make_relation_chunk_key, sanitize_text_for_encoding
@@ -1092,6 +1093,24 @@ def seed_responses(stores, cache, sources):
     return seeded.keys()
 
 
+async def drop_prompts(cache):
+    """LightRAG keeps the prompt of every response it caches for audit only, since lookups use the hashed key. The prompts
+    are most of the cache a batch reads and writes whole, so a generation stores none: rows an earlier generation stored
+    lose theirs when this one is written."""
+    upsert = cache.upsert
+
+    async def without_prompts(rows):
+        await upsert({key: {field: value for field, value in row.items() if field != "original_prompt"}
+                      for key, row in rows.items()})
+
+    cache.upsert = without_prompts
+    stored = [row for row in cache._data.values() if "original_prompt" in row]
+    for row in stored:
+        del row["original_prompt"]
+    if stored:
+        await set_all_update_flags(cache.namespace, workspace=cache.workspace)
+
+
 def save_responses(store, directory, requested_snapshot):
     """Refill sources kept from the previous generation as well: a batch stores its rows before it is published, so the
     stored rows of a kept source may belong to text no published generation holds."""
@@ -1105,8 +1124,7 @@ def save_responses(store, directory, requested_snapshot):
         fcntl.flock(lock, fcntl.LOCK_EX)
         rows = {source: row for source, row in read_store(store).items() if source in requested}
         for source, document in corpus.document_ids.items():
-            rows[source] = {key: {field: value for field, value in cache[key].items() if field != "original_prompt"}
-                            for native in corpus.native_document_chunks[document]
+            rows[source] = {key: cache[key] for native in corpus.native_document_chunks[document]
                             for key in chunks[native].get("llm_cache_list", []) if key in cache}
         partial = store.with_name(store.name + ".partial")
         with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
@@ -1250,6 +1268,7 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
         rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism,
                      extraction_profile=corpus.extraction_profile, **options)
         await rag.initialize_storages()
+        await drop_prompts(rag.llm_response_cache)
     try:
         if old:
             with stage("previous_generation"):
