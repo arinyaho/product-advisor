@@ -8,11 +8,9 @@ from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
-from lightrag.kg.networkx_impl import NetworkXStorage
 from starlette.testclient import TestClient
 
-from company_context import context
-from company_context.context import Corpus, LightRAG, build, close_engine, digest, engine, open_index, search
+from company_context.context import CallRefused, Corpus, build, close_engine, digest, engine, open_index, search
 from company_context.server import create_app
 from company_context.test_context import corpus, record
 
@@ -252,28 +250,7 @@ def resumed(value):
     return {**value.snapshot, "collection": {**value.snapshot.get("collection", {}), "resumed_from": value.version}}
 
 
-def test_a_build_stopped_while_it_writes_its_stores_cannot_be_resumed(tmp_path, monkeypatch):
-    class Stopped(BaseException):
-        pass
-
-    async def stop(*_):
-        raise Stopped
-
-    async def run():
-        models = SyntheticModels()
-        expected = corpus([record("first", text="First document."), record("second", text="Second document.")])
-        checkpoint = tmp_path / "checkpoint"
-        with monkeypatch.context() as patched:
-            patched.setattr(NetworkXStorage, "index_done_callback", stop)
-            with pytest.raises(Stopped):
-                await build(expected.snapshot, checkpoint, models, parallelism=2)
-        with pytest.raises(ValueError, match="stopped while it wrote its stores"):
-            await build(resumed(expected), tmp_path / "candidate", models, parallelism=2, resume=checkpoint)
-
-    asyncio.run(run())
-
-
-def test_a_build_killed_mid_batch_resumes_from_its_last_store_write(tmp_path, monkeypatch):
+def test_a_build_killed_after_a_document_is_processed_resumes_with_that_document(tmp_path):
     """A killed process runs no cleanup, so the checkpoint is what was on disk at that moment: a copy taken then."""
     checkpoint, killed = tmp_path / "checkpoint", tmp_path / "killed"
     expected = corpus([record("completed", text="Preserve this completed document."), record("retry", text="Retry this unique document.")])
@@ -291,7 +268,7 @@ def test_a_build_killed_mid_batch_resumes_from_its_last_store_write(tmp_path, mo
                     for _ in range(200):
                         status = workspace / "kv_store_doc_status.json"
                         rows = json.loads(status.read_text()) if status.is_file() else {}
-                        if rows.get(expected.document_ids["completed"], {}).get("status") == "processed" and not (checkpoint / "flushing").exists():
+                        if rows.get(expected.document_ids["completed"], {}).get("status") == "processed":
                             break
                         await asyncio.sleep(.05)
                     shutil.copytree(checkpoint, killed)
@@ -301,7 +278,6 @@ def test_a_build_killed_mid_batch_resumes_from_its_last_store_write(tmp_path, mo
 
     async def run():
         models = KilledModels()
-        monkeypatch.setattr(context, "CHECKPOINT_SECONDS", 0, raising=False)
         await build(expected.snapshot, checkpoint, models, parallelism=2)
         shutil.rmtree(checkpoint)
         killed.rename(checkpoint)
@@ -319,29 +295,35 @@ def test_a_build_killed_mid_batch_resumes_from_its_last_store_write(tmp_path, mo
     asyncio.run(run())
 
 
-def test_a_resumed_build_keeps_the_vectors_of_documents_finished_before_a_batch_aborted(tmp_path, monkeypatch):
-    expected = corpus([record("completed", text="Preserve this completed document."), record("retry", text="Retry this unique document.")])
-    process = LightRAG.process_single_document
+def test_a_parallel_build_whose_model_call_failed_resumes_to_every_document(tmp_path):
+    class FailingModels(SyntheticModels):
+        """Refuse every call after a failure, as the configured models do until an operator reviews it."""
+        interrupted = True
 
-    async def abort_retry(self, *, doc_id, **kwargs):
-        if doc_id == expected.document_ids["retry"]:
-            while ((await self.doc_status.get_by_id(expected.document_ids["completed"])) or {}).get("status") != "processed":
-                await asyncio.sleep(.01)
-            raise RuntimeError("Synthetic internal failure")
-        return await process(self, doc_id=doc_id, **kwargs)
+        async def embed(self, texts):
+            if self.failed:
+                raise CallRefused("A previous request failed")
+            return await super().embed(texts)
+
+        async def extract(self, prompt, *args, **kwargs):
+            if "Retry this unique document" in prompt and self.interrupted:
+                await asyncio.sleep(1)  # the other document finishes first
+                self.failed = True
+                raise RuntimeError("Synthetic rate limit")
+            return await super().extract(prompt, *args, **kwargs)
 
     async def run():
-        models = SyntheticModels()
+        models = FailingModels()
+        expected = corpus([record("completed", text="Preserve this completed document."), record("retry", text="Retry this unique document.")])
         checkpoint, candidate = tmp_path / "checkpoint", tmp_path / "candidate"
-        with monkeypatch.context() as patched:
-            patched.setattr(LightRAG, "process_single_document", abort_retry)
-            with pytest.raises(ValueError, match="Indexed source identities"):
-                await build(expected.snapshot, checkpoint, models, parallelism=2)
+        with pytest.raises(ValueError, match="Model processing failed"):
+            await build(expected.snapshot, checkpoint, models, parallelism=2)
+        models.interrupted = models.failed = False
         await build(resumed(expected), candidate, models, parallelism=2, resume=checkpoint)
         reopened, rag = await open_index(candidate, models)
         try:
-            chunks = list(reopened.native_chunks)
-            assert len(chunks) == 2 and None not in await rag.chunks_vdb.get_by_ids(chunks)
+            result = await search(reopened, rag, "Pilot evaluation", "mix", 20)
+            assert {row["source_id"] for row in result["results"]} == {"completed", "retry"}
         finally:
             await close_engine(rag)
 

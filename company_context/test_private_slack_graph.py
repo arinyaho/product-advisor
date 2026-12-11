@@ -1317,13 +1317,21 @@ def test_a_batch_writes_its_stores_as_often_however_many_records_it_holds(tmp_pa
     assert flushes("one", ["FIRSTMARK"]) == flushes("five", ["FIRSTMARK", "SECONDMARK", "THIRDMARK", "FOURTHMARK", "FIFTHMARK"])
 
 
-def test_a_failed_batch_reply_carries_the_stages_the_batch_ran(tmp_path, profile):
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_batch_whose_model_call_failed_replies_with_that_failure_and_the_stages_it_ran(tmp_path, parallelism, profile):
     class Failing(MarkerModels):
-        failure_code = "local_model_timeout"
+        """Refuse every call after a failure, as ConfiguredModels does."""
+        failed = False
+
+        async def embed(self, texts):
+            if self.failed:
+                raise context.CallRefused("A previous request failed")
+            return await super().embed(texts)
 
         async def extract(self, prompt, *args, **kwargs):
             if "SECONDMARK" in prompt:
-                self.failed = True
+                await asyncio.sleep(.5)  # the other record finishes first
+                self.failed, self.failure_code = True, "local_model_timeout"
                 raise RuntimeError("synthetic failure")
             return await super().extract(prompt, *args, **kwargs)
 
@@ -1332,11 +1340,12 @@ def test_a_failed_batch_reply_carries_the_stages_the_batch_ran(tmp_path, profile
     records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
     with patch.object(graph, "ConfiguredModels", Failing), pytest.raises(graph.BuildFailure) as raised:
         asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "records": records,
-                                             "read_claims": False}, parallelism=2, profile=profile))
+                                             "read_claims": False}, parallelism=parallelism, profile=profile))
     reply = raised.value.result
-    assert reply["error"] == "local_model_timeout" and reply["total_count"] == 2
-    assert {"total", "plan", "open_storages", "indexing", "extraction", "storage_flush"} <= reply["stages"].keys()
-    assert "open_index" not in reply["stages"]
+    assert {key: value for key, value in reply.items() if key != "stages"} == {
+        "error": "local_model_timeout", "processed_count": 1, "total_count": 2}
+    assert {"total", "plan", "open_storages", "indexing", "extraction"} <= reply["stages"].keys()
+    assert not {"storage_flush", "open_index"} & reply["stages"].keys() and not (root / "index").exists()
 
 
 def test_an_embedding_the_backup_answers_counts_as_a_backup_call_under_the_stage_that_made_it(tmp_path, tmp_path_factory):

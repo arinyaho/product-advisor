@@ -538,9 +538,10 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         if plan is not None:
             with context.stage("plan"):
                 source, previous = plan(models)
+        # A failed build removes its index below, and an index that exists is never built again, so its writes may wait.
         await context.build(source, index, models, previous=previous, parallelism=parallelism,
                             response_stores=[root.parent / RESPONSE_STORE] + ([seed_store] if seed_store else []),
-                            requested_snapshot=request)
+                            requested_snapshot=request, write_once=True)
         # Stored before the claim stage, so a batch stopped while it reads claims keeps its extraction.
         try:
             with context.stage("save_responses"):

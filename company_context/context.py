@@ -50,8 +50,6 @@ CHAT_REFUSALS = {"content_filter", "refusal", "safety"}
 CHAT_TIMEOUTS = {"ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout"}
 CHUNK_CHARACTERS = 1600
 PROGRESS_SECONDS = 3
-FLUSHING = "flushing"
-CHECKPOINT_SECONDS = 300
 MAX_SNAPSHOT_RECORDS = 100_000
 MAX_SNAPSHOT_CHARACTERS = 300_000_000
 JIRA_TENANT = re.compile(r"[a-z0-9-]+\.atlassian\.net")
@@ -989,8 +987,6 @@ def validate_checkpoint(corpus, models, checkpoint, parallelism):
     config_path = checkpoint / "checkpoint-config.json"
     if not config_path.is_file() or digest(json.loads(config_path.read_text())) != digest(index_config(models, corpus)):
         raise ValueError("The checkpoint index configuration is missing or differs from the reviewed configuration")
-    if (checkpoint / FLUSHING).exists():
-        raise ValueError("The checkpoint stopped while it wrote its stores")
     index = (checkpoint / "index").resolve()
     workspace = index / ("company-" + digest(str(index))[:20])
     statuses = json.loads((workspace / "kv_store_doc_status.json").read_text())
@@ -1112,52 +1108,37 @@ def save_responses(store, directory, requested_snapshot):
 
 
 @asynccontextmanager
-async def one_flush(rag, directory):
-    """Hold LightRAG's store writes while documents are indexed; write every store when CHECKPOINT_SECONDS have passed
-    since the last write and once at the end.
+async def written_once(rag):
+    """Hold LightRAG's store writes while documents are indexed and write every store once when indexing succeeds.
 
     LightRAG writes every changed store after each document and the JSON stores rewrite themselves whole, so a batch's
-    writes would grow with its documents times the size of the graph. Held writes stay in memory, and a vector store
-    embeds what it holds when it is written. A process killed while it indexes loses what it did since the last write.
-    A batch that aborts makes LightRAG drop the vectors it holds, which would now include those of documents it already
-    finished, so that drop is held too and the next write stores them. The stores are written concurrently, so FLUSHING
-    marks a write: a build stopped during one leaves a checkpoint that recovery refuses."""
+    writes would grow with its documents times the size of its graph. Held writes stay in memory, so the stores on disk
+    are no checkpoint: only a build whose caller removes a failed or stopped candidate and never resumes it may hold
+    them. Indexing that fails or is cancelled writes nothing, and drops what the vector stores hold so that closing the
+    engine does not embed it."""
     storages = rag._index_storages()
-    written = time.monotonic()
 
     async def held(*_, **__):
         pass
 
-    def hold():
-        for storage in storages:
-            storage.index_done_callback = held
-
-    async def write():
-        nonlocal written
-        written = float("inf")  # no other write starts while this one runs
+    def release():
         for storage in storages:
             del storage.index_done_callback
-        marker = directory / FLUSHING
-        marker.touch(mode=0o600)
-        await LightRAG._flush_storages(rag, storages)
-        marker.unlink()
-        written = time.monotonic()
+        del rag._flush_storages
 
-    async def checkpoint(_):
-        if time.monotonic() - written >= CHECKPOINT_SECONDS:
-            try:
-                await write()
-            finally:
-                hold()
-
-    rag._flush_storages = checkpoint
-    rag._discard_pending_index_ops = held
-    hold()
+    for storage in storages:
+        storage.index_done_callback = held
+    rag._flush_storages = held
     try:
         yield
-    finally:
-        del rag._flush_storages, rag._discard_pending_index_ops
-        await write()
+    except BaseException:
+        release()
+        for storage in storages:
+            await storage.drop_pending_index_ops()
+        raise
+    release()
+    with stage("indexing"):
+        await LightRAG._flush_storages(rag, storages)
 
 
 async def reporting(work, report):
@@ -1174,7 +1155,9 @@ async def reporting(work, report):
 
 
 async def build(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, response_stores=None,
-                requested_snapshot=None):
+                requested_snapshot=None, write_once=False):
+    """`write_once` holds the store writes of indexing until it succeeds (see written_once); the caller must remove the
+    candidate when the build fails or stops and never resume it."""
     if (not response_stores) != (requested_snapshot is None):
         raise ValueError("A response store and the requested snapshot go together")
     corpus = Corpus(snapshot)
@@ -1282,12 +1265,12 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
                             "total_sources": len(corpus.records), "model_calls": models.calls}
                 (directory / "progress.json").write_text(json.dumps(progress))
 
-            with stage("indexing"):
-                async with one_flush(rag, directory):
+            async with written_once(rag) if write_once else nullcontext():
+                with stage("indexing"):
                     await reporting(rag.apipeline_process_enqueue_documents(), report)
-            await report()
-            if getattr(models, "failed", False) or getattr(models, "saw_access_denial", False):
-                raise ValueError("Model processing failed; this candidate cannot be published")
+                await report()
+                if getattr(models, "failed", False) or getattr(models, "saw_access_denial", False):
+                    raise ValueError("Model processing failed; this candidate cannot be published")
         else:
             # completed_sources counts whole sources; model_calls also moves while one source is inserted.
             progress = {"completed_sources": len(corpus.records) - len(pending), "total_sources": len(corpus.records)}
@@ -1296,7 +1279,7 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
                 progress["model_calls"] = models.calls
                 (directory / "progress.json").write_text(json.dumps(progress))
 
-            async with one_flush(rag, directory):
+            async with written_once(rag) if write_once else nullcontext():
                 for position, source_id in enumerate(pending, len(corpus.records) - len(pending) + 1):
                     chunks = [corpus.render(corpus.chunks[key]) for key in corpus.source_chunks[source_id]]
                     with stage("indexing"):
