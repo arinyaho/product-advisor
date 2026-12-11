@@ -41,9 +41,9 @@ from company_context import keywords, ontology
 ENGINE_VERSION = "1.5.7"
 MODEL_TIMEOUT_SECONDS = 180
 INDEX_EMBEDDING_BACKOFF = (30, 60, 120, 240)
-# Texts per embedding call. LightRAG cuts each text to 8192 tokens (max_token_size below), so a call holds at most 262,144
-# tokens, under the 300,000 per request that OpenAI-compatible embedding APIs commonly allow; OpenRouter documents no limit
-# of its own beyond each model's per-text context. LightRAG 1.5.7 sends 10.
+# Texts per embedding call; LightRAG 1.5.7 sends 10. A chunk holds at most CHUNK_CHARACTERS characters and LightRAG cuts an
+# entity's or relation's content to 8192 of its own tokens, so a call stays small unless many long descriptions meet in it.
+# OpenRouter documents no per-request limit beyond each model's per-text context, and none was measured.
 EMBEDDING_TEXTS_PER_CALL = 32
 CHAT_FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call", "error", "refusal"}
 CHAT_NATIVE_STOPS = (None, "stop", "end_turn", "stop_sequence")
