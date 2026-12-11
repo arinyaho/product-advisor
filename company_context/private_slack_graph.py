@@ -777,7 +777,8 @@ async def serve_builds(folder, settings_root, parallelism, workspace_sources, re
                 if not isinstance(value, str) or Path(value).parent != folder or Path(value).name == "..":
                     raise ValueError("root must name a folder in the build folder")
                 root = private_root(Path(value))
-                if kept.rag and request.get("previous") != str(last):
+                previous = request.get("previous")
+                if kept.rag and not (isinstance(previous, str) and Path(previous) == last):
                     raise ValueError("previous must be the generation this process completed last")
                 profile = configured_profile(settings_root) if settings_root is not None else None
                 reply(await build_batch(root, request, profile=profile, parallelism=parallelism,

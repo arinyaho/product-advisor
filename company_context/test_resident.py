@@ -446,11 +446,13 @@ def test_a_build_process_writes_each_batch_s_generation_as_today_s_batches_do(mo
         published[root], previous = files(root), root
     assert builder.close() == 0
     assert all(files(path) == digests for path, digests in published.items())
-    # Above parallelism 1 the order the build merged in can order results that score alike.
-    for number in range(1, len(BATCHES) + 1 if parallelism == 1 else 1):
-        for request in READS[:2]:
-            assert one_shot(SimpleNamespace(root=built / f"generation-{number}", settings=models, parallelism=parallelism), request) \
-                == one_shot(SimpleNamespace(root=expected / f"generation-{number}", settings=models, parallelism=parallelism), request)
+    # Above parallelism 1 the order a build merges in can reorder results that score alike, so only the stores compare.
+    if parallelism == 1:
+        def read(root, request):
+            return one_shot(SimpleNamespace(root=root, settings=models, parallelism=1), request)
+
+        for name in published:
+            assert all(read(name, request) == read(expected / name.name, request) for request in READS[:2])
 
 
 def test_a_build_process_refuses_a_request_before_it_changes_the_engine_as_today_and_goes_on(models, tmp_path):
@@ -461,9 +463,9 @@ def test_a_build_process_refuses_a_request_before_it_changes_the_engine_as_today
     builder = Builder(models, 1, built)
     assert "error" not in builder.ask(built / "generation-1", batch_request(1, BATCHES[0], None))
     second = batch_request(2, BATCHES[1], built / "generation-1")
-    changed_profile = {**batch_request(2, BATCHES[1], expected / "generation-1"), "profile_id": "x" * 64}
+    other_profile = {**batch_request(2, BATCHES[1], expected / "generation-1"), "profile_id": "x" * 64}
     assert builder.ask(built / "generation-2", {**second, "profile_id": "x" * 64}) \
-        == one_shot_batch(models, 1, expected / "generation-2", changed_profile) == {"error": "graph_model_profile_changed"}
+        == one_shot_batch(models, 1, expected / "generation-2", other_profile) == {"error": "graph_model_profile_changed"}
     for root, request in ((built / "generation-2", "{"), (built / "generation-2", ["records"]),
                           (tmp_path / "generation-2", second), (built / "..", second),
                           (built / "generation-2", batch_request(2, BATCHES[1], None)),
