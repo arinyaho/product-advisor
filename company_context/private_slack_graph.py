@@ -510,6 +510,9 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             summary = await build_generation(root, request["revision"], source, profile=profile, parallelism=parallelism,
                                              plan=choose, claim=claim if read_claims else skip,
                                              seed_store=seed_store)
+    except BuildFailure as failure:
+        failure.result["stages"] = clock.report()
+        raise
     finally:
         progress.unlink(missing_ok=True)
     return {**summary, "indexed": [row["source_id"] for row in plan["indexed"]],
@@ -537,7 +540,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
                 source, previous = plan(models)
         await context.build(source, index, models, previous=previous, parallelism=parallelism,
                             response_stores=[root.parent / RESPONSE_STORE] + ([seed_store] if seed_store else []),
-                            requested_snapshot=request)
+                            requested_snapshot=request, write_once=True)
         # Stored before the claim stage, so a batch stopped while it reads claims keeps its extraction.
         try:
             with context.stage("save_responses"):

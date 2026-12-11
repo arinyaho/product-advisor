@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import shutil
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -9,7 +10,7 @@ import numpy as np
 import pytest
 from starlette.testclient import TestClient
 
-from company_context.context import Corpus, build, close_engine, digest, engine, open_index, search
+from company_context.context import CallRefused, Corpus, build, close_engine, digest, engine, open_index, search
 from company_context.server import create_app
 from company_context.test_context import corpus, record
 
@@ -239,6 +240,88 @@ def test_parallel_build_extends_legacy_index_and_overlaps_extraction(tmp_path):
                 result = await search(reopened, rag, "Pilot evaluation", mode, 20)
                 assert result["retrieval"]["actual_mode"] == mode
                 assert {row["source_id"] for row in result["results"]} == set(expected.records)
+        finally:
+            await close_engine(rag)
+
+    asyncio.run(run())
+
+
+def resumed(value):
+    return {**value.snapshot, "collection": {**value.snapshot.get("collection", {}), "resumed_from": value.version}}
+
+
+def test_a_build_killed_after_a_document_is_processed_resumes_with_that_document(tmp_path):
+    checkpoint, killed = tmp_path / "checkpoint", tmp_path / "killed"
+    expected = corpus([record("completed", text="Preserve this completed document."), record("retry", text="Retry this unique document.")])
+    workspace = checkpoint / "index" / ("company-" + digest(str((checkpoint / "index").resolve()))[:20])
+
+    class KilledModels(SyntheticModels):
+        def __init__(self):
+            super().__init__()
+            self.extracted = set()
+
+        async def extract(self, prompt, *args, **kwargs):
+            if "Retry this unique document" in prompt:
+                self.extracted.add("retry")
+                if not killed.exists():
+                    for _ in range(200):
+                        status = workspace / "kv_store_doc_status.json"
+                        rows = json.loads(status.read_text()) if status.is_file() else {}
+                        if rows.get(expected.document_ids["completed"], {}).get("status") == "processed":
+                            break
+                        await asyncio.sleep(.05)
+                    shutil.copytree(checkpoint, killed)
+            if "Preserve this completed document" in prompt:
+                self.extracted.add("completed")
+            return await super().extract(prompt, *args, **kwargs)
+
+    async def run():
+        models = KilledModels()
+        await build(expected.snapshot, checkpoint, models, parallelism=2)
+        shutil.rmtree(checkpoint)
+        killed.rename(checkpoint)
+        models.extracted.clear()
+        candidate = tmp_path / "candidate"
+        await build(resumed(expected), candidate, models, parallelism=2, resume=checkpoint)
+        assert models.extracted == {"retry"}
+        reopened, rag = await open_index(candidate, models)
+        try:
+            result = await search(reopened, rag, "Pilot evaluation", "mix", 20)
+            assert {row["source_id"] for row in result["results"]} == {"completed", "retry"}
+        finally:
+            await close_engine(rag)
+
+    asyncio.run(run())
+
+
+def test_a_parallel_build_whose_model_call_failed_resumes_to_every_document(tmp_path):
+    class FailingModels(SyntheticModels):
+        interrupted = True
+
+        async def embed(self, texts):
+            if self.failed:
+                raise CallRefused("A previous request failed")
+            return await super().embed(texts)
+
+        async def extract(self, prompt, *args, **kwargs):
+            if "Retry this unique document" in prompt and self.interrupted:
+                await asyncio.sleep(1)
+                self.failed = True
+                raise RuntimeError("Synthetic rate limit")
+            return await super().extract(prompt, *args, **kwargs)
+
+    async def run():
+        models = FailingModels()
+        expected = corpus([record("completed", text="Preserve this completed document."), record("retry", text="Retry this unique document.")])
+        checkpoint, candidate = tmp_path / "checkpoint", tmp_path / "candidate"
+        with pytest.raises(ValueError, match="Model processing failed"):
+            await build(expected.snapshot, checkpoint, models, parallelism=2)
+        models.interrupted = models.failed = False
+        await build(resumed(expected), candidate, models, parallelism=2, resume=checkpoint)
+        reopened, rag = await open_index(candidate, models)
+        try:
+            result = await search(reopened, rag, "Pilot evaluation", "mix", 20)
+            assert {row["source_id"] for row in result["results"]} == {"completed", "retry"}
         finally:
             await close_engine(rag)
 

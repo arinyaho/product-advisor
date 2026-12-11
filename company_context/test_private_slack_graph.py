@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import contextmanager
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -1301,6 +1302,78 @@ def test_build_batch_reply_times_each_stage_and_counts_the_model_calls_the_endpo
     assert {"seed_responses", "open_storages", "indexing", "extraction", "merge",
             "storage_flush", "close_engine", "save_responses", "open_index"} <= stages.keys()
     assert all(row["wall_seconds"] <= stages["total"]["wall_seconds"] for row in stages.values())
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_batch_writes_its_stores_as_often_however_many_records_it_holds(tmp_path, parallelism, profile):
+    def flushes(name, markers):
+        root = tmp_path / name
+        root.mkdir(mode=0o700)
+        records = [marker_record(number, marker) for number, marker in enumerate(markers, 1)]
+        with patch.object(graph, "ConfiguredModels", MarkerModels):
+            stages = asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "records": records,
+                                                          "read_claims": False}, parallelism=parallelism, profile=profile))["stages"]
+        return stages["storage_flush"]["count"]
+
+    assert flushes("one", ["FIRSTMARK"]) == flushes("five", ["FIRSTMARK", "SECONDMARK", "THIRDMARK", "FOURTHMARK", "FIFTHMARK"])
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_batch_whose_model_call_failed_replies_with_that_failure_and_the_stages_it_ran(tmp_path, parallelism, profile):
+    class Failing(MarkerModels):
+        failed = False
+
+        async def embed(self, texts):
+            if self.failed:
+                raise context.CallRefused("A previous request failed")
+            return await super().embed(texts)
+
+        async def extract(self, prompt, *args, **kwargs):
+            if "SECONDMARK" in prompt:
+                await asyncio.sleep(.5)
+                self.failed, self.failure_code = True, "local_model_timeout"
+                raise RuntimeError("synthetic failure")
+            return await super().extract(prompt, *args, **kwargs)
+
+    root = tmp_path / "generation-1"
+    root.mkdir(mode=0o700)
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
+    with patch.object(graph, "ConfiguredModels", Failing), pytest.raises(graph.BuildFailure) as raised:
+        asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "records": records,
+                                             "read_claims": False}, parallelism=parallelism, profile=profile))
+    reply = raised.value.result
+    assert {key: value for key, value in reply.items() if key != "stages"} == {
+        "error": "local_model_timeout", "processed_count": 1, "total_count": 2}
+    assert {"total", "plan", "open_storages", "indexing", "extraction"} <= reply["stages"].keys()
+    assert not {"storage_flush", "open_index"} & reply["stages"].keys() and not (root / "index").exists()
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_batch_whose_embedding_failed_replies_with_that_failure_and_closes_without_embedding_again(tmp_path, parallelism,
+                                                                                                    profile):
+    class Failing(MarkerModels):
+        failed = False
+
+        async def embed(self, texts):
+            if self.failed:
+                raise context.CallRefused("A previous request failed")
+            self.failed, self.failure_code = True, "local_model_timeout"
+            raise RuntimeError("synthetic embedding failure")
+
+    root = tmp_path / "generation-1"
+    root.mkdir(mode=0o700)
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
+    log = StringIO()
+    handler = logging.StreamHandler(log)
+    logging.getLogger("lightrag").addHandler(handler)
+    try:
+        with patch.object(graph, "ConfiguredModels", Failing), pytest.raises(graph.BuildFailure) as raised:
+            asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "records": records,
+                                                 "read_claims": False}, parallelism=parallelism, profile=profile))
+    finally:
+        logging.getLogger("lightrag").removeHandler(handler)
+    assert raised.value.result["error"] == "local_model_timeout" and not (root / "index").exists()
+    assert "Failed to finalize" not in log.getvalue()
 
 
 def test_an_embedding_the_backup_answers_counts_as_a_backup_call_under_the_stage_that_made_it(tmp_path, tmp_path_factory):
