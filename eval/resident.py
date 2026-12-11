@@ -8,8 +8,7 @@ reports each batch's stages and, for the build process, its memory after the bat
     PYTHONPATH=. python eval/resident.py builds --records 600 --out DIR
 
 The first form builds a synthetic generation of `--records` records under DIR with stage_timing's records and fake model
-server, at parallelism 16 (about 13 minutes for 800 records, 53 for 3,200), and writes synthetic claims, three for each
-Project a source names; the second measures a generation built that way. stage_timing's fake model server answers every
+server, at parallelism 16 (about 13 minutes for 800 records, 53 for 3,200), and writes synthetic claims; the second measures a generation built that way. stage_timing's fake model server answers every
 model call, on the port the settings name. `builds` sends all `--records` in each request, as Bizmap does, so each batch
 indexes the next records the engine plans for it, and deletes a generation once the next one is published.
 """
@@ -125,8 +124,7 @@ def reads(root, settings, repeat):
 
 
 def build_batches(folder, settings, records, parallelism, kept):
-    """Build `records` batch by batch, each on the generation before it, through one build process if `kept`, else one
-    build-batch command each, and return a row for each batch."""
+    """Build `records` batch by batch through one build process if `kept`, else one build-batch command per batch."""
     folder.mkdir(mode=0o700, parents=True)
     command = [sys.executable, str(ENGINE), "--model-settings-root", str(settings), "--parallelism", str(parallelism)]
     process = previous = None
@@ -161,7 +159,6 @@ def build_batches(folder, settings, records, parallelism, kept):
                 row.update(memory(process.pid))
             rows.append(row)
             print(json.dumps({"kept": kept, **row}), file=sys.stderr)
-            # Bizmap deletes a generation once the next is published.
             if previous:
                 shutil.rmtree(previous)
             previous = root

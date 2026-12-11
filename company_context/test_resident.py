@@ -232,7 +232,6 @@ async def write_claims(root, profile):
 
 @pytest.fixture(scope="module", params=(1, 4))
 def published(request, models, tmp_path_factory):
-    """A published generation of six records, built at the parallelism the test runs with."""
     root = tmp_path_factory.mktemp("graph") / "generation-1"
     root.mkdir(mode=0o700)
     profile = graph.configured_profile(str(models), graph.ANSWER_ROLES)
@@ -249,14 +248,12 @@ def command(published, name):
 
 
 def one_shot(published, request):
-    """Today's reply: one engine process for the one request, its stdout line as it printed it."""
+    """The reply line of the one-shot command for `request`."""
     name, request = request["command"], {key: value for key, value in request.items() if key != "command"}
     return subprocess.run(command(published, name), input=json.dumps(request), capture_output=True, text=True, cwd=ROOT).stdout
 
 
 class Reader:
-    """One long-lived read process."""
-
     def __init__(self, published):
         self.process = subprocess.Popen(command(published, "serve"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, text=True, cwd=ROOT)
@@ -346,8 +343,6 @@ def build_command(settings, parallelism, root, name):
 
 
 class Builder:
-    """One long-lived build process over the generations in `folder`."""
-
     def __init__(self, settings, parallelism, folder):
         self.process = subprocess.Popen(build_command(settings, parallelism, folder, "build-serve"), stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, cwd=ROOT)
@@ -447,9 +442,7 @@ def test_a_build_process_writes_each_batch_s_generation_as_today_s_batches_do(mo
         reply = builder.ask(root, batch_request(number, records, previous))
         assert all(files(path) == digests for path, digests in published.items())
         stages, today_stages = reply.pop("stages"), today[number - 1].pop("stages")
-        # A batch writes its stores once, also when it withdraws records.
         assert stages["storage_flush"]["count"] == today_stages["storage_flush"]["count"] == 1
-        # From the second batch on the stores are open already, and only pointed at the new generation.
         assert number == 1 or stages["open_storages"]["wall_seconds"] < today_stages["open_storages"]["wall_seconds"]
         reply["responses"] = without_times(json.loads((built / graph.RESPONSE_STORE).read_text()))
         assert reply == today[number - 1]
@@ -503,7 +496,6 @@ def other_index_configuration(built):
                                               (other_generation, "previous_not_last_completed"),
                                               (other_index_configuration, "previous_not_reusable")])
 def test_a_build_process_refuses_a_batch_only_a_new_process_can_build_and_exits(models, tmp_path, previous, reason):
-    """A new process builds the batch from the generation it names, so the caller's one rule is to start one."""
     built = tmp_path / "kept"
     built.mkdir(mode=0o700)
     builder = Builder(models, 1, built)
@@ -537,7 +529,7 @@ def test_a_batch_that_fails_after_it_changed_the_engine_replies_as_today_and_end
 
 
 def test_a_build_whose_process_was_killed_in_a_batch_resumes_from_its_last_published_generation(models, parallelism, tmp_path):
-    """The killed batch is built again by today's one-shot command, and the last by a new build process."""
+    """The killed batch is built again by build-batch, and the last by a new build process."""
     uninterrupted, built = tmp_path / "uninterrupted", tmp_path / "kept"
     for folder in (uninterrupted, built):
         folder.mkdir(mode=0o700)

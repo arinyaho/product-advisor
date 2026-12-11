@@ -165,7 +165,7 @@ class ModelSettingsFailure(ValueError):
 
 
 class BuildProcessRestart(Exception):
-    """A batch that only a new build process can build, from the generation the request names; `reason` says why."""
+    """A batch that only a new build process can build."""
     def __init__(self, reason):
         super().__init__(reason)
         self.reason = reason
@@ -569,7 +569,6 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         if plan is not None:
             with context.stage("plan"):
                 source, previous = plan(models)
-        # A kept engine's model calls go to the batch's own model-call object, as a new engine's do.
         with context.calling(models):
             async with context.building(source, index, models, previous=previous, parallelism=parallelism,
                                         response_stores=[root.parent / RESPONSE_STORE] + ([seed_store] if seed_store else []),
@@ -643,7 +642,7 @@ def safe_results(result, corpus, *, workspace_sources=False):
 
 
 class Generation:
-    """A published generation open for reads, with what reads derive from it alone: it never changes once published."""
+    """A published generation open for reads, caching what reads derive from it; a published generation never changes."""
 
     def __init__(self, root, corpus, rag):
         self.root, self.corpus, self.rag = root, corpus, rag
@@ -659,7 +658,6 @@ class Generation:
         return self.project_evidence
 
     def approved(self, workspace_sources):
-        """The IDs of the sources that pass the access check."""
         if workspace_sources not in self.allowed:
             self.allowed[workspace_sources] = {source for source, row in self.corpus.records.items()
                                                if source_is_approved(row, workspace_sources)}
@@ -668,8 +666,7 @@ class Generation:
 
 @asynccontextmanager
 async def opened(root, request, *, profile, generation=None):
-    """Yield the request's own model-call object, bound to every model call it makes, its exclusions and `generation`, or
-    with none given, the generation at `root` opened for this request alone."""
+    """Yield the request's models, its exclusions and `generation`, or the generation at `root` opened for this request alone."""
     exclude = request.get("exclude", [])
     if not isinstance(exclude, list) or not all(isinstance(source, str) for source in exclude):
         raise context.InvalidQuery("exclude must be a list of source IDs")
@@ -739,8 +736,7 @@ def reads():
 
 
 async def serve(root, settings_root, workspace_sources, requests, replies):
-    """Hold the generation at `root` open and answer each line of `requests`, a read command's request with its
-    `command`, with one line of `replies`, the line that command prints, until `requests` ends."""
+    """Answer each read request line with one reply line, holding the generation at `root` open."""
     def reply(value):
         replies.write(json.dumps(value, ensure_ascii=False) + "\n")
         replies.flush()
@@ -763,11 +759,8 @@ async def serve(root, settings_root, workspace_sources, requests, replies):
 
 
 async def serve_builds(folder, settings_root, parallelism, workspace_sources, requests, replies):
-    """Keep one build's engine open across its batches. Answer each line of `requests`, a build-batch request that names
-    its candidate `root`, a folder directly in `folder`, with one line of `replies`, the line build-batch prints, until
-    `requests` ends. A batch that only a new process can build, because its `previous` is not the candidate this process
-    completed last or its engine cannot build on it, and a batch that fails after it began to change the engine, end the
-    process with status 1; the caller resumes from the last published generation."""
+    """Answer each build-batch request line with one reply line, keeping one build's engine open across batches; return 1
+    when only a new process can go on."""
     def reply(value):
         replies.write(json.dumps(value, ensure_ascii=False) + "\n")
         replies.flush()
@@ -880,7 +873,7 @@ def record_failure(root, command, report):
 
 
 def failure(root, command, error):
-    """The reply to a command that raised `error`; a failure that is not classified is logged beside the root."""
+    """The reply to a command that raised `error`; a build failure or an unclassified one is logged beside the root."""
     if isinstance(error, BuildFailure):
         record_failure(root, command, "\n".join(filter(None, (json.dumps({**error.result, **error.detail}), error.frames))))
         return error.result

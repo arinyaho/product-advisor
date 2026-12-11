@@ -971,7 +971,6 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
 
 
 def write_prompts(directory, extraction_profile):
-    """Write the profile's extraction examples into the folder LightRAG reads them from, and return that folder."""
     folder = Path(directory) / "prompts"
     (folder / "entity_type").mkdir(mode=0o700, parents=True, exist_ok=True)
     (folder / "entity_type" / (extraction_profile + ".yml")).write_text(yaml.safe_dump(
@@ -1005,8 +1004,7 @@ STORE_FILES = {JsonKVStorage: "_file_name", JsonDocStatusStorage: "_file_name", 
 
 
 def retarget(rag, folder):
-    """Point every store of the open `rag` at a file of the same name in `folder`, so its next flush writes every store
-    there in full and none where it wrote before."""
+    """Point every store of `rag` at a same-named file in `folder`, so its next flush writes all of them there in full."""
     folder.mkdir(mode=0o700, parents=True)
     for storage in rag._index_storages():
         name = STORE_FILES[type(storage)]
@@ -1254,8 +1252,7 @@ async def reporting(work, report):
 
 
 class KeptEngine:
-    """A build's engine kept open across its batches: `rag` is None until the first batch opens it, and `changed` is set
-    once a batch begins to change it, after which a failure leaves it holding no completed generation."""
+    """A build's engine kept open across batches; once `changed`, a failed batch leaves it holding no completed generation."""
     rag = None
     changed = False
 
@@ -1271,8 +1268,8 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
     """Yield the completed build's `ready`, its corpus and its engine, its model calls stopped and its stores still open; the engine closes when the block ends.
     With `write_once` the stores on disk are no checkpoint until withdrawal and indexing succeed: the caller must remove the candidate
     when the build fails or stops and never resume it.
-    With a `kept` engine the engine stays open and its model calls running: the first build opens it, and each later one
-    must build on the generation the one before completed, whose stores it holds, and writes them all into `directory`."""
+    With a `kept` engine the engine stays open and its model calls running; each build after the first must build on the
+    generation the one before completed."""
     if (not response_stores) != (requested_snapshot is None):
         raise ValueError("A response store and the requested snapshot go together")
     corpus = Corpus(snapshot)

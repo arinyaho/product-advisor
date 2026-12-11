@@ -991,7 +991,7 @@ def joined(claims):
 
 
 class Evidence(NamedTuple):
-    """What every Projects list of one generation reads, none of which changes once the generation is published."""
+    """What every Projects list of one generation reads."""
     sources: dict[str, set[str]]  # The sources of each Project entity whose name is not generic.
     named: dict[str, list[str]]  # The Project names each source gives.
     filed: dict[str, list[Claim]]  # The claims of each source, filed under the names it gives.
