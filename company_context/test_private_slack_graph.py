@@ -1057,7 +1057,6 @@ def test_a_chat_retry_caps_attempts_and_long_waits(monkeypatch, retry_after, exp
 
 
 def build_answering_5xx(root, profile, endpoint, failures, status=503, seconds=0):
-    """Build a batch whose first `failures` requests to `endpoint` answer `status` after `seconds`; return the reply and those requests."""
     sent = []
 
     async def post(url, json, headers):
@@ -1077,7 +1076,6 @@ def build_answering_5xx(root, profile, endpoint, failures, status=503, seconds=0
 
 
 def build_two_records(root, profile, post):
-    """Build a batch of two records against a fake model that `post` answers; return the reply or the failure's."""
     client = AsyncMock()
     client.__aenter__.return_value = SimpleNamespace(post=post)
     root.mkdir(mode=0o700, parents=True)
@@ -1160,7 +1158,7 @@ def test_a_batch_whose_slow_5xx_persists_fails_with_its_last_answer(tmp_path, mo
     original_wait_for = asyncio.wait_for
 
     async def scaled_wait_for(awaitable, timeout):
-        # LightRAG enforces its per-call deadline through wait_for; a thousandth of it keeps the build fast.
+        # LightRAG 1.5.7 enforces its per-call deadline through asyncio.wait_for.
         return await original_wait_for(awaitable, timeout / 1000 if timeout is not None and timeout >= 30 else timeout)
 
     monkeypatch.setattr(asyncio, "wait_for", scaled_wait_for)

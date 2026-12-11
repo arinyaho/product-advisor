@@ -631,7 +631,6 @@ class Models:
                                        or kind == "chat" and response.status_code in (429, 529)):
                         delay = retry_wait(response.headers)
                         if delay is not None:
-                            # The reservation stays spent; the next attempt reserves its own.
                             receipt["status"] = kind + "_retry_cost_reserved"
                             return None, delay
                     if response.status_code == 429 and fallback:
