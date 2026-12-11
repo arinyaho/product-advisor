@@ -1,5 +1,6 @@
 """A long-lived engine: one open generation answers many reads, and one build keeps its engine across batches."""
 import asyncio
+import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -15,6 +16,8 @@ import zlib
 
 import httpx
 from lightrag import LightRAG
+import networkx
+import numpy as np
 import pytest
 
 from company_context import context, private_slack_graph as graph, project_claims
@@ -121,8 +124,11 @@ TOPICS = [("Northcorp", "Aurora Project"), ("Southcorp", "Aurora Project"), ("Ea
 
 class FakeModels(BaseHTTPRequestHandler):
     """Answers chat and embedding calls as a local model server would, from the text it is sent alone. A test sets
-    `failures` to have the next calls of a kind answer 500."""
+    `failures` to have the next calls of a kind answer `failing_status`, and `holding` to an event pair to have each chat
+    call set the first and wait for the second."""
     failures = {"embedding": 0, "chat": 0}
+    failing_status = 500
+    holding = None
     lock = threading.Lock()
 
     def log_message(self, *_):
@@ -135,7 +141,11 @@ class FakeModels(BaseHTTPRequestHandler):
             failing = self.failures[kind] > 0
             self.failures[kind] -= failing
         if failing:
-            return self.reply(500, {"error": {}})
+            return self.reply(self.failing_status, {"error": {}})
+        if kind == "chat" and FakeModels.holding:
+            arrived, released = FakeModels.holding
+            arrived.set()
+            released.wait()
         if kind == "embedding":
             return self.reply(200, {"data": [{"index": index, "embedding": vector(text)} for index, text in enumerate(body["input"])]})
         prompt = body["messages"][-1]["content"]
@@ -189,6 +199,7 @@ def models(tmp_path_factory):
 def answering():
     yield
     FakeModels.failures.update(embedding=0, chat=0)
+    FakeModels.failing_status, FakeModels.holding = 500, None
 
 
 def topic_record(number):
@@ -304,3 +315,212 @@ def test_a_read_process_answers_an_invalid_request_as_today_and_goes_on(publishe
         assert json.loads(reader.ask(request))["error"] in ("invalid_query", "slack_graph_failed")
     assert reader.ask(READS[0]) == one_shot(published, READS[0])
     reader.close()
+
+
+def changed(number, text):
+    return {**topic_record(number), "text": text}
+
+
+# Three batches: four new sources; one source edited and two added; one withdrawn and one collected again unchanged.
+BATCHES = [[topic_record(number) for number in (1, 2, 3, 4)],
+           [topic_record(1), changed(2, "Southcorp paused the Aurora Project pilot after meeting 2."), topic_record(3),
+            topic_record(4), topic_record(5), topic_record(6)],
+           [{**topic_record(1), "collected_at": "2026-03-01T00:00:00+00:00"},
+            changed(2, "Southcorp paused the Aurora Project pilot after meeting 2."), topic_record(4), topic_record(5),
+            topic_record(6)]]
+
+
+def batch_request(number, records, previous):
+    return {"revision": f"{number:x}" * 64, "build": f"build-{number}", "records": records,
+            **({"previous": str(previous)} if previous else {})}
+
+
+def build_command(settings, parallelism, root, name):
+    return [sys.executable, "-B", str(ROOT / "company_context" / "private_slack_graph.py"), "--root", str(root),
+            "--model-settings-root", str(settings), "--parallelism", str(parallelism), name]
+
+
+class Builder:
+    """One long-lived build process over the generations in `folder`."""
+
+    def __init__(self, settings, parallelism, folder):
+        self.process = subprocess.Popen(build_command(settings, parallelism, folder, "build-serve"), stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, cwd=ROOT)
+        assert json.loads(self.process.stdout.readline()) == {"ready": True}
+
+    def send(self, root, request):
+        line = request if isinstance(request, str) else json.dumps({**request, "root": str(root)} if isinstance(request, dict) else request)
+        self.process.stdin.write(line + "\n")
+        self.process.stdin.flush()
+
+    def ask(self, root, request):
+        self.send(root, request)
+        return json.loads(self.process.stdout.readline())
+
+    def close(self):
+        self.process.stdin.close()
+        return self.process.wait(timeout=60)
+
+
+def one_shot_batch(settings, parallelism, root, request):
+    root.mkdir(mode=0o700)
+    process = subprocess.run(build_command(settings, parallelism, root, "build-batch"), input=json.dumps(request),
+                             capture_output=True, text=True, cwd=ROOT)
+    return json.loads(process.stdout)
+
+
+def timed(key):
+    return key.endswith(("_time", "_at", "_at__")) or key in ("__write_seq__", "track_id")
+
+
+def without_times(value):
+    if isinstance(value, dict):
+        return {key: without_times(item) for key, item in value.items() if not timed(key)}
+    if isinstance(value, list):
+        return [without_times(item) for item in value]
+    return value
+
+
+def merged(value):
+    """`value` without the order a parallel build merges in: that of the parts of a joined field and of a list of names."""
+    if isinstance(value, dict):
+        return {key: merged(item) for key, item in value.items()}
+    if isinstance(value, list):
+        items = [merged(item) for item in value]
+        return sorted(items) if all(isinstance(item, str) for item in items) else items
+    if isinstance(value, str) and "<SEP>" in value:
+        return "<SEP>".join(sorted(value.split("<SEP>")))
+    return value
+
+
+def contents(root, parallelism=1):
+    """Every file of a generation, its workspace folder named alike, its timestamps left out and its vectors by ID, and
+    above parallelism 1 without the order the build merged in."""
+    workspace = json.loads((root / "index" / "ready.json").read_text())["workspace"]
+    found = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            name = str(path.relative_to(root)).replace(workspace, "workspace")
+            if path.name.startswith("vdb_"):
+                stored = json.loads(path.read_text())
+                vectors = np.frombuffer(base64.b64decode(stored["matrix"]), dtype=np.float32).reshape(-1, stored["embedding_dim"])
+                found[name] = {row["__id__"]: {**without_times(row), "matrix": vector.tobytes()}
+                               for row, vector in zip(stored["data"], vectors, strict=True)}
+            elif path.suffix == ".json":
+                found[name] = without_times(json.loads(path.read_text()))
+            elif path.suffix == ".graphml":
+                stored = networkx.read_graphml(path)
+                found[name] = {"nodes": {node: without_times(row) for node, row in stored.nodes(data=True)},
+                               "edges": {tuple(sorted(edge)): without_times(row) for *edge, row in stored.edges(data=True)}}
+            else:
+                found[name] = path.read_bytes()
+    found["index/ready.json"].pop("workspace")
+    return merged(found) if parallelism > 1 else found
+
+
+@pytest.fixture(params=(1, 4))
+def parallelism(request):
+    return request.param
+
+
+def test_a_build_process_writes_each_batch_s_generation_as_today_s_batches_do(models, parallelism, tmp_path):
+    expected, built = tmp_path / "one-shot", tmp_path / "kept"
+    for folder in (expected, built):
+        folder.mkdir(mode=0o700)
+    previous, today = None, []
+    for number, records in enumerate(BATCHES, 1):
+        today.append(one_shot_batch(models, parallelism, expected / f"generation-{number}", batch_request(number, records, previous)))
+        previous = expected / f"generation-{number}"
+        today[-1]["responses"] = without_times(json.loads((expected / graph.RESPONSE_STORE).read_text()))
+    builder, previous, published = Builder(models, parallelism, built), None, {}
+    for number, records in enumerate(BATCHES, 1):
+        root = built / f"generation-{number}"
+        reply = builder.ask(root, batch_request(number, records, previous))
+        assert all(files(path) == digests for path, digests in published.items())
+        stages, today_stages = reply.pop("stages"), today[number - 1].pop("stages")
+        # From the second batch on the stores are open already, and only pointed at the new generation.
+        assert number == 1 or stages["open_storages"]["wall_seconds"] < today_stages["open_storages"]["wall_seconds"]
+        reply["responses"] = without_times(json.loads((built / graph.RESPONSE_STORE).read_text()))
+        assert reply == today[number - 1]
+        assert contents(root, parallelism) == contents(expected / root.name, parallelism)
+        published[root], previous = files(root), root
+    assert builder.close() == 0
+    assert all(files(path) == digests for path, digests in published.items())
+    # Above parallelism 1 the order the build merged in can order results that score alike.
+    for number in range(1, len(BATCHES) + 1 if parallelism == 1 else 1):
+        for request in READS[:2]:
+            assert one_shot(SimpleNamespace(root=built / f"generation-{number}", settings=models, parallelism=parallelism), request) \
+                == one_shot(SimpleNamespace(root=expected / f"generation-{number}", settings=models, parallelism=parallelism), request)
+
+
+def test_a_build_process_refuses_a_request_before_it_changes_the_engine_as_today_and_goes_on(models, tmp_path):
+    expected, built = tmp_path / "one-shot", tmp_path / "kept"
+    for folder in (expected, built):
+        folder.mkdir(mode=0o700)
+    one_shot_batch(models, 1, expected / "generation-1", batch_request(1, BATCHES[0], None))
+    builder = Builder(models, 1, built)
+    assert "error" not in builder.ask(built / "generation-1", batch_request(1, BATCHES[0], None))
+    second = batch_request(2, BATCHES[1], built / "generation-1")
+    changed_profile = {**batch_request(2, BATCHES[1], expected / "generation-1"), "profile_id": "x" * 64}
+    assert builder.ask(built / "generation-2", {**second, "profile_id": "x" * 64}) \
+        == one_shot_batch(models, 1, expected / "generation-2", changed_profile) == {"error": "graph_model_profile_changed"}
+    for root, request in ((built / "generation-2", "{"), (built / "generation-2", ["records"]),
+                          (tmp_path / "generation-2", second), (built / "..", second),
+                          (built / "generation-2", batch_request(2, BATCHES[1], None)),
+                          (built / "generation-2", batch_request(2, BATCHES[1], expected / "generation-1")),
+                          (built / "generation-2", {**second, "build": ""})):
+        assert builder.ask(root, request)["error"] == "slack_graph_failed"
+    assert not (built / "generation-2" / "index").exists()
+    assert "error" not in builder.ask(built / "generation-2", second)
+    assert builder.close() == 0
+
+
+def test_a_batch_that_fails_after_it_changed_the_engine_replies_as_today_and_ends_the_process(models, parallelism, tmp_path):
+    expected, built = tmp_path / "one-shot", tmp_path / "kept"
+    for folder in (expected, built):
+        folder.mkdir(mode=0o700)
+    one_shot_batch(models, parallelism, expected / "generation-1", batch_request(1, BATCHES[0], None))
+    builder = Builder(models, parallelism, built)
+    builder.ask(built / "generation-1", batch_request(1, BATCHES[0], None))
+    published = files(built / "generation-1")
+    FakeModels.failing_status, FakeModels.failures["chat"] = 404, 1000
+    today = one_shot_batch(models, parallelism, expected / "generation-2",
+                           batch_request(2, BATCHES[1], expected / "generation-1"))
+    FakeModels.failures["chat"] = 1000
+    reply = builder.ask(built / "generation-2", batch_request(2, BATCHES[1], built / "generation-1"))
+    assert builder.process.wait(timeout=60) == 1
+    assert reply.pop("stages") and today.pop("stages")
+    assert reply == today and reply["error"] == "local_model_http_error"
+    assert not (built / "generation-2" / "index").exists() and files(built / "generation-1") == published
+
+
+def test_a_build_whose_process_was_killed_in_a_batch_resumes_from_its_last_published_generation(models, parallelism, tmp_path):
+    """The killed batch is built again by today's one-shot command, and the last by a new build process."""
+    uninterrupted, built = tmp_path / "uninterrupted", tmp_path / "kept"
+    for folder in (uninterrupted, built):
+        folder.mkdir(mode=0o700)
+    builder, previous = Builder(models, parallelism, uninterrupted), None
+    for number, records in enumerate(BATCHES, 1):
+        assert "error" not in builder.ask(uninterrupted / f"generation-{number}", batch_request(number, records, previous))
+        previous = uninterrupted / f"generation-{number}"
+    builder.close()
+    builder = Builder(models, parallelism, built)
+    builder.ask(built / "generation-1", batch_request(1, BATCHES[0], None))
+    published = files(built / "generation-1")
+    FakeModels.holding = arrived, released = threading.Event(), threading.Event()
+    builder.send(built / "killed", batch_request(2, BATCHES[1], built / "generation-1"))
+    assert arrived.wait(timeout=60)
+    builder.process.kill()
+    builder.process.wait(timeout=60)
+    FakeModels.holding = None
+    released.set()
+    assert files(built / "generation-1") == published
+    assert "error" not in one_shot_batch(models, parallelism, built / "generation-2",
+                                         batch_request(2, BATCHES[1], built / "generation-1"))
+    builder = Builder(models, parallelism, built)
+    assert "error" not in builder.ask(built / "generation-3", batch_request(3, BATCHES[2], built / "generation-2"))
+    assert builder.close() == 0
+    for number in (2, 3):
+        assert contents(built / f"generation-{number}", parallelism) == contents(uninterrupted / f"generation-{number}", parallelism)
+    assert without_times(json.loads((built / graph.RESPONSE_STORE).read_text())) \
+        == without_times(json.loads((uninterrupted / graph.RESPONSE_STORE).read_text()))

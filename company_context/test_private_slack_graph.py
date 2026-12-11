@@ -780,7 +780,7 @@ def test_a_classified_failure_answers_only_its_code(tmp_path, monkeypatch, capsy
 def test_cli_help_advertises_the_commands_to_callers():
     process = subprocess.run([sys.executable, "-B", graph.__file__, "--help"],
                              check=True, capture_output=True, text=True)
-    assert "{build,build-batch,search,answer,projects,profile,serve}" in process.stdout
+    assert "{build,build-batch,search,answer,projects,profile,serve,build-serve}" in process.stdout
     assert "--model-settings-root" in process.stdout
     assert "--workspace-sources" in process.stdout
 

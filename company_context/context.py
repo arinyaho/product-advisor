@@ -937,14 +937,9 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
         if options.get("entity_extraction_use_json", os.getenv("ENTITY_EXTRACTION_USE_JSON", "false").lower() == "true"):
             raise ValueError("Extraction profiles carry text mode examples only; unset ENTITY_EXTRACTION_USE_JSON")
         profile = EXTRACTION_PROFILES[extraction_profile]
-        prompt_directory = Path(directory) / "prompts"
-        (prompt_directory / "entity_type").mkdir(mode=0o700, parents=True, exist_ok=True)
-        name = extraction_profile + ".yml"
-        (prompt_directory / "entity_type" / name).write_text(
-            yaml.safe_dump({"entity_extraction_examples": profile["entity_extraction_examples"]}, allow_unicode=True))
         options["addon_params"] = {"language": profile["language"], "entity_types_guidance": profile["entity_types_guidance"],
-                                   "entity_type_prompt_file": name}
-        prompts = environment("PROMPT_DIR", str(prompt_directory))
+                                   "entity_type_prompt_file": extraction_profile + ".yml"}
+        prompts = environment("PROMPT_DIR", str(write_prompts(directory, extraction_profile)))
     paced_embedding = (building and getattr(models, "ingestion", False) and getattr(models, "authorize", None)
                        and models.config.get("external_provider") == "openrouter")
     # LightRAG stops a call at twice its timeout, so a call's own retries always finish first.
@@ -973,6 +968,15 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
             default_llm_timeout=call_seconds("chat") if call_seconds else MODEL_TIMEOUT_SECONDS,
             enable_llm_cache=building, enable_llm_cache_for_entity_extract=building,
         )
+
+
+def write_prompts(directory, extraction_profile):
+    """Write the profile's extraction examples into the folder LightRAG reads them from, and return that folder."""
+    folder = Path(directory) / "prompts"
+    (folder / "entity_type").mkdir(mode=0o700, parents=True, exist_ok=True)
+    (folder / "entity_type" / (extraction_profile + ".yml")).write_text(yaml.safe_dump(
+        {"entity_extraction_examples": EXTRACTION_PROFILES[extraction_profile]["entity_extraction_examples"]}, allow_unicode=True))
+    return folder
 
 
 @contextmanager
@@ -1009,8 +1013,10 @@ def retarget(rag, folder):
         path = str(folder / Path(getattr(storage, name)).name)
         setattr(storage, name, path)
         if isinstance(storage, NanoVectorDBStorage):
-            # The client saves to its own copy of the path.
+            # The client saves to its own copy of the path. It normalizes its vectors again whenever it loads them, which
+            # moves some in the last bit, so it does the same here and writes what reopening the last generation would.
             storage._client.storage_file = str(folder / Path(storage._client.storage_file).name)
+            storage._client.pre_process()
         elif not isinstance(storage, NetworkXStorage):
             # JSON stores write only when marked changed; the graph and vector stores always write.
             storage.storage_updated.value = True
@@ -1247,6 +1253,13 @@ async def reporting(work, report):
             await asyncio.gather(task, return_exceptions=True)
 
 
+class KeptEngine:
+    """A build's engine kept open across its batches: `rag` is None until the first batch opens it, and `changed` is set
+    once a batch begins to change it, after which a failure leaves it holding no completed generation."""
+    rag = None
+    changed = False
+
+
 async def build(snapshot, directory, models, previous=None, **options):
     async with building(snapshot, directory, models, previous, **options) as (ready, _, _):
         return ready
@@ -1254,10 +1267,12 @@ async def build(snapshot, directory, models, previous=None, **options):
 
 @asynccontextmanager
 async def building(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, response_stores=None,
-                   requested_snapshot=None, write_once=False):
+                   requested_snapshot=None, write_once=False, kept=None):
     """Yield the completed build's `ready`, its corpus and its engine, its model calls stopped and its stores still open; the engine closes when the block ends.
     With `write_once` the stores on disk are no checkpoint until indexing succeeds: the caller must remove the candidate
-    when the build fails or stops and never resume it."""
+    when the build fails or stops and never resume it.
+    With a `kept` engine the engine stays open and its model calls running: the first build opens it, and each later one
+    must build on the generation the one before completed, whose stores it holds, and writes them all into `directory`."""
     if (not response_stores) != (requested_snapshot is None):
         raise ValueError("A response store and the requested snapshot go together")
     corpus = Corpus(snapshot)
@@ -1282,9 +1297,10 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
         if reusable(ready, prior, models, corpus.extraction_profile):
             pipeline_documents.update(ready.get("pipeline_documents", []))
             old = Corpus(prior, pipeline_documents)
-            with stage("previous_generation"):
-                shutil.copytree(previous / "index", directory / "index")
-            (directory / "index" / ready.get("workspace", "company-context")).rename(directory / "index" / workspace)
+            if not (kept and kept.rag):
+                with stage("previous_generation"):
+                    shutil.copytree(previous / "index", directory / "index")
+                (directory / "index" / ready.get("workspace", "company-context")).rename(directory / "index" / workspace)
             withdrawn = set(old.document_ids.values()) - set(corpus.document_ids.values())
             if withdrawn:
                 retained = {key for document, keys in old.native_document_chunks.items()
@@ -1321,11 +1337,26 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
         options["chunking_func"] = chunking
     if pipeline_documents:
         corpus = Corpus(snapshot, pipeline_documents)
-    with stage("open_storages"):
-        rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism,
-                     extraction_profile=corpus.extraction_profile, **options)
-        await rag.initialize_storages()
-        await drop_prompts(rag.llm_response_cache)
+    if kept and kept.rag:
+        if not old:
+            raise ValueError("A kept engine builds only on the generation it completed last")
+        rag, kept.changed = kept.rag, True
+        with stage("open_storages"):
+            retarget(rag, directory / "index" / workspace)
+            if corpus.extraction_profile:
+                write_prompts(directory / "index", corpus.extraction_profile)
+            if options:
+                rag.chunking_func = options["chunking_func"]
+    else:
+        if kept:
+            kept.changed = True
+        with stage("open_storages"):
+            rag = engine(directory / "index", models, building=True, workspace=workspace, parallelism=parallelism,
+                         extraction_profile=corpus.extraction_profile, **options)
+            if kept:
+                kept.rag = rag
+            await rag.initialize_storages()
+            await drop_prompts(rag.llm_response_cache)
     try:
         if retained is not None:
             # Summaries name no chunk and can quote a withdrawn description; they are
@@ -1402,11 +1433,13 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
         if write_once:
             # Nothing resumes a write-once candidate, and its caller's stall watchdog takes ready.json as the start of the claim stage.
             (directory / "ready.json").write_text(json.dumps(ready, ensure_ascii=False))
-        await stop_model_calls(rag)
+        if not kept:
+            await stop_model_calls(rag)
         yield ready, corpus, rag
     finally:
-        with stage("close_engine"):
-            await close_engine(rag)
+        if not kept:
+            with stage("close_engine"):
+                await close_engine(rag)
     if not write_once:
         (directory / "ready.json").write_text(json.dumps(ready, ensure_ascii=False))
 
