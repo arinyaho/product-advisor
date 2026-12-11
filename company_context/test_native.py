@@ -12,7 +12,7 @@ from lightrag import LightRAG
 from starlette.testclient import TestClient
 
 from company_context import context
-from company_context.context import CallRefused, Corpus, build, close_engine, digest, engine, open_index, search
+from company_context.context import CallRefused, Corpus, Models, build, close_engine, digest, engine, open_index, search
 from company_context.server import create_app
 from company_context.test_context import corpus, record
 
@@ -223,6 +223,7 @@ def test_embedding_pacing_only_serializes_openrouter_ingestion(tmp_path, buildin
     class AuthorizedModels(SyntheticModels):
         config = {**SyntheticModels.config, "external_provider": "openrouter"}
         ingestion = True
+        call_seconds = Models.call_seconds
 
         def authorize(self):
             pass

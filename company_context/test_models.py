@@ -278,6 +278,29 @@ def test_embedding_429_uses_local_fallback_without_cloud_credentials(
     assert not Models(value, receipts=receipts).failed
 
 
+def test_a_paced_embedding_call_ends_within_its_call_seconds(monkeypatch, tmp_path):
+    value = {**config(), "embedding_fallback_url": "http://127.0.0.1:8772/v1"}
+    elapsed = 0
+
+    async def post(self, url, **kwargs):
+        # Every answer arrives at the end of its timeout: the primary's 429 and the local fallback's 503.
+        nonlocal elapsed
+        elapsed += kwargs.get("timeout", self.timeout.read)
+        status = 503 if url.startswith("http://127.0.0.1:") else 429
+        return httpx.Response(status, request=httpx.Request("POST", url), headers={"Retry-After": "240"})
+
+    async def sleep(delay):
+        nonlocal elapsed
+        elapsed += delay
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    provider = Models(value, receipts=tmp_path / "receipts", authorize=lambda: None, ingestion=True)
+    with pytest.raises(RuntimeError):
+        asyncio.run(provider.embed(["synthetic input"]))
+    assert elapsed == provider.call_seconds("embedding") == 1891
+
+
 def test_embedding_fallback_accepts_any_administrator_endpoint():
     value = {**config(), "embedding_fallback_url": "https://backup.example.com/v1/"}
     assert Models(value).embedding_fallback_url == "https://backup.example.com/v1"

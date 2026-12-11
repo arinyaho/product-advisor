@@ -30,8 +30,8 @@ LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 PORT = r"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
 UPLOAD_LINK = re.compile(rf"https://(?:(?P<name>{LABEL}(?:\.{LABEL})*)|\[(?P<ip6>[0-9a-f:.]+)\])(?::{PORT})?/sources/uploads/(?P<id>[0-9a-f]{{32}})")
 PROVIDER_CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,128}")
-CHAT_RATE_LIMIT_RETRIES = 2
-MAX_CHAT_RATE_LIMIT_WAIT = 30
+RETRIES = 2
+MAX_RETRY_WAIT = 30
 COOLDOWN_RELEASE_SPREAD = 5
 BATCH_SIZE = 100
 BATCH_CHUNKS = 3000
@@ -68,8 +68,8 @@ class FailureDiagnostics:
         if receipt.get("source_failure"):
             self.source_failure_details.setdefault(receipt["source_failure"], failure_detail(receipt))
         # A source failure leaves the client taking calls, so the batch reports the endpoint failure that stopped it, if any.
-        if (receipt["status"] in ("completed", "chat_retry_cost_reserved") or receipt.get("source_failure")
-                or receipt.get("embedding_backup") == "completed" or self.failure_code):
+        if (receipt["status"] in ("completed", "chat_retry_cost_reserved", "embedding_retry_cost_reserved")
+                or receipt.get("source_failure") or receipt.get("embedding_backup") == "completed" or self.failure_code):
             return
         self.failure_detail = failure_detail(receipt)
         status, error = self.failure_detail.get("http_status"), self.failure_detail.get("error_type")
@@ -100,27 +100,48 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
         if not self.ingestion:
             return await super()._request_once(kind, endpoint, payload, backoff, fallback, **options)
         loop = asyncio.get_running_loop()
-        for attempt in range(CHAT_RATE_LIMIT_RETRIES + 1):
+        pause = 0
+        # One call has RETRIES + 1 attempts whatever transient failures it meets, so call_seconds bounds it. A timeout or
+        # a retryable reply takes the one `backoff` retry Models.request would give it, and Models.request sends no more.
+        for attempt in range(RETRIES + 1):
             with context.clock_row(kind + "_retries") if attempt else nullcontext():
-                while (remaining := self.cooldown_until - loop.time()) > 0 and not self.failed:
+                # An attempt waits once, for its own retry wait or the shared pause, whichever ends later, and then
+                # sends even if another call extended the pause meanwhile, so call_seconds holds for every call.
+                if (shared := self.cooldown_until - loop.time()) > pause:
                     try:
-                        await asyncio.wait_for(self.model_failed.wait(), remaining)
+                        await asyncio.wait_for(self.model_failed.wait(), shared)
                     except TimeoutError:
                         await asyncio.sleep(uniform(0, COOLDOWN_RELEASE_SPREAD))
-            retry = self.chat_rate_limit if kind == "chat" and attempt < CHAT_RATE_LIMIT_RETRIES else None
+                elif pause:
+                    await asyncio.sleep(pause)
+            retry = attempt < RETRIES
             limited = False
 
-            def rate_limit(headers, attempt=attempt):
+            def wait(headers, attempt=attempt):
                 nonlocal limited
                 limited = True
-                return retry(headers, attempt)
+                return self.retry_wait(headers, attempt)
 
+            # An embedding endpoint with a backup leaves a 5xx to the backup, which answers without a wait.
             output, delay = await super()._request_once(
-                kind, endpoint, payload, backoff, fallback, chat_rate_limit=rate_limit if retry else None, **options)
-            if delay is None or not limited:
-                return output, delay
+                kind, endpoint, payload, backoff if retry else None, fallback,
+                retry_wait=wait if retry and (kind == "chat" or not self.embedding_backup) else None, **options)
+            if delay is None:
+                return output, None
+            # A retry wait is in the shared pause; a `backoff` wait is the call's own.
+            if limited:
+                pause = 0
+            else:
+                pause, backoff = delay, None
 
-    def chat_rate_limit(self, headers, attempt):
+    def call_seconds(self, kind):
+        if not self.ingestion:
+            return super().call_seconds(kind)
+        # Before each attempt a call waits once, at most MAX_RETRY_WAIT and its release spread; the backup's one attempt
+        # replaces the primary's retries.
+        return (RETRIES + 1) * (context.MODEL_TIMEOUT_SECONDS + MAX_RETRY_WAIT + COOLDOWN_RELEASE_SPREAD)
+
+    def retry_wait(self, headers, attempt):
         value = headers.get("Retry-After", "")
         try:
             if re.fullmatch(r"[0-9]{1,16}", value):
@@ -130,7 +151,7 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
                 delay = max(0, (until - datetime.now(timezone.utc)).total_seconds())
         except (TypeError, ValueError, OverflowError):
             delay = uniform(2 ** attempt, 2 ** (attempt + 1))
-        if delay > MAX_CHAT_RATE_LIMIT_WAIT:
+        if delay > MAX_RETRY_WAIT:
             return None
         self.cooldown_until = max(self.cooldown_until, asyncio.get_running_loop().time() + delay)
         return delay

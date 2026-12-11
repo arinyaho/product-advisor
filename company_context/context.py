@@ -41,6 +41,8 @@ from company_context import keywords, ontology
 ENGINE_VERSION = "1.5.7"
 MODEL_TIMEOUT_SECONDS = 180
 INDEX_EMBEDDING_BACKOFF = (30, 60, 120, 240)
+LOCAL_FALLBACK_TIMEOUT_SECONDS = 30
+CHAT_BACKOFF = (5,)
 EMBEDDING_TEXTS_PER_CALL = 32
 CHAT_FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call", "error", "refusal"}
 CHAT_NATIVE_STOPS = (None, "stop", "end_turn", "stop_sequence")
@@ -50,6 +52,7 @@ CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
 }
 CHAT_REFUSALS = {"content_filter", "refusal", "safety"}
 CHAT_TIMEOUTS = {"ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout"}
+TRANSIENT_STATUSES = (500, 502, 503, 504)
 CHUNK_CHARACTERS = 1600
 PROGRESS_SECONDS = 3
 MAX_SNAPSHOT_RECORDS = 100_000
@@ -441,8 +444,12 @@ class Models:
                 row["status"] == "rate_limited_cost_reserved"
                 and row.get("endpoint") == "/embeddings" and row.get("http_status") == 429
             ) or (
+                row["status"] == "embedding_retry_cost_reserved" and row.get("endpoint") == "/embeddings"
+                and row.get("http_status") in TRANSIENT_STATUSES
+            ) or (
                 row["status"] == "chat_retry_cost_reserved" and row.get("endpoint") == "/chat/completions"
-                and (row.get("http_status") == 200 and retryable_chat_reply(row) or row.get("error_type") in CHAT_TIMEOUTS)
+                and (row.get("http_status") == 200 and retryable_chat_reply(row) or row.get("error_type") in CHAT_TIMEOUTS
+                     or row.get("http_status") in (*TRANSIENT_STATUSES, 429, 529))
             )
         }
         for call, row in latest.items():
@@ -526,7 +533,7 @@ class Models:
                     await asyncio.sleep(1)
                     backoffs = INDEX_EMBEDDING_BACKOFF
                 else:
-                    backoffs = (5,)
+                    backoffs = CHAT_BACKOFF
                 for backoff in backoffs:
                     output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback, source_call=source_call)
                     if delay is None:
@@ -536,6 +543,18 @@ class Models:
                         await asyncio.sleep(delay)
             output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback, source_call=source_call)
             return output
+
+    def call_seconds(self, kind):
+        """Return the longest one `request` of `kind` can take, its attempts and waits included."""
+        if not self.ingestion:
+            return MODEL_TIMEOUT_SECONDS
+        if kind == "chat":
+            return MODEL_TIMEOUT_SECONDS * (len(CHAT_BACKOFF) + 1) + sum(CHAT_BACKOFF)
+        if self.authorize and self.config.get("external_provider") == "openrouter":
+            retries = len(INDEX_EMBEDDING_BACKOFF)
+            # A numeric Retry-After can stretch each wait to the last backoff, and the first 429 may also try the local fallback.
+            return 1 + MODEL_TIMEOUT_SECONDS * (retries + 1) + LOCAL_FALLBACK_TIMEOUT_SECONDS + INDEX_EMBEDDING_BACKOFF[-1] * retries
+        return MODEL_TIMEOUT_SECONDS
 
     def authorize_dispatch(self):
         if self.authorize:
@@ -563,7 +582,7 @@ class Models:
         key_file = self.config.get(kind + "_key_file")
         return {"Authorization": "Bearer " + Path(key_file).read_text().strip()} if key_file else {}
 
-    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, *, chat_rate_limit=None, source_call=False):
+    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, *, retry_wait=None, source_call=False):
         self.authorize_dispatch()
         reserve = self.price_reservation(kind, payload)
         base = validate_model_url(self.config[kind + "_url"])
@@ -608,15 +627,16 @@ class Models:
                             diagnostics["provider_code_present"] = True
                     if diagnostics:
                         receipt["failure_metadata"] = diagnostics
-                    if kind == "chat" and response.status_code in (429, 529) and chat_rate_limit:
-                        delay = chat_rate_limit(response.headers)
+                    if retry_wait and (response.status_code in TRANSIENT_STATUSES
+                                       or kind == "chat" and response.status_code in (429, 529)):
+                        delay = retry_wait(response.headers)
                         if delay is not None:
-                            receipt["status"] = "chat_retry_cost_reserved"
+                            receipt["status"] = kind + "_retry_cost_reserved"
                             return None, delay
                     if response.status_code == 429 and fallback:
                         self.authorize_dispatch()
                         try:
-                            local = await client.post(fallback + endpoint, json={"model": payload["model"], "input": payload["input"]}, timeout=30)
+                            local = await client.post(fallback + endpoint, json={"model": payload["model"], "input": payload["input"]}, timeout=LOCAL_FALLBACK_TIMEOUT_SECONDS)
                             local.raise_for_status()
                             output = self.embedding_array(local.json(), payload["input"])
                         except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
@@ -910,10 +930,8 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
         prompts = environment("PROMPT_DIR", str(prompt_directory))
     paced_embedding = (building and getattr(models, "ingestion", False) and getattr(models, "authorize", None)
                        and models.config.get("external_provider") == "openrouter")
-    embedding_timeout = MODEL_TIMEOUT_SECONDS
-    if paced_embedding:
-        retries = len(INDEX_EMBEDDING_BACKOFF)
-        embedding_timeout = 1 + MODEL_TIMEOUT_SECONDS * (retries + 1) + INDEX_EMBEDDING_BACKOFF[-1] * retries
+    # LightRAG stops a call at twice its timeout, so a call's own retries always finish first.
+    call_seconds = getattr(models, "call_seconds", None) if building else None
 
     async def embed(texts):
         return await models.embed(texts)
@@ -934,7 +952,8 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
             llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else min(parallelism, 4),
             max_parallel_insert=parallelism, embedding_batch_num=EMBEDDING_TEXTS_PER_CALL,
             **options,
-            default_embedding_timeout=embedding_timeout,
+            default_embedding_timeout=call_seconds("embedding") if call_seconds else MODEL_TIMEOUT_SECONDS,
+            default_llm_timeout=call_seconds("chat") if call_seconds else MODEL_TIMEOUT_SECONDS,
             enable_llm_cache=building, enable_llm_cache_for_entity_extract=building,
         )
 

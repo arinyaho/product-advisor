@@ -647,6 +647,7 @@ SOURCE_TEXT_CODE = int.from_bytes(b"synthetic private source text", "big")
 ])
 def test_a_model_http_failure_answers_its_status_and_logs_the_provider_error_type_without_text(
         tmp_path, monkeypatch, capsys, provider_error, logged):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
     settings = tmp_path / "settings"
     settings.mkdir(mode=0o700)
     graph.private_textbooks.write(settings / "settings.json", SETTINGS)
@@ -1023,7 +1024,7 @@ def test_a_terminal_failure_releases_requests_waiting_on_cooldown(monkeypatch):
                 return httpx.Response(429, headers={"Retry-After": "15"}, request=request, json={"error": {}})
             second_started.set()
             await asyncio.sleep(.02)
-            return httpx.Response(503, request=request, json={"error": {}})
+            return httpx.Response(400, request=request, json={"error": {}})
 
         client = AsyncMock()
         client.__aenter__.return_value = SimpleNamespace(post=post)
@@ -1053,6 +1054,180 @@ def test_a_chat_retry_caps_attempts_and_long_waits(monkeypatch, retry_after, exp
             asyncio.run(models.extract("Synthetic prompt"))
     assert models.calls == expected_requests
     assert models.failure_code == "local_model_rate_limit"
+
+
+def build_answering_5xx(root, profile, endpoint, failures, status=503, seconds=0):
+    sent = []
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        if url.endswith(endpoint):
+            sent.append(url)
+            if len(sent) <= failures:
+                await asyncio.sleep(seconds)
+                return httpx.Response(status, request=request, json={"error": {}})
+        if url.endswith("/embeddings"):
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": [1.] * SETTINGS["dimensions"]} for index in range(len(json["input"]))]})
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": await MarkerModels().extract(json["messages"][-1]["content"])}}]})
+
+    return build_two_records(root, profile, post), sent
+
+
+def build_two_records(root, profile, post):
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    root.mkdir(mode=0o700, parents=True)
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        try:
+            return asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "records": records,
+                                                        "read_claims": False}, profile=profile))
+        except graph.BuildFailure as failure:
+            return failure.result
+
+
+def test_a_call_waits_once_per_attempt_while_other_calls_keep_extending_the_pause(tmp_path, monkeypatch, profile):
+    # On this scale a call takes at most 1.2 seconds and LightRAG stops it at 2.4.
+    monkeypatch.setattr(graph.context, "MODEL_TIMEOUT_SECONDS", .1)
+    monkeypatch.setattr(graph, "MAX_RETRY_WAIT", .2)
+    monkeypatch.setattr(graph, "COOLDOWN_RELEASE_SPREAD", .1)
+    models, first, first_sent, answered, others = [], [], [], set(), []
+    original_init = graph.ConfiguredModels.__init__
+
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        models.append(self)
+
+    def uniform(low, high):
+        # Each time the first chat call is released, another call answers 503 and extends the pause past its spread.
+        if low == 0 and first and asyncio.current_task() is first[0]:
+            others.append(asyncio.create_task(models[0].extract(f"Other call {len(others)}")))
+        return graph.MAX_RETRY_WAIT if low else high
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        if url.endswith("/embeddings"):
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": [1.] * SETTINGS["dimensions"]} for index in range(len(json["input"]))]})
+        prompt, task = json["messages"][-1]["content"], asyncio.current_task()
+        if not first:
+            first.append(task)
+        if task is first[0]:
+            first_sent.append(prompt)
+        if prompt not in answered and (task is first[0] or prompt.startswith("Other call")):
+            answered.add(prompt)
+            return httpx.Response(503, request=request, json={"error": {}})
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": await MarkerModels().extract(prompt)}}]})
+
+    monkeypatch.setattr(graph.ConfiguredModels, "__init__", init)
+    monkeypatch.setattr(graph, "uniform", uniform)
+    reply = build_two_records(tmp_path / "generation", profile, post)
+    assert "error" not in reply, {key: value for key, value in reply.items() if key != "stages"}
+    assert len(first_sent) == 2 and others
+
+
+@pytest.mark.parametrize("endpoint, role", (("/chat/completions", "chat"), ("/embeddings", "embedding")))
+@pytest.mark.parametrize("status", (500, 502, 503, 504))
+def test_a_batch_whose_model_call_answers_a_5xx_once_replies_as_if_it_had_not(tmp_path, monkeypatch, profile, endpoint,
+                                                                               role, status):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    clean, _ = build_answering_5xx(tmp_path / "clean" / "generation", profile, endpoint, 0)
+    retried, _ = build_answering_5xx(tmp_path / "retried" / "generation", profile, endpoint, 1, status)
+    assert "error" not in retried
+    assert {key: value for key, value in retried.items() if key != "stages"} == {
+        key: value for key, value in clean.items() if key != "stages"}
+    counts = [{name: row["count"] for name, row in reply["stages"].items()} for reply in (clean, retried)]
+    assert counts[1] == {**counts[0], role + "_retries": 1}
+
+
+@pytest.mark.parametrize("endpoint, role", (("/chat/completions", "chat"), ("/embeddings", "embedding")))
+def test_a_batch_whose_model_call_answers_503_on_every_attempt_fails_with_its_status(tmp_path, monkeypatch, profile,
+                                                                                      endpoint, role):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    reply, sent = build_answering_5xx(tmp_path / "generation", profile, endpoint, 100)
+    assert {key: value for key, value in reply.items() if key in ("error", "http_status", "model_role", "key_source")} == {
+        "error": "local_model_http_error", "http_status": 503, "model_role": role, "key_source": "none"}
+    assert len(sent) == 3
+
+
+@pytest.mark.parametrize("endpoint, role, status", (("/chat/completions", "chat", 503), ("/embeddings", "embedding", 504)))
+def test_a_batch_whose_slow_5xx_persists_fails_with_its_last_answer(tmp_path, monkeypatch, profile, endpoint, role, status):
+    original_wait_for = asyncio.wait_for
+
+    async def scaled_wait_for(awaitable, timeout):
+        # LightRAG 1.5.7 enforces its per-call deadline through asyncio.wait_for.
+        return await original_wait_for(awaitable, timeout / 1000 if timeout is not None and timeout >= 30 else timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", scaled_wait_for)
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    # On the same scale each answer arrives after 170 seconds, just inside the 180-second HTTPX timeout.
+    reply, sent = build_answering_5xx(tmp_path / "generation", profile, endpoint, 100, status, seconds=.17)
+    assert {key: value for key, value in reply.items() if key in ("error", "http_status", "model_role", "key_source")} == {
+        "error": "local_model_http_error", "http_status": status, "model_role": role, "key_source": "none"}
+    assert len(sent) == 3
+
+
+@pytest.mark.parametrize("answers, sends, failure_code", (
+    ((503, 503, "timeout", 503, 503, 503), 3, "local_model_timeout"),
+    (("timeout", 503, 503, 503, 503), 3, "local_model_http_error"),
+    (("timeout", "timeout", 200), 2, "local_model_timeout"),
+))
+def test_one_chat_call_has_three_attempts_whatever_transient_failures_it_meets(monkeypatch, answers, sends, failure_code):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
+    sent = []
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        sent.append(url)
+        answer = answers[len(sent) - 1]
+        if answer == "timeout":
+            raise httpx.ReadTimeout("synthetic", request=request)
+        return httpx.Response(answer, request=request, json={"error": {}} if answer != 200 else {"choices": [
+            {"finish_reason": "stop", "message": {"content": "synthetic result"}}]})
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        with pytest.raises(RuntimeError):
+            asyncio.run(models.extract("Synthetic prompt"))
+    assert (len(sent), models.failure_code) == (sends, failure_code)
+
+
+@pytest.mark.parametrize("kind, status", (("chat", 429), ("chat", 529), ("chat", 503), ("embedding", 503)))
+def test_a_ledger_holding_a_retried_attempt_refuses_no_later_call(tmp_path, monkeypatch, kind, status):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    sent = []
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        sent.append(url)
+        if len(sent) == 1:
+            return httpx.Response(status, request=request, json={"error": {}})
+        if url.endswith("/embeddings"):
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": [1.] * graph.private_textbooks.OPENROUTER_DEFAULT["dimensions"]}
+                for index in range(len(json["input"]))]})
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": "synthetic result"}}]})
+
+    def call(models):
+        return asyncio.run(models.extract("Synthetic prompt") if kind == "chat" else models.embed(["synthetic input"]))
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    ledger = tmp_path / "receipts.jsonl"
+    models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True, receipts=ledger)
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        call(models)
+        restarted = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True, receipts=ledger)
+        assert not restarted.failed and restarted.spend.cost == pytest.approx(models.spend.cost)
+        call(restarted)
+    assert len(sent) == 3
 
 
 def test_native_batch_reopens_previous_and_extracts_only_new_source(tmp_path, profile):
@@ -2060,9 +2235,9 @@ def test_requests_waiting_on_a_cooldown_resume_spread_out(monkeypatch):
     assert max(sent) - min(sent) >= .5
 
 
-def test_a_request_resuming_after_a_cooldown_honors_one_set_while_it_was_spread(monkeypatch):
+def test_a_request_released_from_a_cooldown_sends_while_a_new_one_holds_later_requests(monkeypatch):
     models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
-    spreads = iter([0, .5, 1])
+    spreads = iter([0, .3, .6])
     monkeypatch.setattr(graph, "uniform", lambda low, high: next(spreads, 0))
     sent = []
 
@@ -2071,21 +2246,29 @@ def test_a_request_resuming_after_a_cooldown_honors_one_set_while_it_was_spread(
         start = loop.time()
 
         async def post(url, json, headers):
-            sent.append(loop.time() - start)
+            sent.append((json["messages"][-1]["content"], loop.time() - start))
             request = httpx.Request("POST", url)
             if len(sent) == 1:
-                return httpx.Response(429, headers={"Retry-After": "2"}, request=request, json={"error": {}})
+                return httpx.Response(429, headers={"Retry-After": "1"}, request=request, json={"error": {}})
             return httpx.Response(200, request=request, json={
                 "choices": [{"finish_reason": "stop", "message": {"content": "synthetic result"}}]})
+
+        async def later():
+            await asyncio.sleep(.2)
+            return await models.extract("Later")
 
         client = AsyncMock()
         client.__aenter__.return_value = SimpleNamespace(post=post)
         models.cooldown_until = loop.time() + .1
         with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
-            await asyncio.gather(*(models.extract("Synthetic prompt") for _ in range(3)))
+            await asyncio.gather(*(models.extract(f"Released {number}") for number in range(3)), later())
 
     asyncio.run(run())
-    assert min(sent[1:]) >= 2
+    limited = sent[0][0]
+    # The other released requests keep the spread they drew; the new request and the limited one's retry wait.
+    released = [time for prompt, time in sent if prompt.startswith("Released") and prompt != limited]
+    assert len(released) == 2 and max(released) < .8
+    assert len(sent) == 5 and min(time for prompt, time in sent if prompt in (limited, "Later") and time > .2) >= 1.1
 
 
 def test_bizmap_graphs_extract_in_korean_with_business_entity_types(monkeypatch, tmp_path):
