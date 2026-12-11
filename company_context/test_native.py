@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
+from lightrag import LightRAG
 from starlette.testclient import TestClient
 
 from company_context.context import CallRefused, Corpus, build, close_engine, digest, engine, open_index, search
@@ -45,6 +46,23 @@ def test_default_entity_types_and_extraction_prompt_are_not_overridden(tmp_path)
             assert not config.get("addon_params", {}).get("entity_types")
         finally:
             await close_engine(rag)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", [OSError("closing failed"), asyncio.CancelledError()])
+def test_a_build_whose_engine_fails_to_close_leaves_no_index_a_search_opens(tmp_path, monkeypatch, failure):
+    async def fail(self):
+        raise failure
+
+    async def run():
+        models = SyntheticModels()
+        directory = tmp_path / "candidate"
+        monkeypatch.setattr(LightRAG, "finalize_storages", fail)
+        with pytest.raises(type(failure)):
+            await build(corpus([record(text="The pilot evaluation was completed.")]).snapshot, directory, models)
+        monkeypatch.undo()
+        with pytest.raises(FileNotFoundError):
+            await open_index(directory, models)
     asyncio.run(run())
 
 

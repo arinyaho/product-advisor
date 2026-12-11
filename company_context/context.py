@@ -1354,8 +1354,13 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
         await stop_model_calls(rag)
         yield ready, corpus, rag
     finally:
-        with stage("close_engine"):
-            await close_engine(rag)
+        try:
+            with stage("close_engine"):
+                await close_engine(rag)
+        except BaseException:
+            # ready.json marks a finished build, and a build whose engine did not close has not finished.
+            (directory / "ready.json").unlink(missing_ok=True)
+            raise
 
 
 async def open_index(directory, models):
