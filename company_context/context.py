@@ -48,6 +48,8 @@ MODEL_TIMEOUT_SECONDS = 180
 INDEX_EMBEDDING_BACKOFF = (30, 60, 120, 240)
 LOCAL_FALLBACK_TIMEOUT_SECONDS = 30
 CHAT_BACKOFF = (5,)
+# A text is at most one chunk or an entity or relation content LightRAG cuts to max_token_size, so a call stays under
+# 32 x 8192 tokens; no OpenRouter limit on a request's inputs was found or measured.
 EMBEDDING_TEXTS_PER_CALL = 32
 CHAT_FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call", "error", "refusal"}
 CHAT_NATIVE_STOPS = (None, "stop", "end_turn", "stop_sequence")
@@ -1208,7 +1210,7 @@ async def seed_responses(cache, stores, sources):
         for source in sources:
             for key, row in stored.get(source, {}).items():
                 if key not in cache._data:
-                    seeded.setdefault(key, row)
+                    seeded.setdefault(key, without_prompt(row))
     if seeded:
         cache._data.update(seeded)
         await set_all_update_flags(cache.namespace, workspace=cache.workspace)
@@ -1231,13 +1233,16 @@ async def point_seeded(rag, seeded):
         await set_all_update_flags(rag.llm_response_cache.namespace, workspace=rag.llm_response_cache.workspace)
 
 
+def without_prompt(row):
+    return {field: value for field, value in row.items() if field != "original_prompt"}
+
+
 async def drop_prompts(cache):
     """LightRAG 1.5.7 writes each cached response's prompt as `original_prompt` with no setting to omit it; cache lookups use the hashed key."""
     upsert = cache.upsert
 
     async def without_prompts(rows):
-        await upsert({key: {field: value for field, value in row.items() if field != "original_prompt"}
-                      for key, row in rows.items()})
+        await upsert({key: without_prompt(row) for key, row in rows.items()})
 
     cache.upsert = without_prompts
     stored = [row for row in cache._data.values() if "original_prompt" in row]

@@ -1994,7 +1994,7 @@ def test_a_batch_embeds_32_texts_per_call_and_stores_the_vector_each_text_has_al
     client.__aenter__.return_value = SimpleNamespace(post=post)
     root = tmp_path / "generation-1"
     root.mkdir(mode=0o700)
-    per_call = graph.context.EMBEDDING_TEXTS_PER_CALL
+    per_call = 32
     # Each marker makes one topic entity and two relations, so each vector store holds more than one call's texts.
     markers = [f"{chr(65 + i // 26)}{chr(65 + i % 26)}MARK" for i in range(per_call + 8)]
     with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
@@ -2106,6 +2106,19 @@ def test_a_generation_stores_no_prompt_in_its_response_cache_and_drops_those_an_
     later = json.loads(response_cache(second).read_text())
     assert rows.keys() < later.keys()
     assert all("original_prompt" not in row for row in later.values())
+
+
+def test_a_batch_seeding_responses_stored_with_prompts_keeps_none_of_them(tmp_path, profile):
+    MarkerModels.prompts = []
+    generation(tmp_path, "generation-1", [marker_record(1, "FIRSTMARK")], profile)
+    (tmp_path / "extraction-responses.json").write_text(json.dumps({
+        source: {key: {**row, "original_prompt": "Vendor update FIRSTMARK"} for key, row in rows.items()}
+        for source, rows in stored_responses(tmp_path).items()}))
+    MarkerModels.prompts.clear()
+    second = generation(tmp_path, "generation-2", [marker_record(1, "FIRSTMARK")], profile)
+    assert extractions() == []
+    assert all("original_prompt" not in row for row in json.loads(response_cache(second).read_text()).values())
+    assert all("original_prompt" not in row for rows in stored_responses(tmp_path).values() for row in rows.values())
 
 
 cache_passes = None
