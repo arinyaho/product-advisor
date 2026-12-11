@@ -1,19 +1,25 @@
 """A long-lived engine: one open generation answers many reads, and one build keeps its engine across batches."""
 import asyncio
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+import zlib
 
 import httpx
+import pytest
 
-from company_context import context
+from company_context import context, private_slack_graph as graph, project_claims
 from company_context.context import Models, build, close_engine, open_index, search
 from company_context.test_context import corpus, record
 from company_context.test_native import SyntheticModels
+from company_context.test_private_slack_graph import record as graph_record
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = {"chat_url": "http://models.invalid/v1", "embedding_url": "http://models.invalid/v1", **SyntheticModels.config}
@@ -51,6 +57,7 @@ READ_IN_A_NEW_PROCESS = """
 import asyncio, json, sys
 from company_context import context
 from company_context.test_native import SyntheticModels
+from company_context.test_private_slack_graph import record as graph_record
 
 async def main():
     corpus, rag = await context.open_index(sys.argv[1], SyntheticModels())
@@ -82,3 +89,195 @@ def test_a_read_opens_a_generation_without_the_stores_only_builds_use_and_writes
     reply = json.loads(process.stdout.splitlines()[-1])
     assert reply == {"held": {"llm_response_cache": 0, "full_docs": 0, "full_relations": 0}, "found": 1, "packed": 1}
     assert files(directory) == before
+
+
+ORGANIZATION, PROJECT = re.compile(r"\b[A-Z][a-z]+corp\b"), re.compile(r"\b[A-Z][a-z]+ Project\b")
+TOPICS = [("Northcorp", "Aurora Project"), ("Southcorp", "Aurora Project"), ("Eastcorp", "Borealis Project"),
+          ("Westcorp", "Borealis Project"), ("Northcorp", "Borealis Project"), ("Southcorp", "Aurora Project")]
+
+
+class FakeModels(BaseHTTPRequestHandler):
+    """Answers chat and embedding calls as a local model server would, from the text it is sent alone. A test sets
+    `failures` to have the next calls of a kind answer 500."""
+    failures = {"embedding": 0, "chat": 0}
+    lock = threading.Lock()
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        kind = "embedding" if self.path.endswith("/embeddings") else "chat"
+        with self.lock:
+            failing = self.failures[kind] > 0
+            self.failures[kind] -= failing
+        if failing:
+            return self.reply(500, {"error": {}})
+        if kind == "embedding":
+            return self.reply(200, {"data": [{"index": index, "embedding": vector(text)} for index, text in enumerate(body["input"])]})
+        prompt = body["messages"][-1]["content"]
+        if body["messages"][0]["content"] == context.ANSWER_PROMPT:
+            cited = re.search(context.CHUNK_ID, prompt)
+            content = f"The pilot moved ahead [{cited[0]}]." if cited else context.NO_ANSWER_REPLY
+        elif "---Input Text---" in prompt and "Based on the last extraction task" not in prompt:
+            text = prompt.partition("---Input Text---")[2]
+            organizations, projects = (list(dict.fromkeys(pattern.findall(text))) for pattern in (ORGANIZATION, PROJECT))
+            content = "\n".join([f"entity<|#|>{name}<|#|>Organization<|#|>{name} is a company in the pilot." for name in organizations]
+                                + [f"entity<|#|>{name}<|#|>Project<|#|>{name} is a pilot engagement." for name in projects]
+                                + [f"relation<|#|>{org}<|#|>{project}<|#|>수행<|#|>{org} carries out {project}."
+                                   for org in organizations for project in projects] + ["<|COMPLETE|>"])
+        elif "Description List:" in prompt:
+            content = "A summary of " + prompt.rpartition("Name:")[2].split("\n", 1)[0].strip()
+        else:
+            content = "<|COMPLETE|>"
+        self.reply(200, {"choices": [{"finish_reason": "stop", "message": {"content": content}}], "usage": {"cost": 0}})
+
+    def reply(self, status, value):
+        data = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def vector(text):
+    code = zlib.crc32(text.encode())
+    return [1., code % 7 / 10, code // 7 % 7 / 10, code // 49 % 7 / 10]
+
+
+@pytest.fixture(scope="module")
+def models(tmp_path_factory):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeModels)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    settings = tmp_path_factory.mktemp("settings")
+    settings.chmod(0o700)
+    url = f"http://127.0.0.1:{server.server_port}/v1"
+    graph.private_textbooks.write(settings / "settings.json", {
+        "chat_url": url, "embedding_url": url, "chat_model": "synthetic-chat", "embedding_model": "synthetic-embedding",
+        "dimensions": 4, "answer_model": "synthetic-answer"})
+    try:
+        yield settings
+    finally:
+        server.shutdown()
+
+
+@pytest.fixture(autouse=True)
+def answering():
+    yield
+    FakeModels.failures.update(embedding=0, chat=0)
+
+
+def topic_record(number):
+    organization, project = TOPICS[number - 1]
+    return {**graph_record(), "source_id": f"slack:{number}", "url": f"https://example.slack.com/archives/C123/p12{number}",
+            "text": f"{organization} reviewed the {project} pilot plan in meeting {number}."}
+
+
+async def write_claims(root, profile):
+    """Claims as a build's claim stage stores them, three for each Project a source names."""
+    models = graph.ConfiguredModels(graph.frozen_model(root, json.loads((root / "ready.json").read_text()), profile))
+    corpus, rag = await context.open_index(root / "index", models)
+    try:
+        named = await project_claims.project_names(corpus, rag, await rag.chunk_entity_relation_graph.get_all_nodes())
+    finally:
+        await close_engine(rag)
+    stage = project_claims.stage(models.config)
+    sources = {}
+    for source, names in named.items():
+        chunk = corpus.source_chunks[source][0]
+        claims = []
+        for name in names:
+            base = {"source_id": source, "chunk_id": chunk, "project": name, "quote": corpus.chunks[chunk]["text"], "unit_quote": None}
+            claims += [{**base, "attribute": "client", "value": "Example Agency " + source[-1]},
+                       {**base, "attribute": "participant_org", "value": {"name": "Example Lab " + source[-1], "role": "주관"}},
+                       {**base, "attribute": "total_budget", "value": 1_000_000 * int(source[-1])}]
+        sources[source] = {"stage": stage, "read": "x" * 64, "documents": [], "names": names, "status": "read", "claims": claims}
+    graph.private_textbooks.write(root / graph.CLAIMS, {"stage": stage, "sources": sources, "failures": {}})
+
+
+@pytest.fixture(scope="module", params=(1, 4))
+def published(request, models, tmp_path_factory):
+    """A published generation of six records, built at the parallelism the test runs with."""
+    root = tmp_path_factory.mktemp("graph") / "generation-1"
+    root.mkdir(mode=0o700)
+    profile = graph.configured_profile(str(models), graph.ANSWER_ROLES)
+    rows = [topic_record(number) for number in range(1, len(TOPICS) + 1)]
+    asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-1", "records": rows, "read_claims": False},
+                                  profile=profile, parallelism=request.param))
+    asyncio.run(write_claims(root, profile))
+    return SimpleNamespace(root=root, settings=models, parallelism=request.param)
+
+
+def command(published, name):
+    return [sys.executable, "-B", str(ROOT / "company_context" / "private_slack_graph.py"), "--root", str(published.root),
+            "--model-settings-root", str(published.settings), "--parallelism", str(published.parallelism), name]
+
+
+def one_shot(published, request):
+    """Today's reply: one engine process for the one request, its stdout line as it printed it."""
+    name, request = request["command"], {key: value for key, value in request.items() if key != "command"}
+    return subprocess.run(command(published, name), input=json.dumps(request), capture_output=True, text=True, cwd=ROOT).stdout
+
+
+class Reader:
+    """One long-lived read process."""
+
+    def __init__(self, published):
+        self.process = subprocess.Popen(command(published, "serve"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True, cwd=ROOT)
+        self.ready = self.process.stdout.readline()
+
+    def ask(self, request):
+        self.process.stdin.write(json.dumps(request) + "\n")
+        self.process.stdin.flush()
+        return self.process.stdout.readline()
+
+    def close(self):
+        self.process.stdin.close()
+        code = self.process.wait(timeout=60)
+        return code
+
+
+READS = [{"command": "search", "query": "Aurora Project pilot"},
+         {"command": "search", "query": "Aurora Project pilot", "exclude": ["slack:1"]},
+         {"command": "answer", "query": "Who reviewed the Borealis Project?"},
+         {"command": "answer", "query": "Who reviewed the Borealis Project?", "exclude": ["slack:3", "slack:4"]},
+         {"command": "projects"},
+         {"command": "projects", "exclude": ["slack:3", "slack:4", "slack:5"], "joined": [["Aurora Project", "Borealis Project"]]}]
+
+
+def test_one_read_process_answers_500_reads_as_today_s_commands_do(published):
+    expected = [one_shot(published, request) for request in READS]
+    replies = [json.loads(line) for line in expected]
+    assert all("error" not in reply for reply in replies), expected
+    assert replies[0]["results"] and replies[1]["results"] and replies[0] != replies[1]
+    assert replies[2]["status"] == "answered" and replies[2] != replies[3]
+    assert {name for project in replies[4]["projects"] for name in project["names"]} == {"Aurora Project", "Borealis Project"}
+    assert replies[4] != replies[5]
+    reader = Reader(published)
+    assert json.loads(reader.ready) == {"ready": True}
+    answered = [reader.ask(READS[number % len(READS)]) for number in range(500)]
+    assert reader.close() == 0
+    assert [line for number, line in enumerate(answered) if line != expected[number % len(READS)]] == []
+
+
+@pytest.mark.parametrize("kind, request_", [("embedding", READS[0]), ("chat", READS[2])])
+def test_a_read_whose_model_call_fails_replies_as_today_and_the_next_read_succeeds(published, kind, request_):
+    FakeModels.failures[kind] = 1
+    failed = one_shot(published, request_)
+    assert FakeModels.failures[kind] == 0 and failed != one_shot(published, request_)
+    reader = Reader(published)
+    FakeModels.failures[kind] = 1
+    assert reader.ask(request_) == failed
+    assert reader.ask(request_) == one_shot(published, request_)
+    reader.close()
+
+
+def test_a_read_process_answers_an_invalid_request_as_today_and_goes_on(published):
+    reader = Reader(published)
+    for request in ({"command": "search", "query": "x"}, {"command": "search", "query": "Aurora Project pilot", "exclude": "slack:1"},
+                    {"command": "build-batch"}, ["search"]):
+        assert json.loads(reader.ask(request))["error"] in ("invalid_query", "slack_graph_failed")
+    assert reader.ask(READS[0]) == one_shot(published, READS[0])
+    reader.close()

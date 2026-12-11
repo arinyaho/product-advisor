@@ -656,7 +656,9 @@ class Generation:
 
 
 @asynccontextmanager
-async def opened(root, request, *, profile):
+async def opened(root, request, *, profile, generation=None):
+    """Yield the request's own model-call object, bound to every model call it makes, its exclusions and `generation`, or
+    with none given, the generation at `root` opened for this request alone."""
     exclude = request.get("exclude", [])
     if not isinstance(exclude, list) or not all(isinstance(source, str) for source in exclude):
         raise context.InvalidQuery("exclude must be a list of source IDs")
@@ -664,11 +666,15 @@ async def opened(root, request, *, profile):
     if not ready_path.is_file():
         raise ValueError("Candidate not ready")
     models = ConfiguredModels(frozen_model(root, json.loads(ready_path.read_text()), profile))
-    corpus, rag = await context.open_index(root / "index", models)
-    try:
-        yield models, exclude, Generation(root, corpus, rag)
-    finally:
-        await context.close_engine(rag)
+    with context.calling(models):
+        if generation:
+            yield models, exclude, generation
+            return
+        corpus, rag = await context.open_index(root / "index", models)
+        try:
+            yield models, exclude, Generation(root, corpus, rag)
+        finally:
+            await context.close_engine(rag)
 
 
 def check_principal(corpus, workspace_sources):
@@ -676,10 +682,10 @@ def check_principal(corpus, workspace_sources):
         raise ValueError("Graph index source scope differs")
 
 
-async def search(root, request, *, profile=None, workspace_sources=False):
+async def search(root, request, *, profile=None, workspace_sources=False, generation=None):
     query, k = request.get("query"), request.get("k", 10)
     context.check_search(query, "mix", k)
-    async with opened(root, request, profile=profile) as (_, exclude, held):
+    async with opened(root, request, profile=profile, generation=generation) as (_, exclude, held):
         corpus = held.corpus
         check_principal(corpus, workspace_sources)
         result = await context.search(corpus, held.rag, query, "mix", k, exclude=exclude)
@@ -688,12 +694,12 @@ async def search(root, request, *, profile=None, workspace_sources=False):
         return safe_results(result, corpus, workspace_sources=workspace_sources)
 
 
-async def answer(root, request, *, profile=None, workspace_sources=False):
+async def answer(root, request, *, profile=None, workspace_sources=False, generation=None):
     if profile is None or not profile[1]["answer_model"]:
         raise ModelSettingsFailure("answer_model_unset")
     question = request.get("query")
     context.check_search(question, "mix", 1)
-    async with opened(root, request, profile=profile) as (models, exclude, held):
+    async with opened(root, request, profile=profile, generation=generation) as (models, exclude, held):
         corpus = held.corpus
         check_principal(corpus, workspace_sources)
         packed = await context.pack_context(corpus, held.rag, question, exclude=exclude)
@@ -703,18 +709,45 @@ async def answer(root, request, *, profile=None, workspace_sources=False):
         return {**await context.write_answer(models, question, packed["context"], number_by_chunk_id), **found}
 
 
-async def projects(root, request, *, profile=None, workspace_sources=False):
+async def projects(root, request, *, profile=None, workspace_sources=False, generation=None):
     joined = request.get("joined", [])
     if not (isinstance(joined, list) and len(joined) <= MAX_JOINED and all(
             isinstance(names, list) and len(names) <= MAX_JOINED_NAMES
             and all(isinstance(name, str) and len(name) <= MAX_NAME_CHARACTERS for name in names) for names in joined)):
         raise context.InvalidQuery(f"joined must be a list of at most {MAX_JOINED} lists of at most {MAX_JOINED_NAMES} "
                                    f"Project names of at most {MAX_NAME_CHARACTERS} characters")
-    async with opened(root, request, profile=profile) as (models, exclude, held):
+    async with opened(root, request, profile=profile, generation=generation) as (models, exclude, held):
         check_principal(held.corpus, workspace_sources)
         approved = held.approved(workspace_sources)
         return project_claims.projects(held.corpus, models.config, held.claims, await held.evidence(), exclude, joined,
                                        lambda row: row["source_id"] in approved)
+
+
+READS = {"search": (search, SEARCH_ROLES), "answer": (answer, ANSWER_ROLES), "projects": (projects, SEARCH_ROLES)}
+
+
+async def serve(root, settings_root, workspace_sources, requests, replies):
+    """Hold the generation at `root` open and answer each line of `requests`, a read command's request with its
+    `command`, with one line of `replies`, the line that command prints, until `requests` ends."""
+    def reply(value):
+        replies.write(json.dumps(value, ensure_ascii=False) + "\n")
+        replies.flush()
+
+    async with opened(root, {}, profile=configured_profile(settings_root, SEARCH_ROLES)) as (_, _, generation):
+        check_principal(generation.corpus, workspace_sources)
+        reply({"ready": True})
+        while line := await asyncio.to_thread(requests.readline):
+            name = "serve"
+            try:
+                request = json.loads(line)
+                if not isinstance(request, dict) or request.get("command") not in READS:
+                    raise ValueError("Invalid request")
+                name = request.pop("command")
+                read, roles = READS[name]
+                reply(await read(root, request, profile=configured_profile(settings_root, roles),
+                                 workspace_sources=workspace_sources, generation=generation))
+            except Exception as error:
+                reply(failure(root, name, error))
 
 
 def parse_args():
@@ -723,11 +756,11 @@ def parse_args():
     parser.add_argument("--model-settings-root")
     parser.add_argument("--parallelism", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--workspace-sources", action="store_true")
-    parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "projects", "profile"))
+    parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "projects", "profile", "serve"))
     return parser.parse_args()
 
 
-def main(args=None):
+def main(args=None, replies=None):
     args = args or parse_args()
     root = Path(args.root)
     if not root.is_absolute() or root.is_symlink():
@@ -739,12 +772,13 @@ def main(args=None):
     if args.command == "profile":
         profile_id, config = configured_profile(args.model_settings_root, ())
         return {"profile_id": profile_id, "claim_stage": project_claims.stage(runtime_config(config))}
+    if args.command == "serve":
+        return asyncio.run(serve(root, args.model_settings_root, args.workspace_sources, sys.stdin, replies))
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
-    reads = {"search": (search, SEARCH_ROLES), "answer": (answer, ANSWER_ROLES), "projects": (projects, SEARCH_ROLES)}
-    if args.command in reads:
-        read, roles = reads[args.command]
+    if args.command in READS:
+        read, roles = READS[args.command]
         return asyncio.run(read(root, request, profile=configured_profile(args.model_settings_root, roles),
                                 workspace_sources=args.workspace_sources))
     operation = build if args.command == "build" else build_batch
@@ -786,25 +820,28 @@ def record_failure(root, command, report):
         pass
 
 
+def failure(root, command, error):
+    """The reply to a command that raised `error`; a failure that is not classified is logged beside the root."""
+    if isinstance(error, BuildFailure):
+        record_failure(root, command, "\n".join(filter(None, (json.dumps({**error.result, **error.detail}), error.frames))))
+        return error.result
+    if isinstance(error, ModelSettingsFailure):
+        return {"error": error.code}
+    if isinstance(error, context.InvalidQuery):
+        return {"error": "invalid_query"}
+    record_failure(root, command, failure_frames(error))
+    return {"error": "slack_graph_failed", "exception": type(error).__name__}
+
+
 def cli(args):
+    replies = sys.stdout
     try:
         with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
-            output = main(args)
-        print(json.dumps(output, ensure_ascii=False))
-    except BuildFailure as failure:
-        record_failure(args.root, args.command,
-                       "\n".join(filter(None, (json.dumps({**failure.result, **failure.detail}), failure.frames))))
-        print(json.dumps(failure.result))
-        sys.exit(1)
-    except ModelSettingsFailure as failure:
-        print(json.dumps({"error": failure.code}))
-        sys.exit(1)
-    except context.InvalidQuery:
-        print(json.dumps({"error": "invalid_query"}))
-        sys.exit(1)
+            output = main(args, replies)
+        if args.command != "serve":
+            print(json.dumps(output, ensure_ascii=False))
     except Exception as error:
-        record_failure(args.root, args.command, failure_frames(error))
-        print(json.dumps({"error": "slack_graph_failed", "exception": type(error).__name__}))
+        print(json.dumps(failure(args.root, args.command, error)))
         sys.exit(1)
 
 
