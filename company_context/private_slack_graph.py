@@ -164,6 +164,13 @@ class ModelSettingsFailure(ValueError):
         self.code = code
 
 
+class BuildProcessRestart(Exception):
+    """A batch that only a new build process can build, from the generation the request names; `reason` says why."""
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class BuildFailure(RuntimeError):
     def __init__(self, code, index, detail=None, frames=""):
         super().__init__(code)
@@ -494,6 +501,8 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         """Plan over the previous generation only when context.build will reuse it with these models."""
         reuse = previous is not None and context.reusable(json.loads((previous / "ready.json").read_text()), prior, models,
                                                                    source["extraction_profile"])
+        if kept and kept.rag and not reuse:
+            raise BuildProcessRestart("previous_not_reusable")
         old_records = {row["source_id"]: row for row in prior["records"]} if reuse else {}
         unchanged, batch, retained, remaining = plan_batch(source["records"], old_records, context.directory(source["people"]),
                                                            context.directory(prior.get("people", {}) if reuse else {}))
@@ -586,7 +595,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         temporary.replace(root / "ready.json")
         published = True
         return counts
-    except ModelSettingsFailure:
+    except (ModelSettingsFailure, BuildProcessRestart):
         raise
     except Exception as error:
         detail = getattr(models, "failure_detail", None)
@@ -756,9 +765,9 @@ async def serve(root, settings_root, workspace_sources, requests, replies):
 async def serve_builds(folder, settings_root, parallelism, workspace_sources, requests, replies):
     """Keep one build's engine open across its batches. Answer each line of `requests`, a build-batch request that names
     its candidate `root`, a folder directly in `folder`, with one line of `replies`, the line build-batch prints, until
-    `requests` ends. After the first batch a request's `previous` must be the candidate this process completed last. A
-    batch that fails after it began to change the engine ends the process with status 1; the caller resumes from the last
-    published generation."""
+    `requests` ends. A batch that only a new process can build, because its `previous` is not the candidate this process
+    completed last or its engine cannot build on it, and a batch that fails after it began to change the engine, end the
+    process with status 1; the caller resumes from the last published generation."""
     def reply(value):
         replies.write(json.dumps(value, ensure_ascii=False) + "\n")
         replies.flush()
@@ -776,17 +785,17 @@ async def serve_builds(folder, settings_root, parallelism, workspace_sources, re
                 value = request.pop("root", None)
                 if not isinstance(value, str) or Path(value).parent != folder or Path(value).name == "..":
                     raise ValueError("root must name a folder in the build folder")
-                root = private_root(Path(value))
                 previous = request.get("previous")
                 if kept.rag and not (isinstance(previous, str) and Path(previous) == last):
-                    raise ValueError("previous must be the generation this process completed last")
+                    raise BuildProcessRestart("previous_not_last_completed")
+                root = private_root(Path(value))
                 profile = configured_profile(settings_root) if settings_root is not None else None
                 reply(await build_batch(root, request, profile=profile, parallelism=parallelism,
                                         workspace_sources=workspace_sources, kept=kept))
                 last, kept.changed = root, False
             except Exception as error:
                 reply(failure(root, "build-batch", error))
-                if kept.changed:
+                if kept.changed or isinstance(error, BuildProcessRestart):
                     return 1
     finally:
         if kept.rag:
@@ -877,6 +886,8 @@ def failure(root, command, error):
         return error.result
     if isinstance(error, ModelSettingsFailure):
         return {"error": error.code}
+    if isinstance(error, BuildProcessRestart):
+        return {"error": "build_process_restart", "reason": error.reason}
     if isinstance(error, context.InvalidQuery):
         return {"error": "invalid_query"}
     record_failure(root, command, failure_frames(error))

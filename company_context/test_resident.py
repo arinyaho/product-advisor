@@ -477,12 +477,40 @@ def test_a_build_process_refuses_a_request_before_it_changes_the_engine_as_today
     for root, request in ((built / "generation-2", "{"), (built / "generation-2", ["records"]),
                           (built / "generation-2", b'{"root": "\xff"}'),
                           (tmp_path / "generation-2", second), (built / "..", second),
-                          (built / "generation-2", batch_request(2, BATCHES[1], None)),
-                          (built / "generation-2", batch_request(2, BATCHES[1], expected / "generation-1")),
                           (built / "generation-2", {**second, "build": ""})):
         assert builder.ask(root, request)["error"] == "slack_graph_failed"
     assert not (built / "generation-2" / "index").exists()
     assert "error" not in builder.ask(built / "generation-2", second)
+    assert builder.close() == 0
+
+
+def other_generation(built):
+    shutil.copytree(built / "generation-1", built / "copy-1")
+    return built / "copy-1"
+
+
+def other_index_configuration(built):
+    ready = built / "generation-1" / "index" / "ready.json"
+    stored = json.loads(ready.read_text())
+    ready.write_text(json.dumps({**stored, "config": {**stored["config"], "chunk_characters": 1}}))
+    return built / "generation-1"
+
+
+@pytest.mark.parametrize("previous, reason", [(lambda built: None, "previous_not_last_completed"),
+                                              (other_generation, "previous_not_last_completed"),
+                                              (other_index_configuration, "previous_not_reusable")])
+def test_a_build_process_refuses_a_batch_only_a_new_process_can_build_and_exits(models, tmp_path, previous, reason):
+    """A new process builds the batch from the generation it names, so the caller's one rule is to start one."""
+    built = tmp_path / "kept"
+    built.mkdir(mode=0o700)
+    builder = Builder(models, 1, built)
+    assert "error" not in builder.ask(built / "generation-1", batch_request(1, BATCHES[0], None))
+    request = batch_request(2, BATCHES[1], previous(built))
+    assert builder.ask(built / "generation-2", request) == {"error": "build_process_restart", "reason": reason}
+    assert builder.process.wait(timeout=60) == 1
+    assert not (built / "generation-2" / "index").exists()
+    builder = Builder(models, 1, built)
+    assert "error" not in builder.ask(built / "generation-2", request)
     assert builder.close() == 0
 
 
