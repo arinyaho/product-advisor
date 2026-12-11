@@ -1,19 +1,25 @@
-"""Measure the engine's long-lived read process on a published generation: how long it takes to open, its memory once open
-and at its peak, and how long warm search, answer and projects requests take.
+"""Measure the engine's long-lived processes. `reads` measures the read process on a published generation: how long it
+takes to open, its memory once open and at its peak, and how long warm search, answer and projects requests take.
+`builds` builds the same records in batches twice, with one build-batch command per batch and with one build process, and
+reports each batch's stages and, for the build process, its memory after the batch.
 
     PYTHONPATH=. python eval/resident.py reads --records 800 --out DIR
     PYTHONPATH=. python eval/resident.py reads --generation DIR/800/generation --settings DIR/settings
+    PYTHONPATH=. python eval/resident.py builds --records 600 --out DIR
 
 The first form builds a synthetic generation of `--records` records under DIR with stage_timing's records and fake model
 server, at parallelism 16 (about 13 minutes for 800 records, 53 for 3,200), and writes synthetic claims, three for each
 Project a source names; the second measures a generation built that way. stage_timing's fake model server answers every
-model call, on the port the settings name.
+model call, on the port the settings name. `builds` sends all `--records` in each request, as Bizmap does, so each batch
+indexes the next records the engine plans for it, and deletes a generation once the next one is published.
 """
 import argparse
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import shutil
 import statistics
 import subprocess
 import sys
@@ -118,16 +124,86 @@ def reads(root, settings, repeat):
         process.wait()
 
 
+def build_batches(folder, settings, records, parallelism, kept):
+    """Build `records` batch by batch, each on the generation before it, through one build process if `kept`, else one
+    build-batch command each, and return a row for each batch."""
+    folder.mkdir(mode=0o700, parents=True)
+    command = [sys.executable, str(ENGINE), "--model-settings-root", str(settings), "--parallelism", str(parallelism)]
+    process = previous = None
+    if kept:
+        process = subprocess.Popen(command + ["--root", str(folder), "build-serve"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        if json.loads(process.stdout.readline()) != {"ready": True}:
+            raise SystemExit("The build process did not start")
+    rows = []
+    try:
+        while True:
+            root = folder / f"generation-{len(rows) + 1}"
+            request = {"revision": "a" * 64, "build": "resident", "read_claims": False, "records": records,
+                       **({"previous": str(previous)} if previous else {})}
+            started = time.perf_counter()
+            if kept:
+                process.stdin.write(json.dumps({**request, "root": str(root)}) + "\n")
+                process.stdin.flush()
+                reply = json.loads(process.stdout.readline())
+            else:
+                root.mkdir(mode=0o700)
+                reply = json.loads(subprocess.run(command + ["--root", str(root), "build-batch"], input=json.dumps(request),
+                                                  capture_output=True, text=True).stdout)
+            if "error" in reply:
+                raise SystemExit(f"Batch {len(rows) + 1} failed: {reply}")
+            row = {"batch": len(rows) + 1, "records": reply["source_count"], "chunks": reply["chunk_count"],
+                   "seconds": round(time.perf_counter() - started, 1),
+                   "generation_mib": round(sum(path.stat().st_size for path in root.rglob("*") if path.is_file()) / 2 ** 20)}
+            row.update({stage: reply["stages"].get(stage, {}).get("wall_seconds", 0) for stage in (
+                "open_storages", "previous_generation", "indexing", "storage_flush", "close_engine")})
+            if kept:
+                row.update(memory(process.pid))
+            rows.append(row)
+            print(json.dumps({"kept": kept, **row}), file=sys.stderr)
+            # Bizmap deletes a generation once the next is published.
+            if previous:
+                shutil.rmtree(previous)
+            previous = root
+            if not reply["remaining"]:
+                return rows
+    finally:
+        if process:
+            process.stdin.close()
+            process.wait()
+
+
+def builds(out, records, parallelism):
+    def measure(kept):
+        server, port = stage_timing.start_server(2560)
+        try:
+            folder = out / ("build-process" if kept else "build-batch")
+            write_settings(folder / "settings", port)
+            return build_batches(folder / "graph", folder / "settings", stage_timing.records(1, records), parallelism, kept)
+        finally:
+            server.terminate()
+
+    # Each run has its own fake model server and mostly waits on it, so the two run at once.
+    with ThreadPoolExecutor() as pool:
+        process, commands = pool.map(measure, (True, False))
+    return {"records": records, "parallelism": parallelism, "build_process": process, "build_batch_commands": commands}
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("reads",))
-    parser.add_argument("--records", type=int, help="build a synthetic generation of this many records first")
-    parser.add_argument("--out", type=Path, help="where --records builds the generation and its settings")
+    parser.add_argument("mode", choices=("reads", "builds"))
+    parser.add_argument("--records", type=int, help="reads: build a generation of this many records first; builds: build this many")
+    parser.add_argument("--out", type=Path, help="where --records builds and the settings go")
     parser.add_argument("--generation", type=Path)
     parser.add_argument("--settings", type=Path)
     parser.add_argument("--parallelism", type=int, default=16)
     parser.add_argument("--repeat", type=int, default=10)
     args = parser.parse_args()
+    if args.mode == "builds":
+        if not (args.records and args.out):
+            parser.error("builds needs --records and --out")
+        print(json.dumps(builds(args.out.resolve(), args.records, args.parallelism)))
+        return
     if (args.records is None) == (args.generation is None) or (args.records and not args.out) or (args.generation and not args.settings):
         parser.error("give --records with --out, or --generation with --settings")
     port = None
