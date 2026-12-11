@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import contextmanager
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -1346,6 +1347,34 @@ def test_a_batch_whose_model_call_failed_replies_with_that_failure_and_the_stage
         "error": "local_model_timeout", "processed_count": 1, "total_count": 2}
     assert {"total", "plan", "open_storages", "indexing", "extraction"} <= reply["stages"].keys()
     assert not {"storage_flush", "open_index"} & reply["stages"].keys() and not (root / "index").exists()
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_batch_whose_embedding_failed_replies_with_that_failure_and_closes_without_embedding_again(tmp_path, parallelism,
+                                                                                                    profile):
+    class Failing(MarkerModels):
+        failed = False
+
+        async def embed(self, texts):
+            if self.failed:
+                raise context.CallRefused("A previous request failed")
+            self.failed, self.failure_code = True, "local_model_timeout"
+            raise RuntimeError("synthetic embedding failure")
+
+    root = tmp_path / "generation-1"
+    root.mkdir(mode=0o700)
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
+    log = StringIO()
+    handler = logging.StreamHandler(log)
+    logging.getLogger("lightrag").addHandler(handler)
+    try:
+        with patch.object(graph, "ConfiguredModels", Failing), pytest.raises(graph.BuildFailure) as raised:
+            asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "records": records,
+                                                 "read_claims": False}, parallelism=parallelism, profile=profile))
+    finally:
+        logging.getLogger("lightrag").removeHandler(handler)
+    assert raised.value.result["error"] == "local_model_timeout" and not (root / "index").exists()
+    assert "Failed to finalize" not in log.getvalue()
 
 
 def test_an_embedding_the_backup_answers_counts_as_a_backup_call_under_the_stage_that_made_it(tmp_path, tmp_path_factory):

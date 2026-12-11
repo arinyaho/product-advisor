@@ -1114,8 +1114,8 @@ async def written_once(rag):
     LightRAG writes every changed store after each document and the JSON stores rewrite themselves whole, so a batch's
     writes would grow with its documents times the size of its graph. Held writes stay in memory, so the stores on disk
     are no checkpoint: only a build whose caller removes a failed or stopped candidate and never resumes it may hold
-    them. Indexing that fails or is cancelled writes nothing, and drops what the vector stores hold so that closing the
-    engine does not embed it."""
+    them. Indexing that fails or is cancelled writes nothing; it, or the write itself failing, drops what the vector stores
+    hold so that closing the engine does not embed it."""
     storages = rag._index_storages()
 
     async def held(*_, **__):
@@ -1129,16 +1129,18 @@ async def written_once(rag):
     for storage in storages:
         storage.index_done_callback = held
     rag._flush_storages = held
+    holding = True
     try:
         yield
-    except BaseException:
         release()
+        holding = False
+        await LightRAG._flush_storages(rag, storages)
+    except BaseException:
+        if holding:
+            release()
         for storage in storages:
             await storage.drop_pending_index_ops()
         raise
-    release()
-    with stage("indexing"):
-        await LightRAG._flush_storages(rag, storages)
 
 
 async def reporting(work, report):
