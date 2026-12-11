@@ -442,8 +442,12 @@ class Models:
                 row["status"] == "rate_limited_cost_reserved"
                 and row.get("endpoint") == "/embeddings" and row.get("http_status") == 429
             ) or (
+                row["status"] == "embedding_retry_cost_reserved" and row.get("endpoint") == "/embeddings"
+                and row.get("http_status") in TRANSIENT_STATUSES
+            ) or (
                 row["status"] == "chat_retry_cost_reserved" and row.get("endpoint") == "/chat/completions"
-                and (row.get("http_status") == 200 and retryable_chat_reply(row) or row.get("error_type") in CHAT_TIMEOUTS)
+                and (row.get("http_status") == 200 and retryable_chat_reply(row) or row.get("error_type") in CHAT_TIMEOUTS
+                     or row.get("http_status") in (*TRANSIENT_STATUSES, 429, 529))
             )
         }
         for call, row in latest.items():

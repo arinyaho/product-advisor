@@ -1108,6 +1108,38 @@ def test_a_batch_whose_model_call_answers_503_on_every_attempt_fails_with_its_st
     assert len(sent) == 3
 
 
+@pytest.mark.parametrize("kind, status", (("chat", 429), ("chat", 529), ("chat", 503), ("embedding", 503)))
+def test_a_ledger_holding_a_retried_attempt_refuses_no_later_call(tmp_path, monkeypatch, kind, status):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    sent = []
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        sent.append(url)
+        if len(sent) == 1:
+            return httpx.Response(status, request=request, json={"error": {}})
+        if url.endswith("/embeddings"):
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": [1.] * graph.private_textbooks.OPENROUTER_DEFAULT["dimensions"]}
+                for index in range(len(json["input"]))]})
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": "synthetic result"}}]})
+
+    def call(models):
+        return asyncio.run(models.extract("Synthetic prompt") if kind == "chat" else models.embed(["synthetic input"]))
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    ledger = tmp_path / "receipts.jsonl"
+    models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True, receipts=ledger)
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        call(models)
+        restarted = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True, receipts=ledger)
+        assert not restarted.failed and restarted.spend.cost == pytest.approx(models.spend.cost)
+        call(restarted)
+    assert len(sent) == 3
+
+
 def test_native_batch_reopens_previous_and_extracts_only_new_source(tmp_path, profile):
     prompts = []
 
