@@ -471,8 +471,7 @@ def served(tmp_path, monkeypatch, capsys, claim, parallelism=1):
     client = AsyncMock()
     client.__aenter__.return_value = SimpleNamespace(post=post)
     monkeypatch.setattr(graph.os, "umask", lambda _: None)
-    # A 503 here stands for an outage that outlasts the 5xx retry test_private_slack_graph covers, so each read is sent once.
-    monkeypatch.setattr(graph.context, "TRANSIENT_STATUSES", ())
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
 
     def run(command, name, request):
         monkeypatch.setattr(sys, "stdin", StringIO(json.dumps(request, ensure_ascii=False)))
@@ -502,7 +501,7 @@ def test_a_failed_claim_call_publishes_the_batch_and_neither_replies_nor_the_log
     built = run("build-batch", "generation-1", batch)
     reply = json.loads(built)
     assert (reply["remaining"], reply["claims_remaining"], reply["claims_error"]) == (0, 1, "local_model_http_error")
-    assert (generations / "generation-1" / "ready.json").is_file() and asked == ["read", "failed"]
+    assert (generations / "generation-1" / "ready.json").is_file() and asked == ["read"] + ["failed"] * (graph.RETRIES + 1)
     shown_projects = run("projects", "generation-1", {"exclude": []})
     [project] = json.loads(shown_projects)["projects"]
     assert project["formal_name"] == shown(DOCUMENT, value=FORMAL, quote=NAMED)
@@ -514,7 +513,7 @@ def test_a_failed_claim_call_publishes_the_batch_and_neither_replies_nor_the_log
 
     failing[0] = False
     reply = json.loads(run("build-batch", "generation-2", batch | {"previous": str(generations / "generation-1")}))
-    assert (reply["claims_remaining"], reply["claims_error"], asked[2:]) == (0, None, ["read"])
+    assert (reply["claims_remaining"], reply["claims_error"], asked[graph.RETRIES + 2:]) == (0, None, ["read"])
     assert json.loads(run("projects", "generation-2", {}))["pending_sources"] == 0
 
 
@@ -625,26 +624,27 @@ async def until(condition, sleep=asyncio.sleep):
 
 def test_an_endpoint_failure_while_another_sources_call_waits_out_its_limit_names_neither_source(
         tmp_path, monkeypatch, capsys):
-    sent, limited, failed = [], [], []
+    failed, limited, attempts = [], [], graph.RETRIES + 1
 
     async def claim(prompt, system):
         if THREAD["text"] in prompt:
-            sent.append(prompt)
-            await until(lambda: len(limited) == len(sent))
             failed.append(prompt)
+            # The last attempt fails once the other call is limited, so the limit's pause never delays an attempt.
+            if len(failed) % attempts == 0:
+                await until(lambda: len(limited) == len(failed) // attempts)
             return unavailable()
-        await until(lambda: len(sent) > len(limited))
+        await until(lambda: len(failed) == attempts * (len(limited) + 1))
         limited.append(prompt)
         return httpx.Response(429, headers={"Retry-After": "30"}, json={"error": {"message": "limited"}})
 
     run = served(tmp_path, monkeypatch, capsys, claim, parallelism=2)
     batch, previous = {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]}, {}
     for number in (1, 2):
-        run("build-batch", f"generation-{number}", batch | previous)
+        built = json.loads(run("build-batch", f"generation-{number}", batch | previous))
         previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
-    assert (len(limited), len(failed)) == (2, 2)
-    reply = json.loads(run("projects", "generation-2", {}))
-    assert (reply["failed_sources"], reply["pending_sources"]) == ([], 2)
+        reply = json.loads(run("projects", f"generation-{number}", {}))
+        assert (built["claims_error"], reply["failed_sources"], reply["pending_sources"]) == ("local_model_http_error", [], 2)
+    assert (len(limited), len(failed)) == (2, 2 * attempts)
 
 
 @pytest.mark.parametrize("parallelism", (1, 2))
@@ -654,7 +654,9 @@ def test_an_endpoint_outage_over_several_batches_names_no_source(tmp_path, monke
 
     async def claim(prompt, system):
         sent.append(prompt)
-        await until(lambda: len(sent) % parallelism == 0)
+        # Each attempt fails once the other attempts of its round are sent, so a round's calls are all in flight first.
+        round_sent = -(-len(sent) // parallelism) * parallelism
+        await until(lambda: len(sent) >= round_sent)
         return unavailable()
 
     run = served(tmp_path, monkeypatch, capsys, claim, parallelism=parallelism)
@@ -664,7 +666,7 @@ def test_an_endpoint_outage_over_several_batches_names_no_source(tmp_path, monke
         previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
         reply = json.loads(run("projects", f"generation-{number}", {}))
         assert (built["claims_error"], reply["failed_sources"], reply["pending_sources"]) == ("local_model_http_error", [], 2)
-    assert len(sent) == count * parallelism
+    assert len(sent) == count * parallelism * (graph.RETRIES + 1)
 
 
 def test_a_one_chunk_reply_cut_off_before_its_first_line_fails_only_its_own_source(tmp_path, monkeypatch, capsys):
@@ -889,7 +891,7 @@ def test_an_endpoint_that_rejects_every_call_names_no_source_when_another_call_f
         built = json.loads(run("build-batch", f"generation-{number}", batch | previous))
         previous = after(tmp_path, number)
         outcomes.append((built["claims_error"], json.loads(run("projects", f"generation-{number}", {}))["failed_sources"]))
-    assert sorted(asked) == sorted(row["title"] for row in (DOCUMENT, THREAD, other))
+    assert sorted(asked) == sorted([DOCUMENT["title"], THREAD["title"]] + [other["title"]] * (graph.RETRIES + 1))
     assert outcomes == [("local_model_http_error", [])] * 3
 
 
