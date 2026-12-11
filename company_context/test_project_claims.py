@@ -624,7 +624,7 @@ async def until(condition, sleep=asyncio.sleep):
 
 def test_an_endpoint_failure_while_another_sources_call_waits_out_its_limit_names_neither_source(
         tmp_path, monkeypatch, capsys):
-    failed, limited, attempts = [], [], graph.RETRIES + 1
+    failed, limited, finals, attempts = [], [], [], graph.RETRIES + 1
 
     async def claim(prompt, system):
         if THREAD["text"] in prompt:
@@ -632,6 +632,7 @@ def test_an_endpoint_failure_while_another_sources_call_waits_out_its_limit_name
             # The last attempt fails once the other call is limited, so the limit's pause never delays an attempt.
             if len(failed) % attempts == 0:
                 await until(lambda: len(limited) == len(failed) // attempts)
+                finals.append(len(limited))
             return unavailable()
         await until(lambda: len(failed) == attempts * (len(limited) + 1))
         limited.append(prompt)
@@ -644,7 +645,8 @@ def test_an_endpoint_failure_while_another_sources_call_waits_out_its_limit_name
         previous = {"previous": str(tmp_path / "generations" / f"generation-{number}")}
         reply = json.loads(run("projects", f"generation-{number}", {}))
         assert (built["claims_error"], reply["failed_sources"], reply["pending_sources"]) == ("local_model_http_error", [], 2)
-    assert (len(limited), len(failed)) == (2, 2 * attempts)
+    # Each build's last attempt failed only after that build's call was limited.
+    assert (len(limited), len(failed), finals) == (2, 2 * attempts, [1, 2])
 
 
 @pytest.mark.parametrize("parallelism", (1, 2))
