@@ -41,6 +41,7 @@ from company_context import keywords, ontology
 ENGINE_VERSION = "1.5.7"
 MODEL_TIMEOUT_SECONDS = 180
 INDEX_EMBEDDING_BACKOFF = (30, 60, 120, 240)
+CHAT_BACKOFF = (5,)
 EMBEDDING_TEXTS_PER_CALL = 32
 CHAT_FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call", "error", "refusal"}
 CHAT_NATIVE_STOPS = (None, "stop", "end_turn", "stop_sequence")
@@ -531,7 +532,7 @@ class Models:
                     await asyncio.sleep(1)
                     backoffs = INDEX_EMBEDDING_BACKOFF
                 else:
-                    backoffs = (5,)
+                    backoffs = CHAT_BACKOFF
                 for backoff in backoffs:
                     output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback, source_call=source_call)
                     if delay is None:
@@ -541,6 +542,18 @@ class Models:
                         await asyncio.sleep(delay)
             output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback, source_call=source_call)
             return output
+
+    def call_seconds(self, kind):
+        """Return the longest one `request` of `kind` can take, its attempts and waits included."""
+        if not self.ingestion:
+            return MODEL_TIMEOUT_SECONDS
+        if kind == "chat":
+            return MODEL_TIMEOUT_SECONDS * (len(CHAT_BACKOFF) + 1) + sum(CHAT_BACKOFF)
+        if self.authorize and self.config.get("external_provider") == "openrouter":
+            retries = len(INDEX_EMBEDDING_BACKOFF)
+            # A numeric Retry-After can stretch each wait to the last backoff.
+            return 1 + MODEL_TIMEOUT_SECONDS * (retries + 1) + INDEX_EMBEDDING_BACKOFF[-1] * retries
+        return MODEL_TIMEOUT_SECONDS
 
     def authorize_dispatch(self):
         if self.authorize:
@@ -917,10 +930,8 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
         prompts = environment("PROMPT_DIR", str(prompt_directory))
     paced_embedding = (building and getattr(models, "ingestion", False) and getattr(models, "authorize", None)
                        and models.config.get("external_provider") == "openrouter")
-    embedding_timeout = MODEL_TIMEOUT_SECONDS
-    if paced_embedding:
-        retries = len(INDEX_EMBEDDING_BACKOFF)
-        embedding_timeout = 1 + MODEL_TIMEOUT_SECONDS * (retries + 1) + INDEX_EMBEDDING_BACKOFF[-1] * retries
+    # LightRAG stops a call at twice its timeout, so a call's own retries always finish first.
+    call_seconds = getattr(models, "call_seconds", None) if building else None
 
     async def embed(texts):
         return await models.embed(texts)
@@ -941,7 +952,8 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
             llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else min(parallelism, 4),
             max_parallel_insert=parallelism, embedding_batch_num=EMBEDDING_TEXTS_PER_CALL,
             **options,
-            default_embedding_timeout=embedding_timeout,
+            default_embedding_timeout=call_seconds("embedding") if call_seconds else MODEL_TIMEOUT_SECONDS,
+            default_llm_timeout=call_seconds("chat") if call_seconds else MODEL_TIMEOUT_SECONDS,
             enable_llm_cache=building, enable_llm_cache_for_entity_extract=building,
         )
 

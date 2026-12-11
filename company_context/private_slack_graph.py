@@ -100,15 +100,19 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
         if not self.ingestion:
             return await super()._request_once(kind, endpoint, payload, backoff, fallback, **options)
         loop = asyncio.get_running_loop()
+        pause = 0
+        # One call has RETRIES + 1 attempts whatever transient failures it meets, so call_seconds bounds it. A timeout or
+        # a retryable reply takes the one `backoff` retry Models.request would give it, and Models.request sends no more.
         for attempt in range(RETRIES + 1):
             with context.clock_row(kind + "_retries") if attempt else nullcontext():
+                if pause:
+                    await asyncio.sleep(pause)
                 while (remaining := self.cooldown_until - loop.time()) > 0 and not self.failed:
                     try:
                         await asyncio.wait_for(self.model_failed.wait(), remaining)
                     except TimeoutError:
                         await asyncio.sleep(uniform(0, COOLDOWN_RELEASE_SPREAD))
-            # An embedding endpoint with a backup leaves a 5xx to the backup, which answers without a wait.
-            retry = attempt < RETRIES and (kind == "chat" or not self.embedding_backup)
+            retry = attempt < RETRIES
             limited = False
 
             def wait(headers, attempt=attempt):
@@ -116,10 +120,23 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
                 limited = True
                 return self.retry_wait(headers, attempt)
 
+            # An embedding endpoint with a backup leaves a 5xx to the backup, which answers without a wait.
             output, delay = await super()._request_once(
-                kind, endpoint, payload, backoff, fallback, retry_wait=wait if retry else None, **options)
-            if delay is None or not limited:
-                return output, delay
+                kind, endpoint, payload, backoff if retry else None, fallback,
+                retry_wait=wait if retry and (kind == "chat" or not self.embedding_backup) else None, **options)
+            if delay is None:
+                return output, None
+            if limited:
+                pause = 0
+            else:
+                pause, backoff = delay, None
+
+    def call_seconds(self, kind):
+        if not self.ingestion:
+            return super().call_seconds(kind)
+        # Before each attempt a call may wait out the shared pause and its release spread; the backup's one attempt
+        # replaces the primary's retries, and a `backoff` wait is shorter than the pause.
+        return (RETRIES + 1) * (context.MODEL_TIMEOUT_SECONDS + MAX_RETRY_WAIT + COOLDOWN_RELEASE_SPREAD)
 
     def retry_wait(self, headers, attempt):
         value = headers.get("Retry-After", "")

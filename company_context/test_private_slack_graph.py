@@ -1056,8 +1056,8 @@ def test_a_chat_retry_caps_attempts_and_long_waits(monkeypatch, retry_after, exp
     assert models.failure_code == "local_model_rate_limit"
 
 
-def build_answering_5xx(root, profile, endpoint, failures, status=503):
-    """Build a batch whose first `failures` requests to `endpoint` answer `status`; return the reply and those requests."""
+def build_answering_5xx(root, profile, endpoint, failures, status=503, seconds=0):
+    """Build a batch whose first `failures` requests to `endpoint` answer `status` after `seconds`; return the reply and those requests."""
     sent = []
 
     async def post(url, json, headers):
@@ -1065,6 +1065,7 @@ def build_answering_5xx(root, profile, endpoint, failures, status=503):
         if url.endswith(endpoint):
             sent.append(url)
             if len(sent) <= failures:
+                await asyncio.sleep(seconds)
                 return httpx.Response(status, request=request, json={"error": {}})
         if url.endswith("/embeddings"):
             return httpx.Response(200, request=request, json={"data": [
@@ -1106,6 +1107,51 @@ def test_a_batch_whose_model_call_answers_503_on_every_attempt_fails_with_its_st
     assert {key: value for key, value in reply.items() if key in ("error", "http_status", "model_role", "key_source")} == {
         "error": "local_model_http_error", "http_status": 503, "model_role": role, "key_source": "none"}
     assert len(sent) == 3
+
+
+@pytest.mark.parametrize("endpoint, role, status", (("/chat/completions", "chat", 503), ("/embeddings", "embedding", 504)))
+def test_a_batch_whose_slow_5xx_persists_fails_with_its_last_answer(tmp_path, monkeypatch, profile, endpoint, role, status):
+    original_wait_for = asyncio.wait_for
+
+    async def scaled_wait_for(awaitable, timeout):
+        # LightRAG enforces its per-call deadline through wait_for; a thousandth of it keeps the build fast.
+        return await original_wait_for(awaitable, timeout / 1000 if timeout is not None and timeout >= 30 else timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", scaled_wait_for)
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    # On the same scale each answer arrives after 170 seconds, just inside the 180-second HTTPX timeout.
+    reply, sent = build_answering_5xx(tmp_path / "generation", profile, endpoint, 100, status, seconds=.17)
+    assert {key: value for key, value in reply.items() if key in ("error", "http_status", "model_role", "key_source")} == {
+        "error": "local_model_http_error", "http_status": status, "model_role": role, "key_source": "none"}
+    assert len(sent) == 3
+
+
+@pytest.mark.parametrize("answers, sends, failure_code", (
+    ((503, 503, "timeout", 503, 503, 503), 3, "local_model_timeout"),
+    (("timeout", 503, 503, 503, 503), 3, "local_model_http_error"),
+    (("timeout", "timeout", 200), 2, "local_model_timeout"),
+))
+def test_one_chat_call_has_three_attempts_whatever_transient_failures_it_meets(monkeypatch, answers, sends, failure_code):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
+    sent = []
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        sent.append(url)
+        answer = answers[len(sent) - 1]
+        if answer == "timeout":
+            raise httpx.ReadTimeout("synthetic", request=request)
+        return httpx.Response(answer, request=request, json={"error": {}} if answer != 200 else {"choices": [
+            {"finish_reason": "stop", "message": {"content": "synthetic result"}}]})
+
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        with pytest.raises(RuntimeError):
+            asyncio.run(models.extract("Synthetic prompt"))
+    assert (len(sent), models.failure_code) == (sends, failure_code)
 
 
 @pytest.mark.parametrize("kind, status", (("chat", 429), ("chat", 529), ("chat", 503), ("embedding", 503)))
