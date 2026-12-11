@@ -325,12 +325,13 @@ def changed(number, text):
     return {**topic_record(number), "text": text}
 
 
-# Three batches: four new sources; one source edited and two added; one withdrawn and one collected again unchanged.
+# Three batches: four new sources; one source edited and two added; one withdrawn, one edited and one collected again unchanged.
 BATCHES = [[topic_record(number) for number in (1, 2, 3, 4)],
            [topic_record(1), changed(2, "Southcorp paused the Aurora Project pilot after meeting 2."), topic_record(3),
             topic_record(4), topic_record(5), topic_record(6)],
            [{**topic_record(1), "collected_at": "2026-03-01T00:00:00+00:00"},
-            changed(2, "Southcorp paused the Aurora Project pilot after meeting 2."), topic_record(4), topic_record(5),
+            changed(2, "Southcorp paused the Aurora Project pilot after meeting 2."),
+            changed(4, "Westcorp moved the Borealis Project pilot to the spring after meeting 4."), topic_record(5),
             topic_record(6)]]
 
 
@@ -446,6 +447,8 @@ def test_a_build_process_writes_each_batch_s_generation_as_today_s_batches_do(mo
         reply = builder.ask(root, batch_request(number, records, previous))
         assert all(files(path) == digests for path, digests in published.items())
         stages, today_stages = reply.pop("stages"), today[number - 1].pop("stages")
+        # A batch writes its stores once, also when it withdraws records.
+        assert stages["storage_flush"]["count"] == today_stages["storage_flush"]["count"] == 1
         # From the second batch on the stores are open already, and only pointed at the new generation.
         assert number == 1 or stages["open_storages"]["wall_seconds"] < today_stages["open_storages"]["wall_seconds"]
         reply["responses"] = without_times(json.loads((built / graph.RESPONSE_STORE).read_text()))

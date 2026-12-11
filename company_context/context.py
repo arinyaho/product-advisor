@@ -1210,8 +1210,8 @@ def save_responses(store, directory, requested_snapshot):
 
 @asynccontextmanager
 async def written_once(rag):
-    """LightRAG 1.5.7 writes every changed store after each document and its JSON stores rewrite themselves whole, so a
-    batch's writes grow with its documents times the size of its graph. Closing the engine embeds whatever the vector
+    """LightRAG 1.5.7 writes every store after each document it indexes or deletes and after each repair of the graph, and
+    its JSON stores rewrite themselves whole, so a batch's writes grow with its documents times the size of its graph. Closing the engine embeds whatever the vector
     stores still buffer, so a failed batch drops that buffer first."""
     storages = rag._index_storages()
 
@@ -1269,7 +1269,7 @@ async def build(snapshot, directory, models, previous=None, **options):
 async def building(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, response_stores=None,
                    requested_snapshot=None, write_once=False, kept=None):
     """Yield the completed build's `ready`, its corpus and its engine, its model calls stopped and its stores still open; the engine closes when the block ends.
-    With `write_once` the stores on disk are no checkpoint until indexing succeeds: the caller must remove the candidate
+    With `write_once` the stores on disk are no checkpoint until withdrawal and indexing succeed: the caller must remove the candidate
     when the build fails or stops and never resume it.
     With a `kept` engine the engine stays open and its model calls running: the first build opens it, and each later one
     must build on the generation the one before completed, whose stores it holds, and writes them all into `directory`."""
@@ -1369,50 +1369,49 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
             with stage("seed_responses"):
                 seeded = await seed_responses(rag.llm_response_cache, response_stores,
                                               [row["source_id"] for row in requested_snapshot["records"]])
-        if old:
-            with stage("previous_generation"):
-                await verify_chunks(old, rag)
-                await withdraw(rag, sorted(withdrawn))
-            if getattr(models, "failed", False) or getattr(models, "access_denied", False):
-                raise ValueError("Model processing failed; this candidate cannot be published")
-        if options:
-            # The pipeline deduplicates inputs by text. Use unique IDs as dispatch
-            # keys so identical source bodies keep separate provenance.
-            identities = list(sources)
-            if resume:
-                refusal = await commit_manual_retry_request(
-                    await get_namespace_data("pipeline_status", workspace=workspace),
-                    get_namespace_lock("pipeline_status", workspace=workspace),
-                    await get_pipeline_ingress(workspace), uuid4().hex, {},
-                )
-                if refusal is not None:
-                    raise ValueError("LightRAG refused recovery of the copied checkpoint")
-            else:
-                await rag.apipeline_enqueue_documents(identities, ids=identities, process_options="C")
+        async with written_once(rag) if write_once else nullcontext():
+            if old:
+                with stage("previous_generation"):
+                    await verify_chunks(old, rag)
+                    await withdraw(rag, sorted(withdrawn))
+                if getattr(models, "failed", False) or getattr(models, "access_denied", False):
+                    raise ValueError("Model processing failed; this candidate cannot be published")
+            if options:
+                # The pipeline deduplicates inputs by text. Use unique IDs as dispatch
+                # keys so identical source bodies keep separate provenance.
+                identities = list(sources)
+                if resume:
+                    refusal = await commit_manual_retry_request(
+                        await get_namespace_data("pipeline_status", workspace=workspace),
+                        get_namespace_lock("pipeline_status", workspace=workspace),
+                        await get_pipeline_ingress(workspace), uuid4().hex, {},
+                    )
+                    if refusal is not None:
+                        raise ValueError("LightRAG refused recovery of the copied checkpoint")
+                else:
+                    await rag.apipeline_enqueue_documents(identities, ids=identities, process_options="C")
 
-            async def report():
-                statuses = await rag.doc_status.get_by_ids(identities)
-                completed = sum(row is not None and row.get("status") == "processed" for row in statuses)
-                progress = {"completed_sources": len(corpus.records) - len(identities) + completed,
-                            "total_sources": len(corpus.records), "model_calls": models.calls}
-                (directory / "progress.json").write_text(json.dumps(progress))
+                async def report():
+                    statuses = await rag.doc_status.get_by_ids(identities)
+                    completed = sum(row is not None and row.get("status") == "processed" for row in statuses)
+                    progress = {"completed_sources": len(corpus.records) - len(identities) + completed,
+                                "total_sources": len(corpus.records), "model_calls": models.calls}
+                    (directory / "progress.json").write_text(json.dumps(progress))
 
-            async with written_once(rag) if write_once else nullcontext():
                 with stage("indexing"):
                     await reporting(rag.apipeline_process_enqueue_documents(), report)
                 await report()
                 if getattr(models, "failed", False) or getattr(models, "saw_access_denial", False):
                     raise ValueError("Model processing failed; this candidate cannot be published")
                 await point_seeded(rag, seeded)
-        else:
-            # completed_sources counts whole sources; model_calls also moves while one source is inserted.
-            progress = {"completed_sources": len(corpus.records) - len(pending), "total_sources": len(corpus.records)}
+            else:
+                # completed_sources counts whole sources; model_calls also moves while one source is inserted.
+                progress = {"completed_sources": len(corpus.records) - len(pending), "total_sources": len(corpus.records)}
 
-            async def report():
-                progress["model_calls"] = models.calls
-                (directory / "progress.json").write_text(json.dumps(progress))
+                async def report():
+                    progress["model_calls"] = models.calls
+                    (directory / "progress.json").write_text(json.dumps(progress))
 
-            async with written_once(rag) if write_once else nullcontext():
                 for position, source_id in enumerate(pending, len(corpus.records) - len(pending) + 1):
                     chunks = [corpus.render(corpus.chunks[key]) for key in corpus.source_chunks[source_id]]
                     with stage("indexing"):
