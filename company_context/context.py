@@ -41,6 +41,7 @@ from company_context import keywords, ontology
 ENGINE_VERSION = "1.5.7"
 MODEL_TIMEOUT_SECONDS = 180
 INDEX_EMBEDDING_BACKOFF = (30, 60, 120, 240)
+LOCAL_FALLBACK_TIMEOUT_SECONDS = 30
 CHAT_BACKOFF = (5,)
 EMBEDDING_TEXTS_PER_CALL = 32
 CHAT_FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call", "error", "refusal"}
@@ -551,8 +552,8 @@ class Models:
             return MODEL_TIMEOUT_SECONDS * (len(CHAT_BACKOFF) + 1) + sum(CHAT_BACKOFF)
         if self.authorize and self.config.get("external_provider") == "openrouter":
             retries = len(INDEX_EMBEDDING_BACKOFF)
-            # A numeric Retry-After can stretch each wait to the last backoff.
-            return 1 + MODEL_TIMEOUT_SECONDS * (retries + 1) + INDEX_EMBEDDING_BACKOFF[-1] * retries
+            # A numeric Retry-After can stretch each wait to the last backoff, and the first 429 may also try the local fallback.
+            return 1 + MODEL_TIMEOUT_SECONDS * (retries + 1) + LOCAL_FALLBACK_TIMEOUT_SECONDS + INDEX_EMBEDDING_BACKOFF[-1] * retries
         return MODEL_TIMEOUT_SECONDS
 
     def authorize_dispatch(self):
@@ -636,7 +637,7 @@ class Models:
                     if response.status_code == 429 and fallback:
                         self.authorize_dispatch()
                         try:
-                            local = await client.post(fallback + endpoint, json={"model": payload["model"], "input": payload["input"]}, timeout=30)
+                            local = await client.post(fallback + endpoint, json={"model": payload["model"], "input": payload["input"]}, timeout=LOCAL_FALLBACK_TIMEOUT_SECONDS)
                             local.raise_for_status()
                             output = self.embedding_array(local.json(), payload["input"])
                         except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
