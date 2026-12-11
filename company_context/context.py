@@ -954,11 +954,16 @@ def environment(name, value):
             os.environ[name] = previous
 
 
-async def close_engine(rag):
+async def stop_model_calls(rag):
+    """Stop the engine's model call workers; stopping them again is a no-op."""
     for function in set(rag._build_global_config()["role_llm_funcs"].values()):
         if hasattr(function, "shutdown"):
             await function.shutdown()
     await rag.embedding_func.func.shutdown()
+
+
+async def close_engine(rag):
+    await stop_model_calls(rag)
     await rag.finalize_storages()
 
 
@@ -1156,9 +1161,16 @@ async def reporting(work, report):
             await asyncio.gather(task, return_exceptions=True)
 
 
-async def build(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, response_stores=None,
-                requested_snapshot=None, write_once=False):
-    """With `write_once` the stores on disk are no checkpoint until indexing succeeds: the caller must remove the candidate
+async def build(snapshot, directory, models, previous=None, **options):
+    async with building(snapshot, directory, models, previous, **options) as (ready, _, _):
+        return ready
+
+
+@asynccontextmanager
+async def building(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, response_stores=None,
+                   requested_snapshot=None, write_once=False):
+    """Yield the completed build's `ready`, its corpus and its engine, still open; the engine closes when the block ends.
+    With `write_once` the stores on disk are no checkpoint until indexing succeeds: the caller must remove the candidate
     when the build fails or stops and never resume it."""
     if (not response_stores) != (requested_snapshot is None):
         raise ValueError("A response store and the requested snapshot go together")
@@ -1293,26 +1305,29 @@ async def build(snapshot, directory, models, previous=None, *, parallelism=1, re
                     await report()
         with stage("verify_chunks"):
             await verify_chunks(corpus, rag)
+        # Every store is on disk by now, so the files below are rewritten and read with the engine still open.
+        if seeded:
+            # A seeded row no chunk used may hold an edited record's earlier text. A used one names the chunk that first
+            # produced it, so it is pointed at a current chunk that used it, as withdrawal and LightRAG's rebuild look it up there.
+            with stage("seed_responses"):
+                text_chunks = cache.with_name("kv_store_text_chunks.json")
+                users = {key: chunk for chunk, row in (json.loads(text_chunks.read_text()) if text_chunks.is_file() else {}).items()
+                         for key in row.get("llm_cache_list", [])}
+                rows = json.loads(cache.read_text())
+                cache.write_text(json.dumps({key: {**row, "chunk_id": users[key]} if key in seeded else row
+                                             for key, row in rows.items() if key not in seeded or key in users}, ensure_ascii=False))
+        with stage("keyword_index"):
+            keywords.write(corpus, directory / keywords.FILE)
+        ready = {"snapshot": corpus.version, "principal": corpus.principal, "source_count": len(corpus.records), "chunk_count": len(corpus.chunks), "config": index_config(models, corpus), "model_calls": models.calls, "workspace": workspace}
+        if pipeline_documents:
+            ready["pipeline_documents"] = sorted(pipeline_documents)
+        (directory / "ready.json").write_text(json.dumps(ready, ensure_ascii=False))
+        # The build's model calls are over; the engine is handed on to read its stores.
+        await stop_model_calls(rag)
+        yield ready, corpus, rag
     finally:
         with stage("close_engine"):
             await close_engine(rag)
-    if seeded:
-        # A seeded row no chunk used may hold an edited record's earlier text. A used one names the chunk that first
-        # produced it, so it is pointed at a current chunk that used it, as withdrawal and LightRAG's rebuild look it up there.
-        with stage("seed_responses"):
-            text_chunks = cache.with_name("kv_store_text_chunks.json")
-            users = {key: chunk for chunk, row in (json.loads(text_chunks.read_text()) if text_chunks.is_file() else {}).items()
-                     for key in row.get("llm_cache_list", [])}
-            rows = json.loads(cache.read_text())
-            cache.write_text(json.dumps({key: {**row, "chunk_id": users[key]} if key in seeded else row
-                                         for key, row in rows.items() if key not in seeded or key in users}, ensure_ascii=False))
-    with stage("keyword_index"):
-        keywords.write(corpus, directory / keywords.FILE)
-    ready = {"snapshot": corpus.version, "principal": corpus.principal, "source_count": len(corpus.records), "chunk_count": len(corpus.chunks), "config": index_config(models, corpus), "model_calls": models.calls, "workspace": workspace}
-    if pipeline_documents:
-        ready["pipeline_documents"] = sorted(pipeline_documents)
-    (directory / "ready.json").write_text(json.dumps(ready, ensure_ascii=False))
-    return ready
 
 
 async def open_index(directory, models):
