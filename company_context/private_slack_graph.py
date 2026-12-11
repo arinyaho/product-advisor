@@ -107,13 +107,13 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
             with context.clock_row(kind + "_retries") if attempt else nullcontext():
                 # An attempt waits once, for its own retry wait or the shared pause, whichever ends later, and then
                 # sends even if another call extended the pause meanwhile, so call_seconds holds for every call.
-                shared = self.cooldown_until - loop.time()
-                if max(pause, shared) > 0:
+                if (shared := self.cooldown_until - loop.time()) > pause:
                     try:
-                        await asyncio.wait_for(self.model_failed.wait(), max(pause, shared))
+                        await asyncio.wait_for(self.model_failed.wait(), shared)
                     except TimeoutError:
-                        if shared > 0:
-                            await asyncio.sleep(uniform(0, COOLDOWN_RELEASE_SPREAD))
+                        await asyncio.sleep(uniform(0, COOLDOWN_RELEASE_SPREAD))
+                elif pause:
+                    await asyncio.sleep(pause)
             retry = attempt < RETRIES
             limited = False
 
@@ -128,9 +128,11 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
                 retry_wait=wait if retry and (kind == "chat" or not self.embedding_backup) else None, **options)
             if delay is None:
                 return output, None
-            pause = delay
-            if not limited:
-                backoff = None
+            # A retry wait is in the shared pause; a `backoff` wait is the call's own.
+            if limited:
+                pause = 0
+            else:
+                pause, backoff = delay, None
 
     def call_seconds(self, kind):
         if not self.ingestion:
