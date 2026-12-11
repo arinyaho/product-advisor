@@ -68,7 +68,6 @@ def test_a_build_whose_engine_fails_to_close_leaves_no_index_a_search_opens(tmp_
 
 
 def test_a_build_is_not_marked_finished_while_its_engine_closes(tmp_path, monkeypatch):
-    """A process killed while the engine closes leaves a candidate that recovery resumes, not one marked finished."""
     directory = tmp_path / "candidate"
     marked = []
     close = context.close_engine

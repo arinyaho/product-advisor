@@ -256,7 +256,6 @@ def test_a_previous_generation_without_a_profile_id_is_invalid_for_build_batch(t
 
 
 def fake_building(effect=None, corpus=None, rag=None):
-    """Stand in for context.building: await `effect` with the build's arguments, then yield `corpus` and `rag`."""
     @asynccontextmanager
     async def building(*args, **kwargs):
         building.calls.append(SimpleNamespace(args=args, kwargs=kwargs))
@@ -1439,12 +1438,13 @@ def test_a_batch_embeds_32_texts_per_call_and_stores_the_vector_each_text_has_al
     client.__aenter__.return_value = SimpleNamespace(post=post)
     root = tmp_path / "generation-1"
     root.mkdir(mode=0o700)
-    # Forty markers make forty topic entities and eighty relations, so each vector store holds more than one call's texts.
-    markers = [f"{chr(65 + i // 26)}{chr(65 + i % 26)}MARK" for i in range(40)]
+    per_call = graph.context.EMBEDDING_TEXTS_PER_CALL
+    # Each marker makes one topic entity and two relations, so each vector store holds more than one call's texts.
+    markers = [f"{chr(65 + i // 26)}{chr(65 + i % 26)}MARK" for i in range(per_call + 8)]
     with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
         asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "read_claims": False,
                                              "records": [marker_record(1, " ".join(markers))]}, parallelism=2, profile=profile))
-    assert max(sizes) == 32 and sum(sizes) > 64
+    assert max(sizes) == per_call and sum(sizes) > 2 * per_call
     stored = [row for path in (root / "index").rglob("vdb_*.json") for row in json.loads(path.read_text())["data"]]
     assert len(stored) == sum(sizes)
     for row in stored:
@@ -1543,7 +1543,6 @@ def test_a_generation_stores_no_prompt_in_its_response_cache_and_drops_those_an_
     first = generation(tmp_path, "generation-1", [marker_record(1, "FIRSTMARK")], profile)
     rows = json.loads(response_cache(first).read_text())
     assert rows and all("original_prompt" not in row for row in rows.values())
-    # A generation built before the engine dropped prompts holds one in every row.
     response_cache(first).write_text(json.dumps({key: {**row, "original_prompt": "Vendor update FIRSTMARK"}
                                                  for key, row in rows.items()}))
     second = generation(tmp_path, "generation-2", [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")], profile,
@@ -1557,7 +1556,7 @@ cache_passes = None
 
 
 def count_cache_passes(event, args):
-    """Audit hook: every open of a response cache for reading, and every write of one, while `cache_passes` is a list."""
+    """`sys.addaudithook` hooks cannot be removed, so this one records only while `cache_passes` is a list."""
     if cache_passes is None or event not in ("open", "os.rename") or not isinstance(args[1 if event == "os.rename" else 0], (str, Path)):
         return
     if event == "os.rename":

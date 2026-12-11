@@ -41,9 +41,6 @@ from company_context import keywords, ontology
 ENGINE_VERSION = "1.5.7"
 MODEL_TIMEOUT_SECONDS = 180
 INDEX_EMBEDDING_BACKOFF = (30, 60, 120, 240)
-# Texts per embedding call; LightRAG 1.5.7 sends 10. A chunk holds at most CHUNK_CHARACTERS characters and LightRAG cuts an
-# entity's or relation's content to 8192 of its own tokens, so a call stays small unless many long descriptions meet in it.
-# OpenRouter documents no per-request limit beyond each model's per-text context, and none was measured.
 EMBEDDING_TEXTS_PER_CALL = 32
 CHAT_FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call", "error", "refusal"}
 CHAT_NATIVE_STOPS = (None, "stop", "end_turn", "stop_sequence")
@@ -956,7 +953,6 @@ def environment(name, value):
 
 
 async def stop_model_calls(rag):
-    """Stop the engine's model call workers; stopping them again is a no-op."""
     for function in set(rag._build_global_config()["role_llm_funcs"].values()):
         if hasattr(function, "shutdown"):
             await function.shutdown()
@@ -1080,8 +1076,7 @@ def read_store(store):
 
 
 async def seed_responses(cache, stores, sources):
-    """Add the stored rows of `sources` that `cache` lacks, the first store's row of a key first, and return their keys. The
-    rows go in unchanged, since LightRAG's upsert would restamp the `create_time` its rebuild orders extractions by."""
+    """Writes `cache._data` directly because LightRAG's upsert would restamp the `create_time` its rebuild orders extractions by."""
     seeded = {}
     for store in stores:
         stored = read_store(store)
@@ -1112,9 +1107,7 @@ async def point_seeded(rag, seeded):
 
 
 async def drop_prompts(cache):
-    """LightRAG keeps the prompt of every response it caches for audit only, since lookups use the hashed key. The prompts
-    are most of the cache a batch reads and writes whole, so a generation stores none: rows an earlier generation stored
-    lose theirs when this one is written."""
+    """LightRAG 1.5.7 writes each cached response's prompt as `original_prompt` with no setting to omit it; cache lookups use the hashed key."""
     upsert = cache.upsert
 
     async def without_prompts(rows):
@@ -1205,7 +1198,7 @@ async def build(snapshot, directory, models, previous=None, **options):
 @asynccontextmanager
 async def building(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, response_stores=None,
                    requested_snapshot=None, write_once=False):
-    """Yield the completed build's `ready`, its corpus and its engine, still open; the engine closes when the block ends.
+    """Yield the completed build's `ready`, its corpus and its engine, its model calls stopped and its stores still open; the engine closes when the block ends.
     With `write_once` the stores on disk are no checkpoint until indexing succeeds: the caller must remove the candidate
     when the build fails or stops and never resume it."""
     if (not response_stores) != (requested_snapshot is None):
@@ -1350,16 +1343,14 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
         if pipeline_documents:
             ready["pipeline_documents"] = sorted(pipeline_documents)
         if write_once:
-            # Nothing resumes a write-once candidate, and its caller reads the stores and claims after ready.json exists.
+            # Nothing resumes a write-once candidate, and its caller's stall watchdog takes ready.json as the start of the claim stage.
             (directory / "ready.json").write_text(json.dumps(ready, ensure_ascii=False))
-        # The build's model calls are over; the engine is handed on to read its stores.
         await stop_model_calls(rag)
         yield ready, corpus, rag
     finally:
         with stage("close_engine"):
             await close_engine(rag)
     if not write_once:
-        # Written once the engine has closed, so a build stopped before then stays a checkpoint recovery can resume.
         (directory / "ready.json").write_text(json.dumps(ready, ensure_ascii=False))
 
 
