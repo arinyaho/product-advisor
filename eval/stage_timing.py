@@ -145,10 +145,11 @@ def build(checkout, settings, root, request, parallelism):
     return reply, time.perf_counter() - started
 
 
-def start_server(dimensions):
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+def start_server(dimensions, port=None):
+    if port is None:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
     server = subprocess.Popen([sys.executable, __file__, "--serve", str(port), "--dimensions", str(dimensions)])
     for _ in range(100):
         try:
