@@ -1321,7 +1321,6 @@ def test_a_batch_writes_its_stores_as_often_however_many_records_it_holds(tmp_pa
 @pytest.mark.parametrize("parallelism", (1, 2))
 def test_a_batch_whose_model_call_failed_replies_with_that_failure_and_the_stages_it_ran(tmp_path, parallelism, profile):
     class Failing(MarkerModels):
-        """Refuse every call after a failure, as ConfiguredModels does."""
         failed = False
 
         async def embed(self, texts):
@@ -1331,7 +1330,7 @@ def test_a_batch_whose_model_call_failed_replies_with_that_failure_and_the_stage
 
         async def extract(self, prompt, *args, **kwargs):
             if "SECONDMARK" in prompt:
-                await asyncio.sleep(.5)  # the other record finishes first
+                await asyncio.sleep(.5)
                 self.failed, self.failure_code = True, "local_model_timeout"
                 raise RuntimeError("synthetic failure")
             return await super().extract(prompt, *args, **kwargs)

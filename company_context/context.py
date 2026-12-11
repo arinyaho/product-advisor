@@ -1109,13 +1109,9 @@ def save_responses(store, directory, requested_snapshot):
 
 @asynccontextmanager
 async def written_once(rag):
-    """Hold LightRAG's store writes while documents are indexed and write every store once when indexing succeeds.
-
-    LightRAG writes every changed store after each document and the JSON stores rewrite themselves whole, so a batch's
-    writes would grow with its documents times the size of its graph. Held writes stay in memory, so the stores on disk
-    are no checkpoint: only a build whose caller removes a failed or stopped candidate and never resumes it may hold
-    them. Indexing that fails or is cancelled writes nothing; it, or the write itself failing, drops what the vector stores
-    hold so that closing the engine does not embed it."""
+    """LightRAG 1.5.7 writes every changed store after each document and its JSON stores rewrite themselves whole, so a
+    batch's writes grow with its documents times the size of its graph. Closing the engine embeds whatever the vector
+    stores still buffer, so a failed batch drops that buffer first."""
     storages = rag._index_storages()
 
     async def held(*_, **__):
@@ -1158,8 +1154,8 @@ async def reporting(work, report):
 
 async def build(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, response_stores=None,
                 requested_snapshot=None, write_once=False):
-    """`write_once` holds the store writes of indexing until it succeeds (see written_once); the caller must remove the
-    candidate when the build fails or stops and never resume it."""
+    """With `write_once` the stores on disk are no checkpoint until indexing succeeds: the caller must remove the candidate
+    when the build fails or stops and never resume it."""
     if (not response_stores) != (requested_snapshot is None):
         raise ValueError("A response store and the requested snapshot go together")
     corpus = Corpus(snapshot)

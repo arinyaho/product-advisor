@@ -251,7 +251,6 @@ def resumed(value):
 
 
 def test_a_build_killed_after_a_document_is_processed_resumes_with_that_document(tmp_path):
-    """A killed process runs no cleanup, so the checkpoint is what was on disk at that moment: a copy taken then."""
     checkpoint, killed = tmp_path / "checkpoint", tmp_path / "killed"
     expected = corpus([record("completed", text="Preserve this completed document."), record("retry", text="Retry this unique document.")])
     workspace = checkpoint / "index" / ("company-" + digest(str((checkpoint / "index").resolve()))[:20])
@@ -297,7 +296,6 @@ def test_a_build_killed_after_a_document_is_processed_resumes_with_that_document
 
 def test_a_parallel_build_whose_model_call_failed_resumes_to_every_document(tmp_path):
     class FailingModels(SyntheticModels):
-        """Refuse every call after a failure, as the configured models do until an operator reviews it."""
         interrupted = True
 
         async def embed(self, texts):
@@ -307,7 +305,7 @@ def test_a_parallel_build_whose_model_call_failed_resumes_to_every_document(tmp_
 
         async def extract(self, prompt, *args, **kwargs):
             if "Retry this unique document" in prompt and self.interrupted:
-                await asyncio.sleep(1)  # the other document finishes first
+                await asyncio.sleep(1)
                 self.failed = True
                 raise RuntimeError("Synthetic rate limit")
             return await super().extract(prompt, *args, **kwargs)
