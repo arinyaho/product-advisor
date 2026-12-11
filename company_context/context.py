@@ -914,6 +914,19 @@ LightRAG._process_extract_entities = timed("extraction", LightRAG._process_extra
 LightRAG._flush_storages = timed("storage_flush", LightRAG._flush_storages)
 
 
+# A long-lived engine binds each request's model-call object here, so a call limit or a failed call stays with its request.
+MODELS = ContextVar("models")
+
+
+@contextmanager
+def calling(models):
+    token = MODELS.set(models)
+    try:
+        yield
+    finally:
+        MODELS.reset(token)
+
+
 def engine(directory, models, *, building=False, workspace=None, parallelism=1, extraction_profile=None, **options):
     prompts = nullcontext()
     if extraction_profile:
@@ -934,12 +947,12 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
     call_seconds = getattr(models, "call_seconds", None) if building else None
 
     async def embed(texts):
-        return await models.embed(texts)
+        return await MODELS.get(models).embed(texts)
 
     async def extract(*args, **kwargs):
         if not building:
             raise RuntimeError("Serving cannot generate answers or extract new entities")
-        return await models.extract(*args, **kwargs)
+        return await MODELS.get(models).extract(*args, **kwargs)
 
     # LightRAG 1.5.7 reads extraction examples only from a YAML file in PROMPT_DIR/entity_type, and reads PROMPT_DIR only while it is constructed.
     with prompts:
