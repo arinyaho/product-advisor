@@ -32,6 +32,8 @@ PORT = r"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2
 UPLOAD_LINK = re.compile(rf"https://(?:(?P<name>{LABEL}(?:\.{LABEL})*)|\[(?P<ip6>[0-9a-f:.]+)\])(?::{PORT})?/sources/uploads/(?P<id>[0-9a-f]{{32}})")
 PROVIDER_CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 RETRIES = 2
+# The names of httpx.NetworkError's subclasses and of RemoteProtocolError: the model server gave no HTTP answer.
+UNREACHABLE = {"ConnectError", "ReadError", "WriteError", "CloseError", "RemoteProtocolError"}
 MAX_RETRY_WAIT = 30
 COOLDOWN_RELEASE_SPREAD = 5
 BATCH_SIZE = 100
@@ -74,8 +76,10 @@ class FailureDiagnostics:
             return
         self.failure_detail = failure_detail(receipt)
         status, error = self.failure_detail.get("http_status"), self.failure_detail.get("error_type")
-        if error in ("ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout"):
+        if error in context.TIMEOUTS:
             self.failure_code = "local_model_timeout"
+        elif error in UNREACHABLE:
+            self.failure_code = "local_model_unreachable"
         elif status == 429:
             self.failure_code = "local_model_rate_limit"
         elif type(status) is int and status >= 400:
@@ -103,7 +107,10 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
         loop = asyncio.get_running_loop()
         pause = 0
         # One call has RETRIES + 1 attempts whatever transient failures it meets, so call_seconds bounds it. A timeout or
-        # a retryable reply takes the one `backoff` retry Models.request would give it, and Models.request sends no more.
+        # a retryable reply takes the one `backoff` retry Models.request gives a chat call, and Models.request sends no
+        # more. An embedding call takes the same retry, unless its backup answers a timeout instead.
+        if kind == "embedding" and not self.embedding_backup:
+            backoff = context.CHAT_BACKOFF[0]
         for attempt in range(RETRIES + 1):
             with context.clock_row(kind + "_retries") if attempt else nullcontext():
                 # An attempt waits once, for its own retry wait or the shared pause, whichever ends later, and then

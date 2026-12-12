@@ -217,9 +217,9 @@ def test_embedding_worker_allows_response_within_model_request_timeout(monkeypat
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("building, expected_workers", [(True, 1), (False, 4)])
+@pytest.mark.parametrize("building", [True, False])
 @pytest.mark.parametrize("parallelism", [4, 16])
-def test_embedding_pacing_only_serializes_openrouter_ingestion(tmp_path, building, expected_workers, parallelism):
+def test_embedding_pacing_only_serializes_openrouter_ingestion(tmp_path, building, parallelism):
     class AuthorizedModels(SyntheticModels):
         config = {**SyntheticModels.config, "external_provider": "openrouter"}
         ingestion = True
@@ -231,7 +231,7 @@ def test_embedding_pacing_only_serializes_openrouter_ingestion(tmp_path, buildin
     async def run():
         rag = engine(tmp_path, AuthorizedModels(), building=building, parallelism=parallelism)
         try:
-            assert rag.embedding_func_max_async == expected_workers
+            assert rag.embedding_func_max_async == (1 if building else parallelism)
             assert rag.llm_model_max_async == parallelism
             assert rag.default_embedding_timeout > 600 if building else rag.default_embedding_timeout == 180
         finally:

@@ -55,8 +55,9 @@ CHAT_NATIVE_FINISH_REASONS = CHAT_FINISH_REASONS | {
     "internal_server_error", "server_error", "overloaded_error",
 }
 CHAT_REFUSALS = {"content_filter", "refusal", "safety"}
-CHAT_TIMEOUTS = {"ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout"}
+TIMEOUTS = {"ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout"}
 TRANSIENT_STATUSES = (500, 502, 503, 504)
+RETRIED_STATUSES = (*TRANSIENT_STATUSES, 429, 529)
 CHUNK_CHARACTERS = 1600
 PROGRESS_SECONDS = 3
 MAX_SNAPSHOT_RECORDS = 100_000
@@ -449,11 +450,11 @@ class Models:
                 and row.get("endpoint") == "/embeddings" and row.get("http_status") == 429
             ) or (
                 row["status"] == "embedding_retry_cost_reserved" and row.get("endpoint") == "/embeddings"
-                and row.get("http_status") in TRANSIENT_STATUSES
+                and (row.get("error_type") in TIMEOUTS or row.get("http_status") in RETRIED_STATUSES)
             ) or (
                 row["status"] == "chat_retry_cost_reserved" and row.get("endpoint") == "/chat/completions"
-                and (row.get("http_status") == 200 and retryable_chat_reply(row) or row.get("error_type") in CHAT_TIMEOUTS
-                     or row.get("http_status") in (*TRANSIENT_STATUSES, 429, 529))
+                and (row.get("http_status") == 200 and retryable_chat_reply(row) or row.get("error_type") in TIMEOUTS
+                     or row.get("http_status") in RETRIED_STATUSES)
             )
         }
         for call, row in latest.items():
@@ -631,8 +632,7 @@ class Models:
                             diagnostics["provider_code_present"] = True
                     if diagnostics:
                         receipt["failure_metadata"] = diagnostics
-                    if retry_wait and (response.status_code in TRANSIENT_STATUSES
-                                       or kind == "chat" and response.status_code in (429, 529)):
+                    if retry_wait and response.status_code in RETRIED_STATUSES:
                         delay = retry_wait(response.headers)
                         if delay is not None:
                             receipt["status"] = kind + "_retry_cost_reserved"
@@ -648,7 +648,8 @@ class Models:
                         else:
                             receipt.update(status="rate_limited_cost_reserved", local_fallback="completed")
                             return output, None
-                    if kind == "embedding" and response.status_code == 429 and backoff is not None:
+                    # A caller with its own `retry_wait` paces 429s itself, and a 429 that one does not wait out fails.
+                    if kind == "embedding" and response.status_code == 429 and backoff is not None and not retry_wait:
                         delay = max(backoff, diagnostics.get("retry-after", 0))
                         if delay <= INDEX_EMBEDDING_BACKOFF[-1]:
                             receipt["status"] = "rate_limited_cost_reserved"
@@ -716,8 +717,9 @@ class Models:
             raise
         except Exception as error:
             receipt["error_type"] = type(error).__name__
-            if kind == "chat" and backoff is not None and receipt["error_type"] in CHAT_TIMEOUTS:
-                receipt["status"] = "chat_retry_cost_reserved"
+            # A paced embedding call, which has no `retry_wait`, does not retry a timeout.
+            if backoff is not None and (kind == "chat" or retry_wait) and receipt["error_type"] in TIMEOUTS:
+                receipt["status"] = kind + "_retry_cost_reserved"
                 return None, backoff
             if kind == "embedding":
                 recovered = await self.recover_embedding(error, endpoint, payload, receipt)
@@ -959,9 +961,7 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
             working_dir=str(directory), workspace=workspace or "company-" + digest(str(Path(directory).resolve()))[:20],
             embedding_func=EmbeddingFunc(embedding_dim=models.config["dimensions"], max_token_size=8192, model_name=models.config["embedding_model"], func=embed),
             llm_model_func=extract, llm_model_name=chat_identity(models.config),
-            # ponytail: an unpaced embedding 429 is not waited out, so embeddings stay at the four concurrent calls
-            # production has run without one; give them the chat retry before raising this.
-            llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else min(parallelism, 4),
+            llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else parallelism,
             max_parallel_insert=parallelism, embedding_batch_num=EMBEDDING_TEXTS_PER_CALL,
             **options,
             default_embedding_timeout=call_seconds("embedding") if call_seconds else MODEL_TIMEOUT_SECONDS,
