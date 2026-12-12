@@ -174,6 +174,30 @@ def named_source(source, people, requires_person_id):
     return named
 
 
+def ocr_spans(source):
+    """The [start, end) ranges of a record's text that OCR read, from its optional `ocr_spans`."""
+    spans, position = source.get("ocr_spans", []), 0
+    if not isinstance(spans, list):
+        raise ValueError("OCR spans are ordered, separate ranges of the record's text")
+    for span in spans:
+        if (not isinstance(span, dict) or set(span) != {"start", "end"} or any(type(span[key]) is not int for key in span)
+                or not position <= span["start"] < span["end"] <= len(source["text"])):
+            raise ValueError("OCR spans are ordered, separate ranges of the record's text")
+        position = span["end"]
+    return [(span["start"], span["end"]) for span in spans]
+
+
+def read_only_by_ocr(text, start, end, spans):
+    """Whether every character of text[start:end] that is not whitespace lies inside one of `spans`."""
+    for low, high in spans:
+        if high <= start:
+            continue
+        if low >= end or text[start:low].strip():
+            break
+        start = max(start, high)
+    return not text[start:end].strip()
+
+
 def chunk_ranges(source):
     if source.get("chunking") == "slack-messages-v1":
         from company_context import slack_snapshot
@@ -205,6 +229,7 @@ class Corpus:
         self.document_ids, self.native_chunks = {}, {}
         self.native_document_chunks = {}
         self.source_chunks = {}
+        self.ocr_chunks = set()  # The chunks whose every word OCR read.
         self.chunk_people = {}
         for source in rows:
             for key in ("source_id", "source_type", "url", "title", "text"):
@@ -217,6 +242,7 @@ class Corpus:
                 raise ValueError("Records are sources or summaries, never verified facts")
             named = named_source(source, self.people, requires_person_id)
             spans = named.get("message_spans", [])
+            scanned = ocr_spans(source)
             referenced.update(row["person_id"] for row in (source, *spans) if row.get("person_id"))
             referenced.update(keywords.mentioned(source["text"], self.people))
             source_url(source["url"])
@@ -262,7 +288,7 @@ class Corpus:
             self.native_document_chunks[self.document_ids[identity]] = []
             self.source_chunks[identity] = []
             for start, end in chunk_ranges(source):
-                chunk = {key: value for key, value in named.items() if key not in ("text", "message_spans", "person_id")}
+                chunk = {key: value for key, value in named.items() if key not in ("text", "message_spans", "ocr_spans", "person_id")}
                 chunk.update(start=start, end=end, text=source["text"][start:end])
                 authors = [(source.get("person_id"), named["author"])]
                 if "message_spans" in source:
@@ -279,6 +305,8 @@ class Corpus:
                 people += [(person, self.people[person]["name"], "mentioned") for person in keywords.mentioned(chunk["text"], self.people)]
                 self.chunk_people[chunk["chunk_id"]] = [dict(zip(("person_id", "name", "role"), row)) for row in dict.fromkeys(people)]
                 self.source_chunks[identity].append(chunk["chunk_id"])
+                if scanned and read_only_by_ocr(source["text"], start, end, scanned):
+                    self.ocr_chunks.add(chunk["chunk_id"])
                 rendered = sanitize_text_for_encoding(self.render(chunk))
                 self.by_content[rendered] = chunk
                 doc_id = self.document_ids[identity]

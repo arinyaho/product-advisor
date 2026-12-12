@@ -840,13 +840,14 @@ CHECKS = {
 }
 
 
-async def entity_sources(corpus, rag, nodes):
+async def entity_chunks(corpus, rag, nodes):
+    """The chunks each Project entity was extracted from."""
     # A node keeps at most max_source_ids_per_entity chunk IDs; entity_chunks tracks all of them.
     held = {node["id"]: node for node in nodes if node.get("entity_type") == PROJECT}
     tracked = await rag.entity_chunks.get_by_ids(list(held))
-    return {name: {corpus.native_chunks[chunk]["source_id"]
+    return {name: [corpus.native_chunks[chunk]
                    for chunk in {*node.get("source_id", "").split("<SEP>"), *(row or {}).get("chunk_ids", [])}
-                   if chunk in corpus.native_chunks}
+                   if chunk in corpus.native_chunks]
             for (name, node), row in zip(held.items(), tracked)}
 
 
@@ -993,6 +994,7 @@ def joined(claims):
 class Evidence(NamedTuple):
     """What every Projects list of one generation reads."""
     sources: dict[str, set[str]]  # The sources of each Project entity whose name is not generic.
+    typed: dict[str, set[str]]  # The sources of each where it was extracted from a chunk holding text OCR did not read.
     named: dict[str, list[str]]  # The Project names each source gives.
     filed: dict[str, list[Claim]]  # The claims of each source, filed under the names it gives.
 
@@ -1000,7 +1002,10 @@ class Evidence(NamedTuple):
 async def evidence(corpus, rag, claimed: Claims):
     nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
     named = await project_names(corpus, rag, nodes)
-    return Evidence({name: sources for name, sources in (await entity_sources(corpus, rag, nodes)).items() if not generic(name)},
+    chunks = {name: held for name, held in (await entity_chunks(corpus, rag, nodes)).items() if not generic(name)}
+    return Evidence({name: {chunk["source_id"] for chunk in held} for name, held in chunks.items()},
+                    {name: {chunk["source_id"] for chunk in held if chunk["chunk_id"] not in corpus.ocr_chunks}
+                     for name, held in chunks.items()},
                     named, {source: resolved([Claim(**row) for row in entry["claims"]], named.get(source, ()))
                             for source, entry in claimed["sources"].items() if source in corpus.records})
 
@@ -1060,6 +1065,8 @@ def projects(corpus, config, claimed: Claims, evidence: Evidence, exclude, decla
         if claim.project in group:
             by_group[group[claim.project]].append(claim)
     for names, stated in zip(grouped, by_group):
+        if len(names) == 1 and not evidence.typed[names[0]] - excluded:
+            continue  # Only OCR read the name, and no other 사업 confirms it: it may be a garbled reading of one.
         own = {name_key(name) for name in names} | {name_key(claim.value) for claim in stated
                                                      if claim.attribute in ("formal_name", "alias") and not generic(claim.value)}
         stated = [without_own_org(claim, own) for claim in stated if not names_itself(claim, own)]

@@ -2910,3 +2910,40 @@ def test_a_slack_mention_is_read_as_the_person_it_names(tmp_path, profile):
     project = about(root, models, profile)
     assert project["manager"] == shown(thread, value="이나래", quote=mentioned)
     assert project["conflicts"] == [shown(plan, attribute="manager", value="홍가온", quote=ASSIGNED)]
+
+
+SCANNED = "가온 하천 수휘 예측"
+SCANNED_TEXT = f"{SCANNED} {ORDERED}"
+
+
+def scanned_document(start=0, end=len(SCANNED_TEXT)):
+    return workspace_document("notion") | {"title": "스캔한 공문", "text": SCANNED_TEXT, "ocr_spans": [{"start": start, "end": end}]}
+
+
+def scanned_listed(tmp_path, profile, records, joined=None):
+    models, _ = chat(stating(*JOINED_CLAIMS, (SCANNED, "client", "미래기술진흥원", ORDERED)),
+                     entities=(*PROJECTS, (SCANNED, SCANNED, "Project")))
+    root, _ = build(tmp_path, "generation", records, models, profile)
+    return sorted(project["names"] for project in listed(root, models, profile, joined=joined)["projects"])
+
+
+@pytest.mark.parametrize("ocr", (True, False), ids=("read by OCR", "typed"))
+def test_a_project_named_only_in_text_ocr_read_and_joined_to_no_other_is_not_listed(tmp_path, profile, ocr):
+    record = scanned_document() if ocr else {key: value for key, value in scanned_document().items() if key != "ocr_spans"}
+    assert scanned_listed(tmp_path, profile, [record]) == ([] if ocr else [[SCANNED]])
+
+
+def test_a_project_named_in_text_ocr_read_that_joins_a_project_named_elsewhere_is_listed_under_the_joined_row(tmp_path, profile):
+    assert scanned_listed(tmp_path, profile, [DOCUMENT, scanned_document()], joined=[[FORMAL, SCANNED]]) == [
+        sorted([FORMAL, SHORT, SCANNED])]
+
+
+def test_a_project_whose_chunk_holds_text_ocr_did_not_read_is_listed(tmp_path, profile):
+    assert scanned_listed(tmp_path, profile, [scanned_document(end=len(SCANNED))]) == [[SCANNED]]
+
+
+@pytest.mark.parametrize("spans", ([{"start": 3, "end": 2}], [{"start": 0, "end": len(SCANNED_TEXT) + 1}], [{"start": 0}],
+                                   [{"start": 0, "end": 4}, {"start": 2, "end": 6}], {"start": 0, "end": 1}))
+def test_ocr_spans_out_of_order_or_outside_the_text_are_refused(tmp_path, profile, spans):
+    with pytest.raises(ValueError, match="OCR spans"):
+        scanned_listed(tmp_path, profile, [scanned_document() | {"ocr_spans": spans}])
