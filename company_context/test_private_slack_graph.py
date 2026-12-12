@@ -1039,8 +1039,9 @@ def test_a_terminal_failure_releases_requests_waiting_on_cooldown(monkeypatch):
     assert models.failure_code == "local_model_http_error"
 
 
+@pytest.mark.parametrize("kind", ("chat", "embedding"))
 @pytest.mark.parametrize(("retry_after", "expected_requests"), (("0", 3), ("45", 1)))
-def test_a_chat_retry_caps_attempts_and_long_waits(monkeypatch, retry_after, expected_requests):
+def test_a_rate_limit_retry_caps_attempts_and_long_waits(monkeypatch, kind, retry_after, expected_requests):
     models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
 
     async def post(url, json, headers):
@@ -1051,12 +1052,12 @@ def test_a_chat_retry_caps_attempts_and_long_waits(monkeypatch, retry_after, exp
     client.__aenter__.return_value = SimpleNamespace(post=post)
     with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
         with pytest.raises(RuntimeError):
-            asyncio.run(models.extract("Synthetic prompt"))
+            asyncio.run(models.extract("Synthetic prompt") if kind == "chat" else models.embed(["Synthetic passage"]))
     assert models.calls == expected_requests
     assert models.failure_code == "local_model_rate_limit"
 
 
-def build_answering_5xx(root, profile, endpoint, failures, status=503, seconds=0):
+def build_answering(root, profile, endpoint, failures, answer=503, seconds=0):
     sent = []
 
     async def post(url, json, headers):
@@ -1065,7 +1066,11 @@ def build_answering_5xx(root, profile, endpoint, failures, status=503, seconds=0
             sent.append(url)
             if len(sent) <= failures:
                 await asyncio.sleep(seconds)
-                return httpx.Response(status, request=request, json={"error": {}})
+                if isinstance(answer, type):
+                    raise answer("synthetic", request=request)
+                if isinstance(answer, dict):
+                    return httpx.Response(200, request=request, json=answer)
+                return httpx.Response(answer, request=request, json={"error": {}})
         if url.endswith("/embeddings"):
             return httpx.Response(200, request=request, json={"data": [
                 {"index": index, "embedding": [1.] * SETTINGS["dimensions"]} for index in range(len(json["input"]))]})
@@ -1130,12 +1135,13 @@ def test_a_call_waits_once_per_attempt_while_other_calls_keep_extending_the_paus
 
 
 @pytest.mark.parametrize("endpoint, role", (("/chat/completions", "chat"), ("/embeddings", "embedding")))
-@pytest.mark.parametrize("status", (500, 502, 503, 504))
-def test_a_batch_whose_model_call_answers_a_5xx_once_replies_as_if_it_had_not(tmp_path, monkeypatch, profile, endpoint,
-                                                                               role, status):
+@pytest.mark.parametrize("answer", (500, 502, 503, 504, 429, 529, httpx.ReadTimeout))
+def test_a_batch_whose_model_call_fails_transiently_once_replies_as_if_it_had_not(tmp_path, monkeypatch, profile, endpoint,
+                                                                                  role, answer):
     monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
-    clean, _ = build_answering_5xx(tmp_path / "clean" / "generation", profile, endpoint, 0)
-    retried, _ = build_answering_5xx(tmp_path / "retried" / "generation", profile, endpoint, 1, status)
+    monkeypatch.setattr(graph.context, "CHAT_BACKOFF", (0,))
+    clean, _ = build_answering(tmp_path / "clean" / "generation", profile, endpoint, 0)
+    retried, _ = build_answering(tmp_path / "retried" / "generation", profile, endpoint, 1, answer)
     assert "error" not in retried
     assert {key: value for key, value in retried.items() if key != "stages"} == {
         key: value for key, value in clean.items() if key != "stages"}
@@ -1147,10 +1153,28 @@ def test_a_batch_whose_model_call_answers_a_5xx_once_replies_as_if_it_had_not(tm
 def test_a_batch_whose_model_call_answers_503_on_every_attempt_fails_with_its_status(tmp_path, monkeypatch, profile,
                                                                                       endpoint, role):
     monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
-    reply, sent = build_answering_5xx(tmp_path / "generation", profile, endpoint, 100)
+    reply, sent = build_answering(tmp_path / "generation", profile, endpoint, 100)
     assert {key: value for key, value in reply.items() if key in ("error", "http_status", "model_role", "key_source")} == {
         "error": "local_model_http_error", "http_status": 503, "model_role": role, "key_source": "none"}
     assert len(sent) == 3
+
+
+@pytest.mark.parametrize("endpoint", ("/chat/completions", "/embeddings"))
+@pytest.mark.parametrize("error", (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError))
+def test_a_batch_whose_model_server_does_not_answer_fails_as_unreachable_without_a_retry(tmp_path, profile, endpoint, error):
+    reply, sent = build_answering(tmp_path / "generation", profile, endpoint, 100, error)
+    assert (reply["error"], "http_status" in reply, len(sent)) == ("local_model_unreachable", False, 1)
+
+
+@pytest.mark.parametrize("endpoint, answer, code", (
+    ("/chat/completions", {"choices": [{"finish_reason": "content_filter", "message": {"content": "Withheld"}}]},
+     "local_extraction_failed"),
+    ("/chat/completions", {"choices": "garbled"}, "local_extraction_failed"),
+    ("/embeddings", {"data": []}, "local_embedding_failed"),
+))
+def test_a_batch_whose_model_refuses_or_garbles_its_answer_fails_as_that_answer(tmp_path, profile, endpoint, answer, code):
+    reply, sent = build_answering(tmp_path / "generation", profile, endpoint, 100, answer)
+    assert (reply["error"], len(sent)) == (code, 1)
 
 
 @pytest.mark.parametrize("endpoint, role, status", (("/chat/completions", "chat", 503), ("/embeddings", "embedding", 504)))
@@ -1164,7 +1188,7 @@ def test_a_batch_whose_slow_5xx_persists_fails_with_its_last_answer(tmp_path, mo
     monkeypatch.setattr(asyncio, "wait_for", scaled_wait_for)
     monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
     # On the same scale each answer arrives after 170 seconds, just inside the 180-second HTTPX timeout.
-    reply, sent = build_answering_5xx(tmp_path / "generation", profile, endpoint, 100, status, seconds=.17)
+    reply, sent = build_answering(tmp_path / "generation", profile, endpoint, 100, status, seconds=.17)
     assert {key: value for key, value in reply.items() if key in ("error", "http_status", "model_role", "key_source")} == {
         "error": "local_model_http_error", "http_status": status, "model_role": role, "key_source": "none"}
     assert len(sent) == 3
@@ -1198,7 +1222,7 @@ def test_one_chat_call_has_three_attempts_whatever_transient_failures_it_meets(m
     assert (len(sent), models.failure_code) == (sends, failure_code)
 
 
-@pytest.mark.parametrize("kind, status", (("chat", 429), ("chat", 529), ("chat", 503), ("embedding", 503)))
+@pytest.mark.parametrize("kind, status", (("chat", 429), ("chat", 529), ("chat", 503), ("embedding", 429), ("embedding", 529), ("embedding", 503)))
 def test_a_ledger_holding_a_retried_attempt_refuses_no_later_call(tmp_path, monkeypatch, kind, status):
     monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
     sent = []
@@ -1488,6 +1512,78 @@ def test_build_batch_reply_times_each_stage_and_counts_the_model_calls_the_endpo
     assert {"seed_responses", "open_storages", "indexing", "extraction", "merge",
             "storage_flush", "close_engine", "save_responses"} <= stages.keys()
     assert all(row["wall_seconds"] <= stages["total"]["wall_seconds"] for row in stages.values())
+
+
+@pytest.mark.parametrize("backup, at_once", [(False, 16), (True, 4)])
+def test_a_build_embeds_at_its_parallelism_unless_a_backup_takes_its_429s(tmp_path, backup, at_once):
+    config = graph.private_textbooks.model_config(dict(
+        graph.private_textbooks.OPENROUTER_DEFAULT, dimensions=3, chat_key="synthetic-chat", embedding_key="synthetic-primary",
+        **({"embedding_backup_url": LOCAL, "embedding_backup_key": "synthetic-secondary"} if backup else {})))
+    with patch.object(graph.context, "LightRAG") as lightrag:
+        graph.context.engine(tmp_path, graph.ConfiguredModels(config, ingestion=True), building=True, parallelism=16)
+    assert lightrag.call_args.kwargs["embedding_func_max_async"] == at_once
+
+
+def test_a_batch_embeds_at_its_parallelism(tmp_path, monkeypatch, profile):
+    # One text per call, so the flush makes enough embedding calls to show concurrency.
+    monkeypatch.setattr(graph.context, "EMBEDDING_TEXTS_PER_CALL", 1)
+    latency = .3
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        if url.endswith("/embeddings"):
+            await asyncio.sleep(latency)
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": [1.] * SETTINGS["dimensions"]} for index in range(len(json["input"]))]})
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": await MarkerModels().extract(json["messages"][-1]["content"])}}]})
+
+    def storage_flush(parallelism):
+        root = tmp_path / f"parallelism-{parallelism}"
+        root.mkdir(mode=0o700)
+        records = [marker_record(number, f"{chr(65 + number // 26)}{chr(65 + number % 26)}MARK") for number in range(32)]
+        client = AsyncMock()
+        client.__aenter__.return_value = SimpleNamespace(post=post)
+        with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+            stages = asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "records": records,
+                                                          "read_claims": False}, parallelism=parallelism, profile=profile))["stages"]
+        return stages["storage_flush"]["wall_seconds"], stages["embedding_calls_in_storage_flush"]
+
+    # storage_flush makes no other model call, so its wall time measures embedding concurrency alone.
+    at_four, _ = storage_flush(4)
+    wall, calls = storage_flush(16)
+    assert calls["count"] > 16 and calls["peak_concurrency"] > 4
+    assert wall <= at_four / 3, (wall, at_four)
+
+
+def test_a_batch_completes_against_an_embedding_endpoint_that_admits_fewer_calls_at_once(tmp_path, monkeypatch, profile):
+    # Each admitted call outlasts the Retry-After, so without the halving limit every retry would find the endpoint full.
+    monkeypatch.setattr(graph.context, "EMBEDDING_TEXTS_PER_CALL", 1)
+    seen = {"running": 0, "refused": 0}
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        if url.endswith("/embeddings"):
+            if seen["running"] == 4:
+                seen["refused"] += 1
+                return httpx.Response(429, headers={"Retry-After": "1"}, request=request, json={"error": {}})
+            seen["running"] += 1
+            try:
+                await asyncio.sleep(1.5)
+            finally:
+                seen["running"] -= 1
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": [1.] * SETTINGS["dimensions"]} for index in range(len(json["input"]))]})
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": await MarkerModels().extract(json["messages"][-1]["content"])}}]})
+
+    records = [marker_record(number, f"{chr(65 + number)}MARK") for number in range(8)]
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        reply = asyncio.run(graph.build_batch(tmp_path, {"revision": "a" * 64, "build": "build-a", "records": records,
+                                                         "read_claims": False}, parallelism=16, profile=profile))
+    assert reply["source_count"] == 8 and seen["refused"]
 
 
 @pytest.mark.parametrize("parallelism", (1, 2))

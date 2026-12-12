@@ -7,6 +7,7 @@ from email.utils import parsedate_to_datetime
 from functools import cached_property
 import ipaddress
 import json
+import math
 from itertools import zip_longest
 from types import SimpleNamespace
 import os
@@ -32,6 +33,8 @@ PORT = r"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2
 UPLOAD_LINK = re.compile(rf"https://(?:(?P<name>{LABEL}(?:\.{LABEL})*)|\[(?P<ip6>[0-9a-f:.]+)\])(?::{PORT})?/sources/uploads/(?P<id>[0-9a-f]{{32}})")
 PROVIDER_CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 RETRIES = 2
+# httpx errors raised when the model server gave no HTTP answer.
+UNREACHABLE = {"ConnectError", "ReadError", "WriteError", "CloseError", "RemoteProtocolError"}
 MAX_RETRY_WAIT = 30
 COOLDOWN_RELEASE_SPREAD = 5
 BATCH_SIZE = 100
@@ -74,8 +77,10 @@ class FailureDiagnostics:
             return
         self.failure_detail = failure_detail(receipt)
         status, error = self.failure_detail.get("http_status"), self.failure_detail.get("error_type")
-        if error in ("ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout"):
+        if error in context.TIMEOUTS:
             self.failure_code = "local_model_timeout"
+        elif error in UNREACHABLE:
+            self.failure_code = "local_model_unreachable"
         elif status == 429:
             self.failure_code = "local_model_rate_limit"
         elif type(status) is int and status >= 400:
@@ -86,11 +91,37 @@ class FailureDiagnostics:
             self.failure_code = "local_extraction_failed"
 
 
+class CallLimit:
+    """How many calls of one model role a build sends at once."""
+    def __init__(self):
+        self.limit, self.running, self.cuts = math.inf, 0, 0
+        self.freed = asyncio.Condition()
+
+    @asynccontextmanager
+    async def slot(self):
+        async with self.freed:
+            await self.freed.wait_for(lambda: self.running < self.limit)
+            self.running += 1
+        sent = self.cuts
+
+        def cut():
+            # The calls that ran into the same limit answer 429 together, so only the first of them cuts.
+            if sent == self.cuts:
+                self.limit, self.cuts = max(1, min(self.limit, self.running) // 2), self.cuts + 1
+        try:
+            yield cut
+        finally:
+            async with self.freed:
+                self.running -= 1
+                self.freed.notify_all()
+
+
 class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
     def __init__(self, config, **kwargs):
         super().__init__(config, **kwargs)
         self.cooldown_until = 0.0
         self.model_failed = asyncio.Event()
+        self.limits = {"chat": CallLimit(), "embedding": CallLimit()}
 
     def record_receipt(self, receipt):
         super().record_receipt(receipt)
@@ -103,7 +134,11 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
         loop = asyncio.get_running_loop()
         pause = 0
         # One call has RETRIES + 1 attempts whatever transient failures it meets, so call_seconds bounds it. A timeout or
-        # a retryable reply takes the one `backoff` retry Models.request would give it, and Models.request sends no more.
+        # a retryable reply takes the one `backoff` retry Models.request gives a chat call, and Models.request sends no
+        # more.
+        # An embedding call without a backup borrows chat's one timeout retry.
+        if kind == "embedding" and not self.embedding_backup:
+            backoff = context.CHAT_BACKOFF[0]
         for attempt in range(RETRIES + 1):
             with context.clock_row(kind + "_retries") if attempt else nullcontext():
                 # An attempt waits once, for its own retry wait or the shared pause, whichever ends later, and then
@@ -118,15 +153,21 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
             retry = attempt < RETRIES
             limited = False
 
-            def wait(headers, attempt=attempt):
-                nonlocal limited
-                limited = True
-                return self.retry_wait(headers, attempt)
+            # ponytail: the wait for a slot is outside call_seconds and inside the slack of LightRAG's stop at twice it;
+            # bound it if an endpoint that answered 429 stays slow enough to use that slack up. The limit never rises
+            # within a batch; add a rise if an endpoint's limit grows during one.
+            async with self.limits[kind].slot() as cut:
+                def wait(response, attempt=attempt):
+                    nonlocal limited
+                    limited = True
+                    if response.status_code in (429, 529):
+                        cut()
+                    return self.retry_wait(response.headers, attempt)
 
-            # An embedding endpoint with a backup leaves a 5xx to the backup, which answers without a wait.
-            output, delay = await super()._request_once(
-                kind, endpoint, payload, backoff if retry else None, fallback,
-                retry_wait=wait if retry and (kind == "chat" or not self.embedding_backup) else None, **options)
+                # With a backup, an embedding call's 429, 5xx or timeout goes to the backup at once.
+                output, delay = await super()._request_once(
+                    kind, endpoint, payload, backoff if retry else None, fallback,
+                    retry_wait=wait if retry and (kind == "chat" or not self.embedding_backup) else None, **options)
             if delay is None:
                 return output, None
             # A retry wait is in the shared pause; a `backoff` wait is the call's own.
