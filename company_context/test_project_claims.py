@@ -1396,14 +1396,73 @@ def listed_names(tmp_path, profile, names, *stated):
     return sorted(project["names"] for project in listed(root, models, profile)["projects"])
 
 
-def test_a_name_after_an_organization_and_a_slash_joins_the_row_of_that_name(tmp_path, profile):
-    joined, apart = ("누리 실증", "가온소프트/누리 실증 용역", "가온소프트 / 누리 실증의 건"), ("가온소프트/하천 예측", "AI/ML 플랫폼 구축")
-    assert listed_names(tmp_path, profile, (*joined, *apart)) == sorted([sorted(joined), *([name] for name in apart)])
+def rows(tmp_path, profile, *stated):
+    names = tuple(dict.fromkeys(claim[0] for claim in stated))
+    document = DOCUMENT | {"text": " / ".join(names) + " " + " ".join(claim[3] for claim in stated)}
+    models, _ = chat(stating(*stated), entities=tuple((name, name, "Project") for name in names))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    return sorted(project["names"] for project in listed(root, models, profile)["projects"])
+
+
+def ordered(name, client):
+    return name, "client", client, f"{name} 발주처: {client}"
+
+
+def test_a_name_after_an_organization_and_a_slash_keeps_its_own_row(tmp_path, profile):
+    names = ("AI 상담 PoC", "가온은행/AI 상담 PoC", "누리은행/AI 상담 PoC", "ML 플랫폼 구축", "AI/ML 플랫폼 구축", "25년 가온 실증",
+             "24/25년 가온 실증")
+    assert listed_names(tmp_path, profile, names) == sorted([name] for name in names)
+
+
+def test_names_that_differ_only_by_a_suffix_or_a_middle_dot_keep_their_rows_when_their_clients_differ(tmp_path, profile):
+    assert rows(tmp_path, profile, ordered("하천 예측 과제", "미래기술진흥원"), ordered("하천 예측 용역", "가온시청"),
+                ordered("가온·누리 실증", "미래기술진흥원"), ordered("가온누리 실증", "가온시청")) == [
+        ["가온·누리 실증"], ["가온누리 실증"], ["하천 예측 과제"], ["하천 예측 용역"]]
+
+
+def test_a_name_without_a_client_joins_a_name_differing_by_a_suffix_only_when_one_client_is_stated(tmp_path, profile):
+    funded = ("하천 예측", "participant_org", {"name": "가온소프트", "role": "주관"}, "하천 예측 주관: 가온소프트")
+    assert rows(tmp_path, profile, ordered("하천 예측 과제", "미래기술진흥원"), funded) == [["하천 예측", "하천 예측 과제"]]
+    (tmp_path / "two").mkdir()
+    assert rows(tmp_path / "two", profile, ordered("하천 예측 과제", "미래기술진흥원"), ordered("하천 예측 용역", "가온시청"),
+                funded) == [["하천 예측"], ["하천 예측 과제"], ["하천 예측 용역"]]
+
+
+def test_formal_names_that_differ_only_by_a_suffix_join_nothing_when_their_clients_differ(tmp_path, profile):
+    formal = [(name, "formal_name", value, f"{name} 사업명: {value}") for name, value in
+              (("누리 하천", "누리 하천 예측 과제"), ("가온 하천", "누리 하천 예측 용역"))]
+    assert rows(tmp_path, profile, ordered("누리 하천", "미래기술진흥원"), ordered("가온 하천", "가온시청"), *formal) == [
+        ["가온 하천"], ["누리 하천"]]
+
+
+def test_a_middle_dot_between_two_digits_keeps_names_apart_and_a_bullet_is_a_middle_dot(tmp_path, profile):
+    names = ("1·2공구 정비 사업", "12공구 정비 사업", "3·1공구 정비 사업", "31공구 정비 사업", "가온•누리 실증", "가온누리 실증",
+             "1•2공구 정비 사업")
+    assert listed_names(tmp_path, profile, names) == sorted([
+        ["12공구 정비 사업"], ["31공구 정비 사업"], ["3·1공구 정비 사업"], sorted(["1·2공구 정비 사업", "1•2공구 정비 사업"]),
+        sorted(["가온•누리 실증", "가온누리 실증"])])
+
+
+def test_a_participant_named_as_the_project_before_a_suffix_other_than_사업_or_과제_is_evidence(tmp_path, profile):
+    funded = ("가온소프트 계약", "participant_org", {"name": "가온소프트", "role": "주관"}, "가온소프트 계약 주관: 가온소프트")
+    assert rows(tmp_path, profile, funded) == [["가온소프트 계약"]]
+
+
+@pytest.mark.parametrize("name", ("Nuri PoC 2026", "Horizon 2020", "Smart City 2030", "Gaon Heatmap v2.0.1", "CES 2026 Gaon Pavilion",
+                                  "Vision 2030 사업", "ISO 27001 과제", "GAON-X100 용역", "AX 1000", "K-City 5G 100", "Sprint 123"))
+def test_a_name_with_a_word_that_is_not_a_number_is_listed(tmp_path, profile, name):
+    assert listed_names(tmp_path, profile, [name]) == [[name]]
+
+
+def test_a_numbered_name_with_a_formal_name_that_is_not_a_number_is_listed(tmp_path, profile):
+    formal = ("KCT0009876", "formal_name", "가온 열지도 구축 사업", "KCT0009876 사업명: 가온 열지도 구축 사업")
+    assert listed_names(tmp_path, profile, ["KCT0009876"], formal) == [["KCT0009876"]]
 
 
 @pytest.mark.parametrize("name", ("10-2024-0123456", "10-2024-0123456 출원", "출원번호 10-2024-0123456", "10-2024-0123456 특허 출원료",
                                   "P24-0123KR", "ABC-1234", "KCT0009876", "NCT01234567", "1711234567", "과제고유번호 1711234567",
-                                  "RS-2024-00123456", "RS-2024-00123456 과제"))
+                                  "RS-2024-00123456", "RS-2024-00123456 과제", "출원번호: 10-2024-0123456",
+                                  "특허 제10-1234567호"))
 def test_a_name_that_is_only_a_patent_reference_jira_or_registry_number_is_not_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == []
 

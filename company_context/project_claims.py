@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 import fcntl
 import inspect
+import itertools
 import json
 import os
 from pathlib import Path
@@ -99,15 +100,17 @@ NAMED_KIND = re.compile(r"(?P<change_approval>변경\s*(?:승인|협약))|(?P<ag
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 # A 사업 has a customer, a funder or a contract, so `projects` lists a group only once a claim states one, and its reply names
 # these attributes so a caller can tell which values keep a row listed. Sources write one 사업 with or without any of the
-# trailing words SUFFIXES lists, as 가온 실증, 가온 실증 용역 and 가온 실증 용역 계약의 건, so names compare without them, and with
-# any middle dot or none.
-EVIDENCE, SUFFIXES = ("client", "participant_org", *AMOUNTS), ("의건", "계약", "용역", "사업", "과제")
-MIDDLE_DOTS = re.compile("[\u00b7\u119e\u2027\u2219\u22c5\u30fb]")  # NFKC has already folded ㆍ to ᆞ and ･ to ・.
-# A run of Latin letters, digits and marks with three digits or more is an identifier: a patent's application number, a
-# patent firm's reference number, a Jira key, a trial registry number or a 과제번호. A name holding only identifiers and
-# NUMBER_WORDS names no 사업, as 출원번호 10-2024-0123456 or KCT0009876.
-MARKED_RUN = re.compile(r"[0-9a-z_./#-]+")
-NUMBER_WORDS = re.compile("(?:특허|출원|등록|과제|고유|관리|번호|료)*")
+# trailing words SUFFIXES lists, as 가온 실증, 가온 실증 용역 and 가온 실증 용역 계약의 건, and with any middle dot or none, so
+# `groups` joins names alike but for these unless their clients differ. A participant is the 사업 itself only when its name
+# equals the 사업's less OWN_SUFFIXES, so 가온소프트 계약 keeps 가온소프트 as its participant.
+EVIDENCE, SUFFIXES, OWN_SUFFIXES = ("client", "participant_org", *AMOUNTS), ("의건", "계약", "용역", "사업", "과제"), ("사업", "과제")
+MIDDLE_DOTS = re.compile("[\u00b7\u119e\u2022\u2027\u2219\u22c5\u30fb]")  # NFKC has already folded ㆍ to ᆞ and ･ to ・.
+LOOSE_DOT = re.compile("(?<![0-9])\u00b7|\u00b7(?![0-9])")  # A dot between two digits separates, as in 1·2공구.
+# A word of Latin letters, digits and marks with three digits or more and no more letters than digits is an identifier: a
+# patent's application or registration number (제10-1234567호), a patent firm's reference number, a Jira key, a trial
+# registry number or a 과제번호. A name whose words are identifiers and NUMBER_WORDS names no 사업, as 출원번호 10-2024-0123456.
+IDENTIFIER = re.compile(r"제?([0-9a-z_./#:-]+)호?")
+NUMBER_WORDS = re.compile("(?:특허|출원|등록|과제|고유|관리|번호|료)+:?")
 # A generic name names no one 사업, so it is not listed and joins nothing: a name empty once compared, a bare generic word,
 # or a word a document uses for a 사업 it has already named (본 사업, 해당 과제, 이번 용역), which every document uses for its own.
 REFERRING = ("본", "당", "동", "해당", "상기", "이", "그", "이번", "금번")
@@ -231,17 +234,31 @@ def key(name):
     return "".join(MARKS.sub("", unicodedata.normalize("NFKC", name)).split())
 
 
+def spelling(name):
+    return MIDDLE_DOTS.sub("\u00b7", DIGIT_DASH.sub("", re.sub(DASH, "-", key(name)))).casefold()
+
+
+def own_key(name):
+    stated = spelling(name)
+    return next((stated.removesuffix(suffix) for suffix in OWN_SUFFIXES if stated.endswith(suffix)), stated)
+
+
 def name_key(name):
-    stated = MIDDLE_DOTS.sub("", DIGIT_DASH.sub("", re.sub(DASH, "-", key(name))).casefold())
+    stated = LOOSE_DOT.sub("", spelling(name))
     while stated.endswith(SUFFIXES):
         stated = next(stated.removesuffix(suffix) for suffix in SUFFIXES if stated.endswith(suffix))
     return stated
 
 
+def identifier(word):
+    run = IDENTIFIER.fullmatch(word)
+    digits = sum(map(str.isdigit, run[1])) if run else 0
+    return digits >= 3 and digits >= sum(map(str.isalpha, run[1]))
+
+
 def numbered_only(name):
-    stated = name_key(name)
-    left = MARKED_RUN.sub(lambda run: "" if sum(map(str.isdigit, run[0])) >= 3 else run[0], stated)
-    return left != stated and NUMBER_WORDS.fullmatch(left) is not None
+    words = re.sub(DASH, "-", MARKS.sub("", unicodedata.normalize("NFKC", name))).casefold().split()
+    return any(map(identifier, words)) and all(identifier(word) or NUMBER_WORDS.fullmatch(word) for word in words)
 
 
 def placeholder(name):
@@ -891,6 +908,10 @@ def resolved(claims, names):
 def groups(names, claims, named, declared):
     """`declared` holds the name lists a person declared one 사업 each; a name no longer among `names` joins nothing."""
     parent = {name: name for name in names}
+    clients = {name: set() for name in names}
+    for claim in claims:
+        if claim.attribute == "client" and claim.project in clients:
+            clients[claim.project].add(spelling(claim.value))
 
     def find(name):
         while parent[name] != name:
@@ -899,33 +920,47 @@ def groups(names, claims, named, declared):
         return name
 
     def join(first, second):
-        parent[find(first)] = find(second)
+        first, second = find(first), find(second)
+        if first != second:
+            parent[first] = second
+            clients[second] |= clients.pop(first)
 
-    spelled, numbered = {}, {}
+    spelled, numbered, alike = {}, {}, {}
     for name in names:
-        join(spelled.setdefault(name_key(name), name), name)
+        join(spelled.setdefault(spelling(name), name), name)
+        alike.setdefault(name_key(name), []).append(name)
         if len(numbers := grant_numbers(name)) == 1:
             join(numbered.setdefault(*numbers, name), name)
-    for name in names:  # A name after an organization and a slash, as 가온소프트/누리 실증, is the 사업 so named when one is listed.
-        after = name_key(unicodedata.normalize("NFKC", name).partition("/")[2])
-        if after in spelled:
-            join(spelled[after], name)
     formal = {}
     for claim in claims:
         if claim.attribute not in ("formal_name", "alias") or generic(claim.value):
             continue
         if len(numbers := grant_numbers(claim.value)) == 1:
             join(numbered.setdefault(*numbers, claim.project), claim.project)
-        stated = name_key(claim.value)
         if claim.attribute == "formal_name":
-            join(formal.setdefault(stated, claim.project), claim.project)
+            join(formal.setdefault(spelling(claim.value), claim.project), claim.project)
+            alike.setdefault(("formal_name", name_key(claim.value)), []).append(claim.project)
         for name in named[claim.source_id]:  # A claim joins an entity only through a name its own source gives.
-            if name in parent and name_key(name) == stated:
+            if name in parent and spelling(name) == spelling(claim.value):
                 join(claim.project, name)
+            elif name in parent and name_key(name) == name_key(claim.value):
+                alike[name_key(name)].append(claim.project)
     for one in declared:
         present = [name for name in one if name in parent]
         for name in present[1:]:
             join(present[0], name)
+    # Names alike but for a suffix or a middle dot join when their groups share a client. One stating no client joins them
+    # only when one client is stated among them, since a wrong join is one an administrator cannot undo.
+    for members in alike.values():
+        roots = {find(name) for name in members}
+        stating, bare = sorted(root for root in roots if clients[root]), sorted(root for root in roots if not clients[root])
+        for first, second in itertools.combinations(stating, 2):
+            if clients[find(first)] & clients[find(second)]:
+                join(first, second)
+        for root in bare[1:]:
+            join(bare[0], root)
+        if bare and len(distinct := {find(root) for root in stating}) == 1:
+            join(bare[0], distinct.pop())
     grouped = {}
     for name in sorted(names):
         grouped.setdefault(find(name), []).append(name)
@@ -933,11 +968,11 @@ def groups(names, claims, named, declared):
 
 
 def names_itself(claim, own):
-    return claim.attribute in ("participant_org", "org_budget") and name_key(claim.value["name"]) in own
+    return claim.attribute in ("participant_org", "org_budget") and own_key(claim.value["name"]) in own
 
 
 def without_own_org(claim, own):
-    if claim.attribute == "researcher" and claim.value["org"] and name_key(claim.value["org"]) in own:
+    if claim.attribute == "researcher" and claim.value["org"] and own_key(claim.value["org"]) in own:
         return claim._replace(value=claim.value | {"org": None})
     return claim
 
@@ -1079,10 +1114,10 @@ def projects(corpus, config, claimed: Claims, evidence: Evidence, exclude, decla
         if claim.project in group:
             by_group[group[claim.project]].append(claim)
     for names, stated in zip(grouped, by_group):
-        own = {name_key(name) for name in names} | {name_key(claim.value) for claim in stated
-                                                     if claim.attribute in ("formal_name", "alias") and not generic(claim.value)}
+        titles = [claim.value for claim in stated if claim.attribute in ("formal_name", "alias") and not generic(claim.value)]
+        own = {own_key(name) for name in (*names, *titles)}
         stated = [without_own_org(claim, own) for claim in stated if not names_itself(claim, own)]
-        if not any(claim.attribute in EVIDENCE for claim in stated) or all(numbered_only(name) for name in names):
+        if not any(claim.attribute in EVIDENCE for claim in stated) or all(map(numbered_only, (*names, *titles))):
             continue
         project, conflicts = {"names": names}, []
         for attribute, (field, identity) in SHOWN.items():
