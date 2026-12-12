@@ -7,6 +7,7 @@ from email.utils import parsedate_to_datetime
 from functools import cached_property
 import ipaddress
 import json
+import math
 from itertools import zip_longest
 from types import SimpleNamespace
 import os
@@ -90,11 +91,38 @@ class FailureDiagnostics:
             self.failure_code = "local_extraction_failed"
 
 
+class CallLimit:
+    """How many calls of one model role a build sends at once. A 429 or 529 halves the smaller of the limit and the calls
+    running, once for all the calls sent since the last cut."""
+    def __init__(self):
+        self.limit, self.running, self.cuts = math.inf, 0, 0
+        self.freed = asyncio.Condition()
+
+    @asynccontextmanager
+    async def slot(self):
+        async with self.freed:
+            await self.freed.wait_for(lambda: self.running < self.limit)
+            self.running += 1
+        sent = self.cuts
+
+        def cut():
+            # The calls that ran into the same limit answer 429 together, so only the first of them cuts.
+            if sent == self.cuts:
+                self.limit, self.cuts = max(1, min(self.limit, self.running) // 2), self.cuts + 1
+        try:
+            yield cut
+        finally:
+            async with self.freed:
+                self.running -= 1
+                self.freed.notify_all()
+
+
 class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
     def __init__(self, config, **kwargs):
         super().__init__(config, **kwargs)
         self.cooldown_until = 0.0
         self.model_failed = asyncio.Event()
+        self.limits = {"chat": CallLimit(), "embedding": CallLimit()}
 
     def record_receipt(self, receipt):
         super().record_receipt(receipt)
@@ -125,15 +153,21 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
             retry = attempt < RETRIES
             limited = False
 
-            def wait(headers, attempt=attempt):
-                nonlocal limited
-                limited = True
-                return self.retry_wait(headers, attempt)
+            # ponytail: the wait for a slot is outside call_seconds and inside the slack of LightRAG's stop at twice it;
+            # bound it if an endpoint that answered 429 stays slow enough to use that slack up. The limit never rises
+            # within a batch; add a rise if an endpoint's limit grows during one.
+            async with self.limits[kind].slot() as cut:
+                def wait(response, attempt=attempt):
+                    nonlocal limited
+                    limited = True
+                    if response.status_code in (429, 529):
+                        cut()
+                    return self.retry_wait(response.headers, attempt)
 
-            # An embedding endpoint with a backup leaves a 5xx to the backup, which answers without a wait.
-            output, delay = await super()._request_once(
-                kind, endpoint, payload, backoff if retry else None, fallback,
-                retry_wait=wait if retry and (kind == "chat" or not self.embedding_backup) else None, **options)
+                # An embedding endpoint with a backup leaves a 5xx to the backup, which answers without a wait.
+                output, delay = await super()._request_once(
+                    kind, endpoint, payload, backoff if retry else None, fallback,
+                    retry_wait=wait if retry and (kind == "chat" or not self.embedding_backup) else None, **options)
             if delay is None:
                 return output, None
             # A retry wait is in the shared pause; a `backoff` wait is the call's own.

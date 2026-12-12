@@ -1559,6 +1559,37 @@ def test_a_batch_embeds_at_its_parallelism(tmp_path, monkeypatch, profile):
     assert wall <= capped / 3, (wall, capped)
 
 
+def test_a_batch_completes_against_an_embedding_endpoint_that_admits_fewer_calls_at_once(tmp_path, monkeypatch, profile):
+    # The endpoint answers 429 to calls beyond four at once while the build sends sixteen, and each call it admits takes
+    # longer than the Retry-After, so calls that kept retrying at sixteen would keep the endpoint full through every attempt.
+    monkeypatch.setattr(graph.context, "EMBEDDING_TEXTS_PER_CALL", 1)
+    seen = {"running": 0, "refused": 0}
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        if url.endswith("/embeddings"):
+            if seen["running"] == 4:
+                seen["refused"] += 1
+                return httpx.Response(429, headers={"Retry-After": "1"}, request=request, json={"error": {}})
+            seen["running"] += 1
+            try:
+                await asyncio.sleep(1.5)
+            finally:
+                seen["running"] -= 1
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": [1.] * SETTINGS["dimensions"]} for index in range(len(json["input"]))]})
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": await MarkerModels().extract(json["messages"][-1]["content"])}}]})
+
+    records = [marker_record(number, f"{chr(65 + number)}MARK") for number in range(8)]
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        reply = asyncio.run(graph.build_batch(tmp_path, {"revision": "a" * 64, "build": "build-a", "records": records,
+                                                         "read_claims": False}, parallelism=16, profile=profile))
+    assert reply["source_count"] == 8 and seen["refused"]
+
+
 @pytest.mark.parametrize("parallelism", (1, 2))
 def test_a_batch_writes_its_stores_as_often_however_many_records_it_holds(tmp_path, parallelism, profile):
     def flushes(name, markers):

@@ -633,7 +633,7 @@ class Models:
                     if diagnostics:
                         receipt["failure_metadata"] = diagnostics
                     if retry_wait and response.status_code in RETRIED_STATUSES:
-                        delay = retry_wait(response.headers)
+                        delay = retry_wait(response)
                         if delay is not None:
                             receipt["status"] = kind + "_retry_cost_reserved"
                             return None, delay
