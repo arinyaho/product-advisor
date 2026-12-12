@@ -33,7 +33,7 @@ PORT = r"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2
 UPLOAD_LINK = re.compile(rf"https://(?:(?P<name>{LABEL}(?:\.{LABEL})*)|\[(?P<ip6>[0-9a-f:.]+)\])(?::{PORT})?/sources/uploads/(?P<id>[0-9a-f]{{32}})")
 PROVIDER_CONNECTION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 RETRIES = 2
-# The names of httpx.NetworkError's subclasses and of RemoteProtocolError: the model server gave no HTTP answer.
+# httpx errors raised when the model server gave no HTTP answer.
 UNREACHABLE = {"ConnectError", "ReadError", "WriteError", "CloseError", "RemoteProtocolError"}
 MAX_RETRY_WAIT = 30
 COOLDOWN_RELEASE_SPREAD = 5
@@ -92,8 +92,7 @@ class FailureDiagnostics:
 
 
 class CallLimit:
-    """How many calls of one model role a build sends at once. A 429 or 529 halves the smaller of the limit and the calls
-    running, once for all the calls sent since the last cut."""
+    """How many calls of one model role a build sends at once."""
     def __init__(self):
         self.limit, self.running, self.cuts = math.inf, 0, 0
         self.freed = asyncio.Condition()
@@ -136,7 +135,8 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
         pause = 0
         # One call has RETRIES + 1 attempts whatever transient failures it meets, so call_seconds bounds it. A timeout or
         # a retryable reply takes the one `backoff` retry Models.request gives a chat call, and Models.request sends no
-        # more. An embedding call takes the same retry, unless its backup answers a timeout instead.
+        # more.
+        # An embedding call without a backup borrows chat's one timeout retry.
         if kind == "embedding" and not self.embedding_backup:
             backoff = context.CHAT_BACKOFF[0]
         for attempt in range(RETRIES + 1):
@@ -164,7 +164,7 @@ class ConfiguredModels(FailureDiagnostics, private_textbooks.TextbookModels):
                         cut()
                     return self.retry_wait(response.headers, attempt)
 
-                # An embedding endpoint with a backup leaves a 5xx to the backup, which answers without a wait.
+                # With a backup, an embedding call's 429, 5xx or timeout goes to the backup at once.
                 output, delay = await super()._request_once(
                     kind, endpoint, payload, backoff if retry else None, fallback,
                     retry_wait=wait if retry and (kind == "chat" or not self.embedding_backup) else None, **options)

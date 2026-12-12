@@ -1058,8 +1058,6 @@ def test_a_rate_limit_retry_caps_attempts_and_long_waits(monkeypatch, kind, retr
 
 
 def build_answering(root, profile, endpoint, failures, answer=503, seconds=0):
-    """Build two records while the first `failures` calls to `endpoint` get `answer`: an HTTP status, an HTTPX
-    exception class, or the JSON body of an HTTP 200."""
     sent = []
 
     async def post(url, json, headers):
@@ -1527,7 +1525,7 @@ def test_a_build_embeds_at_its_parallelism_unless_a_backup_takes_its_429s(tmp_pa
 
 
 def test_a_batch_embeds_at_its_parallelism(tmp_path, monkeypatch, profile):
-    # One text per call gives 32 records about a hundred embedding calls, each answered after the same fixed time.
+    # One text per call, so the flush makes enough embedding calls to show concurrency.
     monkeypatch.setattr(graph.context, "EMBEDDING_TEXTS_PER_CALL", 1)
     latency = .3
 
@@ -1551,17 +1549,15 @@ def test_a_batch_embeds_at_its_parallelism(tmp_path, monkeypatch, profile):
                                                           "read_claims": False}, parallelism=parallelism, profile=profile))["stages"]
         return stages["storage_flush"]["wall_seconds"], stages["embedding_calls_in_storage_flush"]
 
-    # Embedding calls at parallelism 4 run four at once, as the former cap ran them at any parallelism; storage_flush makes
-    # no other model call, so its wall time at 4 is its time under that cap.
-    capped, _ = storage_flush(4)
+    # storage_flush makes no other model call, so its wall time measures embedding concurrency alone.
+    at_four, _ = storage_flush(4)
     wall, calls = storage_flush(16)
     assert calls["count"] > 16 and calls["peak_concurrency"] > 4
-    assert wall <= capped / 3, (wall, capped)
+    assert wall <= at_four / 3, (wall, at_four)
 
 
 def test_a_batch_completes_against_an_embedding_endpoint_that_admits_fewer_calls_at_once(tmp_path, monkeypatch, profile):
-    # The endpoint answers 429 to calls beyond four at once while the build sends sixteen, and each call it admits takes
-    # longer than the Retry-After, so calls that kept retrying at sixteen would keep the endpoint full through every attempt.
+    # Each admitted call outlasts the Retry-After, so without the halving limit every retry would find the endpoint full.
     monkeypatch.setattr(graph.context, "EMBEDDING_TEXTS_PER_CALL", 1)
     seen = {"running": 0, "refused": 0}
 

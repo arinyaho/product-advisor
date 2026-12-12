@@ -648,7 +648,7 @@ class Models:
                         else:
                             receipt.update(status="rate_limited_cost_reserved", local_fallback="completed")
                             return output, None
-                    # A caller with its own `retry_wait` paces 429s itself, and a 429 that one does not wait out fails.
+                    # 429s belong to `retry_wait`; one it declines fails instead of taking the index backoff.
                     if kind == "embedding" and response.status_code == 429 and backoff is not None and not retry_wait:
                         delay = max(backoff, diagnostics.get("retry-after", 0))
                         if delay <= INDEX_EMBEDDING_BACKOFF[-1]:
@@ -717,7 +717,6 @@ class Models:
             raise
         except Exception as error:
             receipt["error_type"] = type(error).__name__
-            # A paced embedding call, which has no `retry_wait`, does not retry a timeout.
             if backoff is not None and (kind == "chat" or retry_wait) and receipt["error_type"] in TIMEOUTS:
                 receipt["status"] = kind + "_retry_cost_reserved"
                 return None, backoff
