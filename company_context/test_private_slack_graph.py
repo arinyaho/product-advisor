@@ -1224,7 +1224,7 @@ def test_one_chat_call_has_three_attempts_whatever_transient_failures_it_meets(m
     assert (len(sent), models.failure_code) == (sends, failure_code)
 
 
-@pytest.mark.parametrize("kind, status", (("chat", 429), ("chat", 529), ("chat", 503), ("embedding", 429), ("embedding", 503)))
+@pytest.mark.parametrize("kind, status", (("chat", 429), ("chat", 529), ("chat", 503), ("embedding", 429), ("embedding", 529), ("embedding", 503)))
 def test_a_ledger_holding_a_retried_attempt_refuses_no_later_call(tmp_path, monkeypatch, kind, status):
     monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
     sent = []
@@ -1514,6 +1514,16 @@ def test_build_batch_reply_times_each_stage_and_counts_the_model_calls_the_endpo
     assert {"seed_responses", "open_storages", "indexing", "extraction", "merge",
             "storage_flush", "close_engine", "save_responses"} <= stages.keys()
     assert all(row["wall_seconds"] <= stages["total"]["wall_seconds"] for row in stages.values())
+
+
+@pytest.mark.parametrize("backup, at_once", [(False, 16), (True, 4)])
+def test_a_build_embeds_at_its_parallelism_unless_a_backup_takes_its_429s(tmp_path, backup, at_once):
+    config = graph.private_textbooks.model_config(dict(
+        graph.private_textbooks.OPENROUTER_DEFAULT, dimensions=3, chat_key="synthetic-chat", embedding_key="synthetic-primary",
+        **({"embedding_backup_url": LOCAL, "embedding_backup_key": "synthetic-secondary"} if backup else {})))
+    with patch.object(graph.context, "LightRAG") as lightrag:
+        graph.context.engine(tmp_path, graph.ConfiguredModels(config, ingestion=True), building=True, parallelism=16)
+    assert lightrag.call_args.kwargs["embedding_func_max_async"] == at_once
 
 
 def test_a_batch_embeds_at_its_parallelism(tmp_path, monkeypatch, profile):

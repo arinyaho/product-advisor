@@ -961,7 +961,9 @@ def engine(directory, models, *, building=False, workspace=None, parallelism=1, 
             working_dir=str(directory), workspace=workspace or "company-" + digest(str(Path(directory).resolve()))[:20],
             embedding_func=EmbeddingFunc(embedding_dim=models.config["dimensions"], max_token_size=8192, model_name=models.config["embedding_model"], func=embed),
             llm_model_func=extract, llm_model_name=chat_identity(models.config),
-            llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else parallelism,
+            # An embedding backup answers a 429 at once instead of waiting it out, so with one the calls stay at four at once.
+            llm_model_max_async=parallelism, embedding_func_max_async=1 if paced_embedding else (
+                min(parallelism, 4) if getattr(models, "embedding_backup", None) else parallelism),
             max_parallel_insert=parallelism, embedding_batch_num=EMBEDDING_TEXTS_PER_CALL,
             **options,
             default_embedding_timeout=call_seconds("embedding") if call_seconds else MODEL_TIMEOUT_SECONDS,
