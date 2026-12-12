@@ -1338,16 +1338,18 @@ def test_a_ticket_sprint_meeting_stage_or_file_with_no_client_participant_or_bud
     assert [project["names"] for project in listed(root, models, profile)["projects"]] == [[FORMAL]]
 
 
-def test_names_that_differ_only_by_spacing_case_or_a_trailing_사업_or_과제_are_one_project(tmp_path, profile):
-    one, contract = ("가온 열지도 구축", "가온 열지도 구축 사업", "가온열지도구축 과제"), "가온 열지도 구축 계약"
+def test_names_that_differ_only_by_spacing_case_middle_dots_or_trailing_suffixes_are_one_project(tmp_path, profile):
+    one = ("가온 열지도 구축", "가온 열지도 구축 사업", "가온열지도구축 과제", "가온 열지도 구축 계약", "가온 열지도 구축 용역",
+           "가온 열지도 구축의 건", "가온 열지도 구축 용역 계약의 건")
     cased = ("Nuri PoC", "NURI PoC")
-    names = (*one, contract, *cased)
+    dotted = ("가온·누리 실증", "가온ㆍ누리 실증", "가온・누리 실증", "가온‧누리 실증", "가온 누리 실증")
+    names = (*one, *cased, *dotted)
     document = DOCUMENT | {"text": " / ".join(names) + f" {ORDERED}"}
     models, _ = chat(stating(*((name, "client", "미래기술진흥원", ORDERED) for name in names)),
                      entities=tuple((name, name, "Project") for name in names))
     root, _ = build(tmp_path, "generation", [document], models, profile)
     assert sorted(project["names"] for project in listed(root, models, profile)["projects"]) == sorted(
-        [sorted(one), [contract], sorted(cased)])
+        [sorted(one), sorted(cased), sorted(dotted)])
 
 
 @pytest.mark.parametrize("name", ("사업", "과제", "PoC", "BMT", "MOU 사업", "본 사업", "본 과제", "해당 사업", "상기 과제", "이번 용역"))
@@ -1392,6 +1394,23 @@ def listed_names(tmp_path, profile, names, *stated):
                      entities=tuple((name, name, "Project") for name in names))
     root, _ = build(tmp_path, "generation", [document], models, profile)
     return sorted(project["names"] for project in listed(root, models, profile)["projects"])
+
+
+def test_a_name_after_an_organization_and_a_slash_joins_the_row_of_that_name(tmp_path, profile):
+    joined, apart = ("누리 실증", "가온소프트/누리 실증 용역", "가온소프트 / 누리 실증의 건"), ("가온소프트/하천 예측", "AI/ML 플랫폼 구축")
+    assert listed_names(tmp_path, profile, (*joined, *apart)) == sorted([sorted(joined), *([name] for name in apart)])
+
+
+@pytest.mark.parametrize("name", ("10-2024-0123456", "10-2024-0123456 출원", "출원번호 10-2024-0123456", "10-2024-0123456 특허 출원료",
+                                  "P24-0123KR", "ABC-1234", "KCT0009876", "NCT01234567", "1711234567", "과제고유번호 1711234567",
+                                  "RS-2024-00123456", "RS-2024-00123456 과제"))
+def test_a_name_that_is_only_a_patent_reference_jira_or_registry_number_is_not_listed(tmp_path, profile, name):
+    assert listed_names(tmp_path, profile, [name]) == []
+
+
+def test_a_name_that_is_only_a_과제번호_joins_the_row_carrying_it(tmp_path, profile):
+    names = ("RS-2024-00123456", "하천 수위 예측 RS-2024-00123456")
+    assert listed_names(tmp_path, profile, names) == [sorted(names)]
 
 
 @pytest.mark.parametrize("name", ("HTTP 5xx 장애 대응 용역", "20XX 가온 박람회 운영 용역", "OO-Link 연동 용역", "○ 가온 실증 과제"))
