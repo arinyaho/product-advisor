@@ -1163,7 +1163,8 @@ def loaded(value) -> Evidence | None:
                                "filed": {source: [Filed(source, *row) for row in rows] for source, rows in value["filed"].items()}})
 
 
-def projects(config, evidence: Evidence, exclude, declared, approved):
+def projects(config, evidence: Evidence, exclude, declared, approved, chosen=()):
+    """`chosen` holds the names a person read and listed, so OCR alone reading them leaves out no group."""
     excluded, records = set(exclude), evidence.records
     order = {source: number for number, source in enumerate(records)}
     held = {name: sources - excluded for name, sources in evidence.sources.items() if sources - excluded}
@@ -1211,20 +1212,24 @@ def projects(config, evidence: Evidence, exclude, declared, approved):
                 **({"unit_quote": claim.unit_quote} if claim.attribute in AMOUNTS else {}), "key": stated,
                 "urls": list(by_key[stated]), "url": row["url"], "title": row["title"]}
 
-    typed = {name for name in held if evidence.typed[name] - excluded}
-    listed, grouped = [], groups(held, found, named, declared, typed)
+    chosen = set(chosen)
+    typed = {name for name in held if evidence.typed[name] - excluded or name in chosen}
+    listed, ocr_only, grouped = [], [], groups(held, found, named, declared, typed)
     by_group = [[] for _ in grouped]
     group = {name: number for number, names in enumerate(grouped) for name in names}
     for claim in found:
         if claim.project in group:
             by_group[group[claim.project]].append(claim)
     for names, stated in zip(grouped, by_group):
-        if not typed.intersection(names):
-            continue  # Only OCR read every name, which may be garbled readings of a real one.
         titles = [claim.value for claim in stated if claim.attribute in ("formal_name", "alias") and not generic(claim.value)]
         own = {own_key(name) for name in (*names, *titles)}
         stated = [without_own_org(claim, own) for claim in stated if not names_itself(claim, own)]
         if not any(claim.attribute in EVIDENCE for claim in stated) or all(map(numbered_only, (*names, *titles))):
+            continue
+        within = sorted(set().union(*(held[name] for name in names)), key=order.__getitem__)
+        if not typed.intersection(names):  # Only OCR read every name, which may be garbled readings of a real one.
+            ocr_only.append({"names": names, "sources": [{"url": records[source]["url"], "title": records[source]["title"]}
+                                                         for source in within if approved(records[source])]})
             continue
         project, conflicts, by_attribute = {"names": names}, [], {}
         for claim in stated:
@@ -1265,7 +1270,6 @@ def projects(config, evidence: Evidence, exclude, declared, approved):
             conflicts += [shown(claim, by_key, attribute=attribute) for claim in once.values()]
             values = [shown(claim, by_key) for claim in rows]
             project[field] = values if identity else next(iter(values), None)
-        within = sorted(set().union(*(held[name] for name in names)), key=order.__getitem__)
         listed.append(project | {"conflicts": conflicts, "sources": [
             {"url": records[source]["url"], "title": records[source]["title"],
              "document": {**documents[source].value, "quote": documents[source].quote,
@@ -1285,4 +1289,4 @@ def projects(config, evidence: Evidence, exclude, declared, approved):
             "unreadable_sources": sum(entry["status"] == "unreadable" and entry["stage"] == current for entry in entries.values()),
             "failed_sources": failed,
             "evidence_attributes": list(EVIDENCE),
-            "projects": listed}
+            "projects": listed, "ocr_only": ocr_only}

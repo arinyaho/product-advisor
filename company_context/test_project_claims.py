@@ -135,7 +135,7 @@ def test_a_document_and_a_thread_naming_it_by_its_stated_short_name_give_one_pro
         "evidence_attributes": list(claims.EVIDENCE), "projects": [unstated(sorted([FORMAL, SHORT]), DOCUMENT, THREAD) | {
             "formal_name": shown(DOCUMENT, value=FORMAL, quote=NAMED), "period": shown(DOCUMENT, **WHOLE, quote=PERIOD),
             "aliases": [shown(DOCUMENT, value=SHORT, quote=NAMED)],
-            "participant_orgs": [shown(DOCUMENT, name="가온소프트", role="주관", quote=NAMED)]}]}
+            "participant_orgs": [shown(DOCUMENT, name="가온소프트", role="주관", quote=NAMED)]}], "ocr_only": []}
 
 
 def test_projects_answers_from_what_the_build_wrote_without_opening_the_graph(tmp_path, profile):
@@ -243,7 +243,7 @@ def test_a_project_whose_sources_state_no_client_funder_or_contract_is_not_liste
     root, _ = build(tmp_path, "generation", [THREAD], models, profile)
     assert listed(root, models, profile) == {"claim_stage": stage(), "stage_current": True, "pending_sources": 0,
                                             "unreadable_sources": 0, "failed_sources": [],
-                                            "evidence_attributes": list(claims.EVIDENCE), "projects": []}
+                                            "evidence_attributes": list(claims.EVIDENCE), "projects": [], "ocr_only": []}
 
 
 FIRST_YEAR = {"start": "2026-04-01", "end": "2026-12-31"}
@@ -366,13 +366,13 @@ def test_a_changed_stage_keeps_a_sources_old_claims_until_it_is_read_again(tmp_p
     second, built = build(tmp_path, "generation-2", [THREAD, DOCUMENT], models, profile, previous=first)
     assert listed(second, models, profile) == {"claim_stage": stage(), "stage_current": False, "pending_sources": 1,
                                               "unreadable_sources": 0, "failed_sources": [],
-                                              "evidence_attributes": list(claims.EVIDENCE), "projects": before}
+                                              "evidence_attributes": list(claims.EVIDENCE), "projects": before, "ocr_only": []}
     assert (len(sent["claims"]), built["claims_remaining"]) == (3, 1)
     third, built = build(tmp_path, "generation-3", [THREAD, DOCUMENT], models, profile, previous=second)
     assert (len(sent["claims"]), built["claims_remaining"]) == (4, 0)
     assert listed(third, models, profile) == {"claim_stage": stage(), "stage_current": True, "pending_sources": 0,
                                              "unreadable_sources": 0, "failed_sources": [],
-                                             "evidence_attributes": list(claims.EVIDENCE), "projects": before}
+                                             "evidence_attributes": list(claims.EVIDENCE), "projects": before, "ocr_only": []}
 
 
 def test_a_change_to_the_checks_alone_checks_the_stored_replies_again_with_no_model_call(tmp_path, profile, monkeypatch):
@@ -461,7 +461,7 @@ def test_a_build_batch_that_does_not_read_claims_shows_no_quote_from_text_an_edi
     second, _ = build(tmp_path, "generation-2", [edited], models, profile, previous=first, read_claims=False)
     assert listed(second, models, profile) == {"claim_stage": None, "stage_current": True, "pending_sources": 1,
                                                "unreadable_sources": 0, "failed_sources": [],
-                                               "evidence_attributes": list(claims.EVIDENCE), "projects": []}
+                                               "evidence_attributes": list(claims.EVIDENCE), "projects": [], "ocr_only": []}
 
 
 @pytest.mark.parametrize("value", ("false", 0, None))
@@ -3134,6 +3134,25 @@ def scanned_listed(tmp_path, profile, records, joined=None, names=(SCANNED,)):
 def test_a_project_named_only_in_text_ocr_read_and_joined_to_no_other_is_not_listed(tmp_path, profile, ocr):
     record = scanned_document() if ocr else {key: value for key, value in scanned_document().items() if key != "ocr_spans"}
     assert scanned_listed(tmp_path, profile, [record]) == ([] if ocr else [[SCANNED]])
+
+
+def test_a_group_left_out_as_only_ocr_read_is_reported_with_its_sources_and_listed_once_a_person_lists_a_name_of_it(tmp_path, profile):
+    record = scanned_document()
+    models, _ = chat(stating(*JOINED_CLAIMS, (SCANNED, "client", "미래기술진흥원", ORDERED)),
+                     entities=(*PROJECTS, (SCANNED, SCANNED, "Project")))
+    root, _ = build(tmp_path, "generation", [record], models, profile)
+    with patch.object(graph, "ConfiguredModels", models):
+        left = graph.projects(root, {"exclude": []}, profile=profile, workspace_sources=True)
+        chosen = graph.projects(root, {"exclude": [], "listed": [SCANNED, "그래프에 없는 이름"]}, profile=profile,
+                                workspace_sources=True)
+    assert (left["projects"], left["ocr_only"]) == ([], [{"names": [SCANNED], "sources": [{"url": record["url"], "title": record["title"]}]}])
+    assert ([project["names"] for project in chosen["projects"]], chosen["ocr_only"]) == ([[SCANNED]], [])
+
+
+@pytest.mark.parametrize("listed", ("가온", ["가온", 3], ["가"] * 1001, ["가" * 1001]), ids=("not a list", "not a name", "too many", "too long"))
+def test_a_listed_value_other_than_a_list_of_names_is_refused(tmp_path, listed):
+    with pytest.raises(graph.context.InvalidQuery, match="listed"):
+        graph.projects(tmp_path, {"exclude": [], "listed": listed}, workspace_sources=True)
 
 
 def test_a_project_named_in_text_ocr_read_that_joins_a_project_named_elsewhere_is_listed_under_the_joined_row(tmp_path, profile):
