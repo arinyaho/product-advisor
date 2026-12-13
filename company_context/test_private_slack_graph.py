@@ -331,7 +331,7 @@ def test_batch_reuses_verified_generation_and_preserves_unchanged_record_identit
     assert result["source_count"] == 3
     assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2", "slack:3"], [], 0)
     assert json.loads((candidate / "ready.json").read_text()) == {
-        key: value for key, value in result.items() if key not in ("indexed", "retained", "remaining", "stages")}
+        key: value for key, value in result.items() if key not in ("indexed", "retained", "remaining", "remaining_redo", "stages")}
 
 
 def planned_batch(candidate, request, profile, workspace_sources=False):
@@ -377,6 +377,20 @@ def test_batch_builds_changed_records_before_newer_new_ones_and_withdraws_later_
     assert seen["previous"] == previous / "index"
     assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2"], ["slack:5"], 4)
     assert seen["progress"] == {"processed_count": 1, "batch_total": 2, "retained_count": 1, "total_count": 6}
+
+
+
+def test_a_batch_takes_new_records_before_records_whose_published_version_stays_until_rebuilt(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 2)
+    renamed, edited = message(1, "2026-12-01T00:00:00+00:00"), message(2, "2020-01-01T00:00:00+00:00")
+    previous = published_generation(tmp_path / "previous", [renamed, edited], profile)
+    renamed, edited = {**renamed, "title": "Renamed channel"}, {**edited, "text": "Changed body"}
+    added, waiting = message(3, "2025-01-01T00:00:00+00:00"), message(4, "2024-01-01T00:00:00+00:00")
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
+                                                          "records": [renamed, edited, added, waiting]}, profile)
+    assert seen["records"] == [edited, added, message(1, "2026-12-01T00:00:00+00:00")]
+    assert (result["indexed"], result["retained"], result["remaining"], result["remaining_redo"]) == (
+        ["slack:2", "slack:3"], ["slack:1"], 2, 1)
 
 
 SCANNED = [{"start": 0, "end": 11}]

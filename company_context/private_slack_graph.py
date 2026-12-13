@@ -514,14 +514,20 @@ def plan_batch(records, old_records, people, old_people):
             unchanged.append(without_ocr_spans(old) | ranges if old["text"] == row["text"] else old)
         else:
             pending.append(row)
-    pending = interleave_sources_newest_first([row for row in pending if row["source_id"] in old_records]) + interleave_sources_newest_first(
-        [row for row in pending if row["source_id"] not in old_records])
+
+    def stays(row):
+        """A changed record whose published version stays searchable until its own batch, as its text, link and names hold."""
+        old = old_records.get(row["source_id"])
+        return old is not None and same_text_and_link(old, row) and same_names(old, people, old_people)
+
+    # A withdrawn edit leads so it returns to the graph first; a record whose published version stays waits behind new ones.
+    pending = [*interleave_sources_newest_first([row for row in pending if row["source_id"] in old_records and not stays(row)]),
+               *interleave_sources_newest_first([row for row in pending if row["source_id"] not in old_records]),
+               *interleave_sources_newest_first([row for row in pending if stays(row)])]
     size = batch_length(pending)
     batch, later = pending[:size], pending[size:]
-    retained = [old_records[row["source_id"]] for row in later
-                if row["source_id"] in old_records and same_text_and_link(old_records[row["source_id"]], row)
-                and same_names(old_records[row["source_id"]], people, old_people)]
-    return unchanged, batch, retained, len(later)
+    retained = [old_records[row["source_id"]] for row in later if stays(row)]
+    return unchanged, batch, retained, len(later), sum(row["source_id"] in old_records for row in later)
 
 
 async def build_batch(root, request, *, profile=None, parallelism=1, workspace_sources=False, kept=None):
@@ -558,9 +564,9 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         if kept and kept.rag and not reuse:
             raise BuildProcessRestart("previous_not_reusable")
         old_records = {row["source_id"]: row for row in prior["records"]} if reuse else {}
-        unchanged, batch, retained, remaining = plan_batch(source["records"], old_records, context.directory(source["people"]),
-                                                           context.directory(prior.get("people", {}) if reuse else {}))
-        plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining)
+        unchanged, batch, retained, remaining, redo = plan_batch(source["records"], old_records, context.directory(source["people"]),
+                                                                 context.directory(prior.get("people", {}) if reuse else {}))
+        plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining, redo=redo)
         progress.write_text(json.dumps({
             "processed_count": len(unchanged), "batch_total": len(unchanged) + len(batch),
             "retained_count": len(retained), "total_count": len(source["records"])}))
@@ -602,7 +608,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         progress.unlink(missing_ok=True)
     return {**summary, "indexed": [row["source_id"] for row in plan["indexed"]],
             "retained": [row["source_id"] for row in plan["retained"]], "remaining": plan["remaining"],
-            "stages": clock.report()}
+            "remaining_redo": plan["redo"], "stages": clock.report()}
 
 
 async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1, plan=None, claim=None,
