@@ -462,6 +462,10 @@ def recency(row):
 TIMESTAMP_KEYS = ("collected_at", "updated_at")
 
 
+def without_ocr_spans(row):
+    return {key: value for key, value in row.items() if key != "ocr_spans"}
+
+
 def same_apart_from_timestamps(old, row):
     return old == {**row, **{key: old.get(key) for key in TIMESTAMP_KEYS}}
 
@@ -497,8 +501,10 @@ def plan_batch(records, old_records, people, old_people):
     unchanged, pending = [], []
     for row in records:
         old = old_records.get(row["source_id"])
-        if old and same_apart_from_timestamps(context.named_source(old, old_people, True), context.named_source(row, people, True)):
-            unchanged.append(old)
+        if old and same_apart_from_timestamps(without_ocr_spans(context.named_source(old, old_people, True)),
+                                              without_ocr_spans(context.named_source(row, people, True))):
+            # New OCR ranges keep the document, so the generation takes them without a batch slot.
+            unchanged.append(without_ocr_spans(old) | ({"ocr_spans": row["ocr_spans"]} if "ocr_spans" in row else {}))
         else:
             pending.append(row)
     pending = interleave_sources_newest_first([row for row in pending if row["source_id"] in old_records]) + interleave_sources_newest_first(
@@ -613,7 +619,9 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         with context.calling(models):
             async with context.building(source, index, models, previous=previous, parallelism=parallelism,
                                         response_stores=[root.parent / RESPONSE_STORE] + ([seed_store] if seed_store else []),
-                                        requested_snapshot=request, write_once=True, kept=kept) as (_, corpus, rag):
+                                        requested_snapshot=request, write_once=True, kept=kept,
+                                        document_stores=[root.parent / CLAIM_STORE, project_claims.journal(root.parent / CLAIM_STORE)]
+                                        ) as (_, corpus, rag):
                 # Stored before the claim stage, so a batch stopped while it reads claims keeps its extraction.
                 try:
                     with context.stage("save_responses"):
