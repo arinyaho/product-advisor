@@ -1463,7 +1463,7 @@ def stated(project, attribute, value):
 def test_alike_names_join_only_groups_of_one_client_set_in_any_order(names, found, expected):
     for order in itertools.permutations(names):
         for claim_order in itertools.permutations(found):
-            assert claims.groups(list(order), list(claim_order), {"s1": list(order)}, []) == expected, (order, claim_order)
+            assert claims.groups(list(order), list(claim_order), {"s1": list(order)}, [], names) == expected, (order, claim_order)
 
 
 def test_a_middle_dot_between_two_digits_keeps_names_apart_and_a_bullet_is_a_middle_dot(tmp_path, profile):
@@ -3019,3 +3019,80 @@ def test_a_slack_mention_is_read_as_the_person_it_names(tmp_path, profile):
     project = about(root, models, profile)
     assert project["manager"] == shown(thread, value="이나래", quote=mentioned)
     assert project["conflicts"] == [shown(plan, attribute="manager", value="홍가온", quote=ASSIGNED)]
+
+
+SCANNED = "가온 하천 수휘 예측"
+SCANNED_TEXT = f"{SCANNED} {ORDERED}"
+
+
+def scanned_document(start=0, end=len(SCANNED_TEXT), provider="notion", text=SCANNED_TEXT, title="스캔한 공문"):
+    return workspace_document(provider) | {"title": title, "text": text, "ocr_spans": [{"start": start, "end": end or len(text)}]}
+
+
+def scanned_listed(tmp_path, profile, records, joined=None, names=(SCANNED,)):
+    models, _ = chat(stating(*JOINED_CLAIMS, (SCANNED, "client", "미래기술진흥원", ORDERED)),
+                     entities=(*PROJECTS, *((name, name, "Project") for name in names)))
+    root, _ = build(tmp_path, "generation", records, models, profile)
+    return sorted(project["names"] for project in listed(root, models, profile, joined=joined)["projects"])
+
+
+@pytest.mark.parametrize("ocr", (True, False), ids=("read by OCR", "typed"))
+def test_a_project_named_only_in_text_ocr_read_and_joined_to_no_other_is_not_listed(tmp_path, profile, ocr):
+    record = scanned_document() if ocr else {key: value for key, value in scanned_document().items() if key != "ocr_spans"}
+    assert scanned_listed(tmp_path, profile, [record]) == ([] if ocr else [[SCANNED]])
+
+
+def test_a_project_named_in_text_ocr_read_that_joins_a_project_named_elsewhere_is_listed_under_the_joined_row(tmp_path, profile):
+    assert scanned_listed(tmp_path, profile, [DOCUMENT, scanned_document()], joined=[[FORMAL, SCANNED]]) == [
+        sorted([FORMAL, SHORT, SCANNED])]
+
+
+def test_a_project_whose_chunk_holds_text_ocr_did_not_read_is_listed(tmp_path, profile):
+    assert scanned_listed(tmp_path, profile, [scanned_document(end=len(SCANNED))]) == [[SCANNED]]
+
+
+@pytest.mark.parametrize("spans", ([{"start": 3, "end": 2}], [{"start": 0, "end": len(SCANNED_TEXT) + 1}], [{"start": 0}],
+                                   [{"start": 0, "end": 4}, {"start": 2, "end": 6}], {"start": 0, "end": 1}))
+def test_ocr_spans_out_of_order_or_outside_the_text_are_refused(tmp_path, profile, spans):
+    with pytest.raises(ValueError, match="OCR spans"):
+        scanned_listed(tmp_path, profile, [scanned_document() | {"ocr_spans": spans}])
+
+
+def test_a_project_named_in_the_typed_title_of_a_chunk_ocr_read_is_listed(tmp_path, profile):
+    assert scanned_listed(tmp_path, profile, [scanned_document(title=f"{SCANNED} 공문.png")]) == [[SCANNED]]
+
+
+MISREAD = "가온하천 수휘예측"
+
+
+@pytest.mark.parametrize("ocr", (True, False), ids=("read by OCR", "typed"))
+def test_a_group_whose_every_name_only_ocr_read_is_not_listed(tmp_path, profile, ocr):
+    record = scanned_document(end=None, text=f"{SCANNED_TEXT} {MISREAD}")
+    if not ocr:
+        del record["ocr_spans"]
+    assert scanned_listed(tmp_path, profile, [record], names=(SCANNED, MISREAD)) == ([] if ocr else [sorted([SCANNED, MISREAD])])
+
+
+@pytest.mark.parametrize("ocr", (True, False), ids=("read by OCR", "typed"))
+def test_a_group_of_alike_names_only_ocr_read_is_not_listed(tmp_path, profile, ocr):
+    alike = f"{SCANNED} 용역"
+    record = scanned_document(end=None, text=f"{SCANNED_TEXT} {alike}")
+    if not ocr:
+        del record["ocr_spans"]
+    assert scanned_listed(tmp_path, profile, [record], names=(SCANNED, alike)) == ([] if ocr else [sorted([SCANNED, alike])])
+
+
+@pytest.mark.parametrize(("scanned_client", "expected"), (
+    ("가온시청", [["하천 예측", "하천 예측 과제"]]), ("미래기술진흥원", [["하천 예측", "하천 예측 과제", "하천 예측 용역"]])),
+    ids=("another client", "the same client"))
+def test_a_clientless_name_is_joined_by_the_client_sets_of_typed_names_alone(tmp_path, profile, scanned_client, expected):
+    typed, scanned = ordered("하천 예측 과제", "미래기술진흥원"), ordered("하천 예측 용역", scanned_client)
+    names = ("하천 예측", "하천 예측 과제", "하천 예측 용역")
+    models, _ = chat(stating(typed, scanned), entities=tuple((name, name, "Project") for name in names))
+    records = [DOCUMENT | {"text": f"하천 예측 착수. {typed[3]}"}, scanned_document(text=scanned[3], end=None)]
+    root, _ = build(tmp_path, "generation", records, models, profile)
+    assert sorted(project["names"] for project in listed(root, models, profile)["projects"]) == expected
+
+
+def test_one_name_read_by_ocr_in_two_scans_is_not_listed(tmp_path, profile):
+    assert scanned_listed(tmp_path, profile, [scanned_document(), scanned_document(provider="drive")]) == []

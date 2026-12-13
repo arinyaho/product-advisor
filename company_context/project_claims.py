@@ -869,13 +869,13 @@ CHECKS = {
 }
 
 
-async def entity_sources(corpus, rag, nodes):
+async def entity_chunks(corpus, rag, nodes):
     # A node keeps at most max_source_ids_per_entity chunk IDs; entity_chunks tracks all of them.
     held = {node["id"]: node for node in nodes if node.get("entity_type") == PROJECT}
     tracked = await rag.entity_chunks.get_by_ids(list(held))
-    return {name: {corpus.native_chunks[chunk]["source_id"]
+    return {name: [corpus.native_chunks[chunk]
                    for chunk in {*node.get("source_id", "").split("<SEP>"), *(row or {}).get("chunk_ids", [])}
-                   if chunk in corpus.native_chunks}
+                   if chunk in corpus.native_chunks]
             for (name, node), row in zip(held.items(), tracked)}
 
 
@@ -902,8 +902,9 @@ def resolved(claims, names):
     return kept
 
 
-def groups(names, claims, named, declared):
-    """`declared` holds the name lists a person declared one 사업 each; a name no longer among `names` joins nothing."""
+def groups(names, claims, named, declared, typed):
+    """`declared` holds the name lists a person declared one 사업 each; a name no longer among `names` joins nothing.
+    `typed` holds the names that text OCR did not read, or a title, gives."""
     parent = {name: name for name in names}
     clients = {name: set() for name in names}
     for claim in claims:
@@ -958,9 +959,11 @@ def groups(names, claims, named, declared):
         for other in others:
             if stated[other] == stated[root]:
                 join(root, other)
+    # A group of names only OCR read, which may be misread, states no client set a clientless group is judged by.
+    read = {find(name) for name in typed if name in parent}
     reach = {}
     for root in (root for root, held in stated.items() if not held):
-        reach.setdefault(find(root), set()).update(other for other in near[root] if stated[other])
+        reach.setdefault(find(root), set()).update(other for other in near[root] if stated[other] and find(other) in read)
     for bare, stating in reach.items():
         if len({stated[other] for other in stating}) == 1:
             for other in stating:
@@ -1051,6 +1054,7 @@ def joined(claims):
 class Evidence(NamedTuple):
     """What every Projects list of one generation reads."""
     sources: dict[str, set[str]]  # The sources of each Project entity whose name is not generic.
+    typed: dict[str, set[str]]  # The sources of each where a chunk it came from holds text OCR did not read or names it in its title.
     named: dict[str, list[str]]  # The Project names each source gives.
     filed: dict[str, list[Claim]]  # The claims of each source, filed under the names it gives.
 
@@ -1058,7 +1062,11 @@ class Evidence(NamedTuple):
 async def evidence(corpus, rag, claimed: Claims):
     nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
     named = await project_names(corpus, rag, nodes)
-    return Evidence({name: sources for name, sources in (await entity_sources(corpus, rag, nodes)).items() if not generic(name)},
+    chunks = {name: held for name, held in (await entity_chunks(corpus, rag, nodes)).items() if not generic(name)}
+    return Evidence({name: {chunk["source_id"] for chunk in held} for name, held in chunks.items()},
+                    {name: {chunk["source_id"] for chunk in held
+                            if chunk["chunk_id"] not in corpus.ocr_chunks or name_key(name) in name_key(chunk["title"])}
+                     for name, held in chunks.items()},
                     named, {source: resolved([Claim(**row) for row in entry["claims"]], named.get(source, ()))
                             for source, entry in claimed["sources"].items() if source in corpus.records})
 
@@ -1111,13 +1119,16 @@ def projects(corpus, config, claimed: Claims, evidence: Evidence, exclude, decla
                 **({"unit_quote": claim.unit_quote} if claim.attribute in AMOUNTS else {}), "key": stated,
                 "urls": list(by_key[stated]), "url": row["url"], "title": row["title"]}
 
-    listed, grouped = [], groups(held, found, named, declared)
+    typed = {name for name in held if evidence.typed[name] - excluded}
+    listed, grouped = [], groups(held, found, named, declared, typed)
     by_group = [[] for _ in grouped]
     group = {name: number for number, names in enumerate(grouped) for name in names}
     for claim in found:
         if claim.project in group:
             by_group[group[claim.project]].append(claim)
     for names, stated in zip(grouped, by_group):
+        if not typed.intersection(names):
+            continue  # Only OCR read every name, which may be garbled readings of a real one.
         titles = [claim.value for claim in stated if claim.attribute in ("formal_name", "alias") and not generic(claim.value)]
         own = {own_key(name) for name in (*names, *titles)}
         stated = [without_own_org(claim, own) for claim in stated if not names_itself(claim, own)]
