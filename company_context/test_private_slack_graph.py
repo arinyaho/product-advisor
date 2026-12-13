@@ -1214,8 +1214,6 @@ def test_a_batch_whose_model_refuses_or_garbles_its_answer_fails_as_that_answer(
 
 
 def build_refusing_the_vendor_summary(root, profile, answer):
-    """Build the two marker records with the summary of the Shared Vendor entity answered by `answer` and every other call
-    answered as usual; return the batch reply and the summary prompts that reached the model."""
     summaries = []
 
     async def post(url, json, headers):
@@ -1253,9 +1251,7 @@ def test_a_batch_whose_model_refuses_a_description_summary_publishes_the_descrip
     assert reply["summary_fallbacks"] == 1 and (root / "ready.json").exists()
     stored = networkx.read_graphml(next((root / "index").rglob("*.graphml")))
     notes = {f"Vendor note {marker}" + " detail" * 700 for marker in ("FIRSTMARK", "SECONDMARK")}
-    # The two notes together exceed LightRAG's 1200-token bound on a description it keeps unsummarized, so one stays.
     assert stored.nodes["Shared Vendor"]["description"] in notes
-    # The relation's summary is the next call and the model still answers it.
     assert {data["description"] for _, _, data in stored.edges(data=True) if "Pilot Program" in data["description"]
             or "Summary of" in data["description"]} == {"Summary of FIRSTMARK SECONDMARK"}
     assert len([prompt for prompt in summaries if "Entity Name: Shared Vendor" in prompt]) == (

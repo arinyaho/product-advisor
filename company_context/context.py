@@ -951,7 +951,6 @@ lightrag_pipeline.merge_nodes_and_edges = timed("merge", lightrag_pipeline.merge
 lightrag_module.merge_nodes_and_edges = timed("merge", lightrag_module.merge_nodes_and_edges)
 LightRAG._process_extract_entities = timed("extraction", LightRAG._process_extract_entities)
 
-# Set while LightRAG summarizes one entity's or relation's descriptions, so a refusal stays with that summary.
 SUMMARY_CALL = ContextVar("summary_call", default=False)
 
 
@@ -962,7 +961,6 @@ def unsummarized_on_refusal(summarize):
         try:
             return await summarize(description_type, name, descriptions, separator, global_config, *args, **kwargs)
         except ReplyRefused:
-            # LightRAG keeps descriptions unsummarized only while they fit its description token bound.
             bound, tokenizer = global_config["summary_max_tokens"], global_config["tokenizer"]
             kept = await atruncate_list_by_token_size(descriptions, lambda text: text, separator, bound, tokenizer)
             text = separator.join(kept) if kept else tokenizer.decode(tokenizer.encode(descriptions[0])[:bound])

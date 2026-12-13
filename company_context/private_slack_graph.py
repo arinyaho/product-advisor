@@ -70,7 +70,6 @@ class FailureDiagnostics:
     def record_receipt(self, receipt):
         super().record_receipt(receipt)
         self.cut_off_replies += bool(receipt.get("cut_off_reply_used"))
-        # context.py keeps the descriptions unsummarized for each summary the model refused.
         self.summary_fallbacks += bool(receipt.get("summary_refused"))
         if receipt.get("source_failure"):
             self.source_failure_details.setdefault(receipt["source_failure"], failure_detail(receipt))
