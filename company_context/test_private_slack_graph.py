@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from lightrag.kg.shared_storage import finalize_share_data
+from lightrag import operate as lightrag_operate
+from lightrag.utils import TiktokenTokenizer
 import networkx
 import numpy as np
 import pytest
@@ -2780,3 +2782,14 @@ def test_search_results_keep_how_each_matched():
     matched = [{"retrieval": "mix", "rank": 2}, {"retrieval": "keyword_text", "rank": 1}]
     result = {"graph": [], "results": [{"url": record()["url"], "text": "Original", "matched": matched}]}
     assert graph.safe_results(result, corpus)["results"][0]["matched"] == matched
+
+
+def test_a_refused_summary_whose_first_description_passes_the_bound_stores_it_cut_to_the_bound():
+    async def refuse(prompt, **kwargs):
+        raise graph.context.ReplyRefused("refused")
+
+    tokenizer = TiktokenTokenizer()
+    config = {"tokenizer": tokenizer, "summary_context_size": 12000, "summary_max_tokens": 1200, "force_llm_summary_on_merge": 8,
+              "summary_length_recommended": 600, "addon_params": {}, "role_llm_funcs": {"extract": refuse}, "llm_model_name": "m"}
+    text, _ = asyncio.run(lightrag_operate._handle_entity_relation_summary("Entity", "E", ["word " * 5000, "small"], "<SEP>", config))
+    assert 0 < len(tokenizer.encode(text)) <= 1200

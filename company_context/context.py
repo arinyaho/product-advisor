@@ -962,10 +962,11 @@ def unsummarized_on_refusal(summarize):
         try:
             return await summarize(description_type, name, descriptions, separator, global_config, *args, **kwargs)
         except ReplyRefused:
-            # LightRAG keeps descriptions unsummarized only while they fit its description token bound, and keeps a lone one whole.
-            kept = await atruncate_list_by_token_size(descriptions, lambda text: text, separator,
-                                                      global_config["summary_max_tokens"], global_config["tokenizer"])
-            return sanitize_text_for_encoding(separator.join(kept or descriptions[:1])), False
+            # LightRAG keeps descriptions unsummarized only while they fit its description token bound.
+            bound, tokenizer = global_config["summary_max_tokens"], global_config["tokenizer"]
+            kept = await atruncate_list_by_token_size(descriptions, lambda text: text, separator, bound, tokenizer)
+            text = separator.join(kept) if kept else tokenizer.decode(tokenizer.encode(descriptions[0])[:bound])
+            return sanitize_text_for_encoding(text), False
         finally:
             SUMMARY_CALL.reset(token)
     return run

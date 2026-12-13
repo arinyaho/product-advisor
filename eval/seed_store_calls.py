@@ -24,6 +24,7 @@ class CountingModels:
     config = {"chat_model": "synthetic", "embedding_model": "synthetic", "dimensions": 4}
     active_calls = frozenset()
     cut_off_replies = 0
+    summary_fallbacks = 0
     failed = False
     counts = {}
 
