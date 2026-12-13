@@ -1463,7 +1463,7 @@ def stated(project, attribute, value):
 def test_alike_names_join_only_groups_of_one_client_set_in_any_order(names, found, expected):
     for order in itertools.permutations(names):
         for claim_order in itertools.permutations(found):
-            assert claims.groups(list(order), list(claim_order), {"s1": list(order)}, []) == expected, (order, claim_order)
+            assert claims.groups(list(order), list(claim_order), {"s1": list(order)}, [], names) == expected, (order, claim_order)
 
 
 def test_a_middle_dot_between_two_digits_keeps_names_apart_and_a_bullet_is_a_middle_dot(tmp_path, profile):
@@ -3080,6 +3080,18 @@ def test_a_group_of_alike_names_only_ocr_read_is_not_listed(tmp_path, profile, o
     if not ocr:
         del record["ocr_spans"]
     assert scanned_listed(tmp_path, profile, [record], names=(SCANNED, alike)) == ([] if ocr else [sorted([SCANNED, alike])])
+
+
+@pytest.mark.parametrize(("scanned_client", "expected"), (
+    ("가온시청", [["하천 예측", "하천 예측 과제"]]), ("미래기술진흥원", [["하천 예측", "하천 예측 과제", "하천 예측 용역"]])),
+    ids=("another client", "the same client"))
+def test_a_clientless_name_is_joined_by_the_client_sets_of_typed_names_alone(tmp_path, profile, scanned_client, expected):
+    typed, scanned = ordered("하천 예측 과제", "미래기술진흥원"), ordered("하천 예측 용역", scanned_client)
+    names = ("하천 예측", "하천 예측 과제", "하천 예측 용역")
+    models, _ = chat(stating(typed, scanned), entities=tuple((name, name, "Project") for name in names))
+    records = [DOCUMENT | {"text": f"하천 예측 착수. {typed[3]}"}, scanned_document(text=scanned[3], end=None)]
+    root, _ = build(tmp_path, "generation", records, models, profile)
+    assert sorted(project["names"] for project in listed(root, models, profile)["projects"]) == expected
 
 
 def test_one_name_read_by_ocr_in_two_scans_is_not_listed(tmp_path, profile):

@@ -903,8 +903,9 @@ def resolved(claims, names):
     return kept
 
 
-def groups(names, claims, named, declared):
-    """`declared` holds the name lists a person declared one 사업 each; a name no longer among `names` joins nothing."""
+def groups(names, claims, named, declared, typed):
+    """`declared` holds the name lists a person declared one 사업 each; a name no longer among `names` joins nothing.
+    `typed` holds the names that text OCR did not read, or a title, gives."""
     parent = {name: name for name in names}
     clients = {name: set() for name in names}
     for claim in claims:
@@ -959,9 +960,11 @@ def groups(names, claims, named, declared):
         for other in others:
             if stated[other] == stated[root]:
                 join(root, other)
+    # A group of names only OCR read, which may be misread, states no client set a clientless group is judged by.
+    read = {find(name) for name in typed if name in parent}
     reach = {}
     for root in (root for root, held in stated.items() if not held):
-        reach.setdefault(find(root), set()).update(other for other in near[root] if stated[other])
+        reach.setdefault(find(root), set()).update(other for other in near[root] if stated[other] and find(other) in read)
     for bare, stating in reach.items():
         if len({stated[other] for other in stating}) == 1:
             for other in stating:
@@ -1117,14 +1120,15 @@ def projects(corpus, config, claimed: Claims, evidence: Evidence, exclude, decla
                 **({"unit_quote": claim.unit_quote} if claim.attribute in AMOUNTS else {}), "key": stated,
                 "urls": list(by_key[stated]), "url": row["url"], "title": row["title"]}
 
-    listed, grouped = [], groups(held, found, named, declared)
+    typed = {name for name in held if evidence.typed[name] - excluded}
+    listed, grouped = [], groups(held, found, named, declared, typed)
     by_group = [[] for _ in grouped]
     group = {name: number for number, names in enumerate(grouped) for name in names}
     for claim in found:
         if claim.project in group:
             by_group[group[claim.project]].append(claim)
     for names, stated in zip(grouped, by_group):
-        if not any(evidence.typed[name] - excluded for name in names):
+        if not typed.intersection(names):
             continue  # Only OCR read every name, which may be garbled readings of a real one.
         titles = [claim.value for claim in stated if claim.attribute in ("formal_name", "alias") and not generic(claim.value)]
         own = {own_key(name) for name in (*names, *titles)}
