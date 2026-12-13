@@ -98,16 +98,14 @@ DIGIT_DASH = re.compile(rf"(?<![0-9]){DASH}|{DASH}(?![0-9])")
 NAMED_KIND = re.compile(r"(?P<change_approval>변경\s*(?:승인|협약))|(?P<agreement_plan>협약|계획서)|(?P<proposal>제안서|신청서)")
 FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 # A 사업 has a customer, a funder or a contract, so `projects` lists a group only once a claim states one, and its reply names
-# these attributes so a caller can tell which values keep a row listed. Sources write one 사업 with or without any of the
-# trailing words SUFFIXES lists, as 가온 실증, 가온 실증 용역 and 가온 실증 용역 계약의 건, and with any middle dot or none, so
-# `groups` joins names alike but for these unless their clients differ. A participant is the 사업 itself only when its name
+# these attributes so a caller can tell which values keep a row listed. Sources write one 사업 with or without the trailing
+# SUFFIXES, as 가온 실증 용역 계약의 건, and with any middle dot or none. A participant is the 사업 itself only when its name
 # equals the 사업's less OWN_SUFFIXES, so 가온소프트 계약 keeps 가온소프트 as its participant.
 EVIDENCE, SUFFIXES, OWN_SUFFIXES = ("client", "participant_org", *AMOUNTS), ("의건", "계약", "용역", "사업", "과제"), ("사업", "과제")
 MIDDLE_DOTS = re.compile("[\u00b7\u119e\u2022\u2027\u2219\u22c5\u30fb]")  # NFKC has already folded ㆍ to ᆞ and ･ to ・.
 LOOSE_DOT = re.compile("(?<![0-9])\u00b7|\u00b7(?![0-9])")  # A dot between two digits separates, as in 1·2공구.
-# A word of Latin letters, digits and marks with three digits or more and no more letters than digits is an identifier: a
-# patent's application or registration number (제10-1234567호), a patent firm's reference number, a Jira key, a trial
-# registry number or a 과제번호. A name whose words are identifiers and NUMBER_WORDS names no 사업, as 출원번호 10-2024-0123456.
+# A name whose words are only identifiers (a patent, Jira, trial registry or 과제 number) and NUMBER_WORDS names no 사업, as
+# 출원번호 10-2024-0123456.
 IDENTIFIER = re.compile(r"제?([0-9a-z_./#:-]+)호?")
 NUMBER_WORDS = re.compile("(?:특허|출원|등록|과제|고유|관리|번호|료)+:?")
 # A generic name names no one 사업, so it is not listed and joins nothing: a name empty once compared, a bare generic word,
@@ -948,10 +946,8 @@ def groups(names, claims, named, declared):
         present = [name for name in one if name in parent]
         for name in present[1:]:
             join(present[0], name)
-    # Names alike but for a suffix or a middle dot are judged on the groups the joins above made, every alike pair at once, so
-    # no order and no join made here changes another: groups stating the same clients join, groups stating different ones
-    # never do, and groups stating none join one another, then the groups alike to any of them only when those all state one
-    # and the same clients. A wrong join is one an administrator cannot undo.
+    # Alike groups are judged all at once on the joins above, so no order changes the result. Groups whose clients differ never
+    # join, since an administrator can join two rows but cannot split one.
     stated = {root: frozenset(clients[root]) for root in {find(name) for name in names}}
     near = {root: set() for root in stated}
     for members in alike.values():
