@@ -6,7 +6,6 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 import fcntl
 import inspect
-import itertools
 import json
 import os
 from pathlib import Path
@@ -949,18 +948,27 @@ def groups(names, claims, named, declared):
         present = [name for name in one if name in parent]
         for name in present[1:]:
             join(present[0], name)
-    # Names alike but for a suffix or a middle dot join when their groups share a client. One stating no client joins them
-    # only when one client is stated among them, since a wrong join is one an administrator cannot undo.
+    # Names alike but for a suffix or a middle dot are judged on the groups the joins above made, every alike pair at once, so
+    # no order and no join made here changes another: groups stating the same clients join, groups stating different ones
+    # never do, and groups stating none join one another, then the groups alike to any of them only when those all state one
+    # and the same clients. A wrong join is one an administrator cannot undo.
+    stated = {root: frozenset(clients[root]) for root in {find(name) for name in names}}
+    near = {root: set() for root in stated}
     for members in alike.values():
         roots = {find(name) for name in members}
-        stating, bare = sorted(root for root in roots if clients[root]), sorted(root for root in roots if not clients[root])
-        for first, second in itertools.combinations(stating, 2):
-            if clients[find(first)] & clients[find(second)]:
-                join(first, second)
-        for root in bare[1:]:
-            join(bare[0], root)
-        if bare and len(distinct := {find(root) for root in stating}) == 1:
-            join(bare[0], distinct.pop())
+        for root in roots:
+            near[root] |= roots - {root}
+    for root, others in near.items():
+        for other in others:
+            if stated[other] == stated[root]:
+                join(root, other)
+    reach = {}
+    for root in (root for root, held in stated.items() if not held):
+        reach.setdefault(find(root), set()).update(other for other in near[root] if stated[other])
+    for bare, stating in reach.items():
+        if len({stated[other] for other in stating}) == 1:
+            for other in stating:
+                join(bare, other)
     grouped = {}
     for name in sorted(names):
         grouped.setdefault(find(name), []).append(name)

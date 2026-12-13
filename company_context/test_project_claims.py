@@ -2,6 +2,7 @@ import asyncio
 import errno
 import importlib.util
 import inspect
+import itertools
 from io import StringIO
 import json
 import os
@@ -1433,6 +1434,36 @@ def test_formal_names_that_differ_only_by_a_suffix_join_nothing_when_their_clien
               (("누리 하천", "누리 하천 예측 과제"), ("가온 하천", "누리 하천 예측 용역"))]
     assert rows(tmp_path, profile, ordered("누리 하천", "미래기술진흥원"), ordered("가온 하천", "가온시청"), *formal) == [
         ["가온 하천"], ["누리 하천"]]
+
+
+def test_a_name_whose_sources_state_two_clients_joins_neither_name_stating_one_of_them(tmp_path, profile):
+    assert rows(tmp_path, profile, ordered("하천 예측 과제", "미래기술진흥원"), ordered("하천 예측 용역", "가온시청"),
+                ordered("하천 예측 사업", "미래기술진흥원"), ordered("하천 예측 사업", "가온시청")) == [
+        ["하천 예측 과제"], ["하천 예측 사업"], ["하천 예측 용역"]]
+
+
+def stated(project, attribute, value):
+    return claims.Claim("s1", "c1", project, attribute, value, value)
+
+
+@pytest.mark.parametrize(("names", "found", "expected"), (
+    (("하천 예측 과제", "하천 예측 용역", "하천 예측 사업"),
+     (stated("하천 예측 과제", "client", "가온청"), stated("하천 예측 용역", "client", "누리청"),
+      stated("하천 예측 사업", "client", "가온청"), stated("하천 예측 사업", "client", "누리청")),
+     [["하천 예측 과제"], ["하천 예측 사업"], ["하천 예측 용역"]]),
+    (("하천 예측", "하천 예측 과제", "누리 실증 사업"),
+     (stated("하천 예측 과제", "client", "가온청"), stated("누리 실증 사업", "client", "누리청"),
+      stated("하천 예측", "formal_name", "누리 실증 용역")),
+     [["누리 실증 사업"], ["하천 예측"], ["하천 예측 과제"]]),
+    (("하천 예측", "하천 예측 과제", "누리 실증", "누리 실증 사업"),
+     (stated("하천 예측 과제", "client", "가온청"), stated("누리 실증 사업", "client", "누리청"),
+      stated("하천 예측", "formal_name", "가온 하천 사업"), stated("누리 실증", "formal_name", "가온 하천 과제")),
+     [["누리 실증", "하천 예측"], ["누리 실증 사업"], ["하천 예측 과제"]])),
+    ids=("a group stating both clients", "a clientless name alike to two clients", "two clientless names alike to two clients"))
+def test_alike_names_join_only_groups_of_one_client_set_in_any_order(names, found, expected):
+    for order in itertools.permutations(names):
+        for claim_order in itertools.permutations(found):
+            assert claims.groups(list(order), list(claim_order), {"s1": list(order)}, []) == expected, (order, claim_order)
 
 
 def test_a_middle_dot_between_two_digits_keeps_names_apart_and_a_bullet_is_a_middle_dot(tmp_path, profile):
