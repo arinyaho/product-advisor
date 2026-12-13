@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from lightrag.kg.shared_storage import finalize_share_data
 import networkx
 import numpy as np
 import pytest
@@ -813,7 +814,7 @@ def test_a_classified_failure_answers_only_its_code(tmp_path, monkeypatch, capsy
 def test_cli_help_advertises_the_commands_to_callers():
     process = subprocess.run([sys.executable, "-B", graph.__file__, "--help"],
                              check=True, capture_output=True, text=True)
-    assert "{build,build-batch,search,answer,projects,profile,serve,build-serve}" in process.stdout
+    assert "{build,build-batch,search,answer,projects,profile,serve,build-serve,rename-ranged-documents}" in process.stdout
     assert "--model-settings-root" in process.stdout
     assert "--workspace-sources" in process.stdout
 
@@ -1534,8 +1535,21 @@ def legacy_document_id(named):
     return "doc-" + graph.context.digest({key: value for key, value in named.items() if key != "collected_at"})
 
 
+def rename_ranged_documents(root):
+    """Rename as Bizmap's upgrade does, ahead of processes that load the stores again: LightRAG keeps a workspace's stores in
+    memory for the life of a process, so the ones this test process loaded before are dropped."""
+    reply = graph.main(SimpleNamespace(root=str(root), command="rename-ranged-documents", model_settings_root=None, parallelism=1,
+                                       workspace_sources=False))
+    finalize_share_data()
+    return reply
+
+
+def stored_bytes(root):
+    return {path: path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
+
+
 @pytest.mark.parametrize("parallelism", (1, 2))
-def test_a_document_indexed_under_an_id_over_its_ocr_ranges_is_renamed_with_no_model_call(tmp_path, parallelism, profile):
+def test_a_published_generation_indexed_under_ids_over_ocr_ranges_is_renamed_in_place_and_answers(tmp_path, parallelism, profile):
     records = [marker_record(1, "KEPTMARK"), ranged(marker_record(2, "SCANMARK"))]
     legacy = legacy_document_id(graph.context.named_source(records[1], {}, True))
     previous, candidate = tmp_path / "batch-1", tmp_path / "batch-2"
@@ -1549,22 +1563,59 @@ def test_a_document_indexed_under_an_id_over_its_ocr_ranges_is_renamed_with_no_m
             await graph.build_batch(previous, {"revision": "a" * 64, "build": "build-a", "records": records},
                                     parallelism=parallelism, profile=profile)
         store.write_text(json.dumps({"entries": {"slack:2": {"documents": [legacy], "names": []}}, "failures": {}}))
+        store.chmod(0o600)
         MarkerModels.prompts.clear()
+        assert rename_ranged_documents(previous) == {"renamed_documents": 1}
+        reply = await graph.search(previous, {"query": "Vendor update SCANMARK"}, profile=profile)
+        assert records[1]["url"] in {row["url"] for row in reply["results"]}
+        renamed = stored_bytes(tmp_path)
+        assert rename_ranged_documents(previous) == {"renamed_documents": 0}
+        assert stored_bytes(tmp_path) == renamed
         with patch.object(graph.context.LightRAG, "adelete_by_doc_id", autospec=True, side_effect=delete) as withdrawn:
             await graph.build_batch(candidate, {"revision": "b" * 64, "build": "build-b", "records": records,
                                                 "previous": str(previous)}, parallelism=parallelism, profile=profile)
         withdrawn.assert_not_called()
-        reply = await graph.search(candidate, {"query": "Vendor update SCANMARK"}, profile=profile)
-        assert records[1]["url"] in {row["url"] for row in reply["results"]}
 
     MarkerModels.prompts = []
     with patch.object(graph, "ConfiguredModels", MarkerModels):
         asyncio.run(run())
     assert MarkerModels.prompts == []
-    current = snapshot_corpus(candidate).document_ids["slack:2"]
-    assert current != legacy
-    assert legacy in stored_text(previous) and legacy not in stored_text(candidate)
+    current = snapshot_corpus(previous).document_ids["slack:2"]
+    assert current != legacy and current in stored_text(previous)
+    assert legacy not in stored_text(previous) and legacy not in stored_text(candidate)
     assert json.loads(store.read_text())["entries"]["slack:2"]["documents"] == [current]
+
+
+STORED_NAMES = re.compile(r"doc-[0-9a-f]{64}(?:-chunk-[0-9a-f]{32})?|chunk-[0-9a-f]{32}")
+
+
+def names_by_file(root):
+    ready = json.loads((root / "index" / "ready.json").read_text())
+    workspace = root / "index" / "index" / ready["workspace"]
+    return ready.get("pipeline_documents"), {path.name: sorted(STORED_NAMES.findall(path.read_text(errors="ignore")))
+                                             for path in workspace.iterdir() if path.is_file()}
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_renamed_generation_names_its_documents_and_chunks_as_a_build_now_names_them(tmp_path, parallelism, profile):
+    records = [marker_record(1, "KEPTMARK"), ranged(marker_record(2, "SCANMARK")), ranged(marker_record(3, "THIRDMARK"))]
+    renamed, native = tmp_path / "renamed" / "batch-1", tmp_path / "native" / "batch-1"
+
+    async def run():
+        for root in (renamed, native):
+            root.mkdir(mode=0o700, parents=True)
+        with patch.object(graph.context, "document_id", legacy_document_id):
+            await graph.build_batch(renamed, {"revision": "a" * 64, "build": "build-a", "records": records},
+                                    parallelism=parallelism, profile=profile)
+        await graph.build_batch(native, {"revision": "a" * 64, "build": "build-a", "records": records},
+                                parallelism=parallelism, profile=profile)
+
+    MarkerModels.prompts = []
+    with patch.object(graph, "ConfiguredModels", MarkerModels):
+        asyncio.run(run())
+    assert rename_ranged_documents(renamed) == {"renamed_documents": 2}
+    (renamed_pipeline, renamed_names), (native_pipeline, native_names) = names_by_file(renamed), names_by_file(native)
+    assert (sorted(renamed_pipeline or []), renamed_names) == (sorted(native_pipeline or []), native_names)
 
 
 def test_build_batch_reply_times_each_stage_and_counts_the_model_calls_the_endpoint_answered(tmp_path, profile):

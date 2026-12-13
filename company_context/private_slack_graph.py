@@ -621,9 +621,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         with context.calling(models):
             async with context.building(source, index, models, previous=previous, parallelism=parallelism,
                                         response_stores=[root.parent / RESPONSE_STORE] + ([seed_store] if seed_store else []),
-                                        requested_snapshot=request, write_once=True, kept=kept,
-                                        document_stores=[root.parent / CLAIM_STORE, project_claims.journal(root.parent / CLAIM_STORE)]
-                                        ) as (_, corpus, rag):
+                                        requested_snapshot=request, write_once=True, kept=kept) as (_, corpus, rag):
                 # Stored before the claim stage, so a batch stopped while it reads claims keeps its extraction.
                 try:
                     with context.stage("save_responses"):
@@ -846,6 +844,18 @@ async def serve_builds(folder, settings_root, parallelism, workspace_sources, re
             await context.stop_model_calls(kept.rag)
 
 
+def rename_ranged_documents(root):
+    """Rename, in the published generation at `root`, its claims and its graph's claim store, the documents an engine that put
+    OCR ranges in the document identity named by ids over their ranges. Bizmap's upgrade runs it on each published generation;
+    it can go once every installation has run it."""
+    names, held = context.rename_ranged_documents(root / "index")
+    if names:
+        if (root / CLAIMS).is_file():
+            context.rename_stored(root / CLAIMS, names)
+        project_claims.rename_documents(root.parent / CLAIM_STORE, names)
+    return {"renamed_documents": held}
+
+
 def private_root(root):
     if not root.is_absolute() or root.is_symlink():
         raise ValueError("Invalid root")
@@ -861,7 +871,8 @@ def parse_args():
     parser.add_argument("--model-settings-root")
     parser.add_argument("--parallelism", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--workspace-sources", action="store_true")
-    parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "projects", "profile", "serve", "build-serve"))
+    parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "projects", "profile", "serve", "build-serve",
+                                            "rename-ranged-documents"))
     return parser.parse_args()
 
 
@@ -872,6 +883,8 @@ def main(args=None, replies=None):
     if args.command == "profile":
         profile_id, config = configured_profile(args.model_settings_root, ())
         return {"profile_id": profile_id, "claim_stage": project_claims.stage(runtime_config(config))}
+    if args.command == "rename-ranged-documents":
+        return rename_ranged_documents(root)
     if args.command == "serve":
         return asyncio.run(serve(root, args.model_settings_root, args.workspace_sources, sys.stdin.buffer, replies))
     if args.command == "build-serve":

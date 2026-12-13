@@ -328,20 +328,36 @@ def record(store, read, failed):
         os.fsync(stream.fileno())
 
 
+def rewrite(store, held):
+    """Replaces the store and its journal with `held`; the caller holds the lock."""
+    partial = store.with_name(store.name + ".partial")  # The caller deletes this name if a crash leaves it.
+    with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
+        os.fchmod(stream.fileno(), 0o600)  # A file a crash left keeps its own mode through O_CREAT.
+        json.dump(held, stream, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(partial, store)
+    # A crash between the rename and the unlink applies the journal again over a store that holds it, which brings back
+    # a source the request dropped until the next save drops it.
+    journal(store).unlink(missing_ok=True)
+
+
 def save(store, read, failed, requested):
     with locked(store):
         held = merged(load(store), read, failed)
-        partial = store.with_name(store.name + ".partial")  # The caller deletes this name if a crash leaves it.
-        with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
-            os.fchmod(stream.fileno(), 0o600)  # A file a crash left keeps its own mode through O_CREAT.
-            json.dump({part: {source: value for source, value in held[part].items() if source in requested}
-                       for part in ("entries", "failures")}, stream, ensure_ascii=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(partial, store)
-        # A crash between the rename and the unlink applies the journal again over a store that holds it, which brings back
-        # a source the request dropped until the next save drops it.
-        journal(store).unlink(missing_ok=True)
+        rewrite(store, {part: {source: value for source, value in held[part].items() if source in requested}
+                        for part in ("entries", "failures")})
+
+
+def rename_documents(store, names):
+    """Names each entry and failure by the documents' names in `names`. It can go with context.rename_ranged_documents."""
+    with locked(store):
+        held = load(store)
+        renamed = {part: {source: value | {"documents": [names.get(document, document) for document in value["documents"]]}
+                          if "documents" in value else value for source, value in held[part].items()}
+                   for part in ("entries", "failures")}
+        if renamed != held:
+            rewrite(store, renamed)
 
 
 async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build) -> tuple[Claims, dict, dict | None]:

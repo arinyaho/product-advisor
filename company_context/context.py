@@ -1110,31 +1110,48 @@ def validate_checkpoint(corpus, models, checkpoint, parallelism):
 STORED_DOCUMENT_NAMES = re.compile(rb"doc-[0-9a-f]{64}(?:-chunk-[0-9a-f]{32})?|chunk-[0-9a-f]{32}")
 
 
-def rename_documents(prior, pipeline_documents, workspace, stores):
-    """Rename, in the copied `workspace` and in `stores`, each document of `prior` that a build before OCR ranges left the
-    document identity indexed under an id over its ranges, so it keeps its extraction, graph and claims; return the
-    pipeline documents under their names now."""
-    people, business = directory(prior.get("people", {})), prior.get("extraction_profile") == "business"
-    legacy = {"doc-" + digest({key: value for key, value in named_source(row, people, business).items() if key != "collected_at"}):
-              row["source_id"] for row in prior["records"] if "ocr_spans" in row}
-    if legacy:
-        stored = json.loads((workspace / "kv_store_doc_status.json").read_text())
-        legacy = {document: source for document, source in legacy.items() if document in stored}
-    if not legacy:
-        return pipeline_documents
-    corpus, names = Corpus(prior), {}
-    for document, source in legacy.items():
-        current = names[document] = corpus.document_ids[source]
-        for key in corpus.source_chunks[source]:
-            rendered = sanitize_text_for_encoding(corpus.render(corpus.chunks[key]))
-            before, after = make_custom_chunk_id(document, rendered), make_custom_chunk_id(current, rendered)
-            names[f"{document}-{before}" if document in pipeline_documents else before] = (
-                f"{current}-{after}" if document in pipeline_documents else after)
-    for path in (*workspace.iterdir(), *stores):
+def rename_stored(path, names):
+    """Replace each name of `names` that `path` holds, through a new file, so a failed write leaves `path` as it was."""
+    held = path.read_bytes()
+    renamed = STORED_DOCUMENT_NAMES.sub(lambda found: names.get(found[0].decode(), found[0].decode()).encode(), held)
+    if renamed == held:
+        return
+    temporary = path.with_name("." + path.name + "-" + uuid4().hex)
+    try:
+        with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(renamed)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def rename_ranged_documents(index):
+    """Rename in place, in the completed build at `index`, each document an engine that put OCR ranges in the document
+    identity named by an id over its ranges, and its chunks, to the names a build gives them now, with no model call.
+    Return the names it maps and how many documents the index held under the earlier ones; run again, it renames nothing.
+    It can go once every published generation has been renamed."""
+    snapshot = json.loads((index / "snapshot.json").read_text())
+    corpus, people, names = Corpus(snapshot), directory(snapshot.get("people", {})), {}
+    for row in snapshot["records"]:
+        if "ocr_spans" in row:
+            named = named_source(row, people, corpus.extraction_profile == "business")
+            before = "doc-" + digest({key: value for key, value in named.items() if key != "collected_at"})
+            after = names[before] = corpus.document_ids[row["source_id"]]
+            for key in corpus.source_chunks[row["source_id"]]:
+                rendered = sanitize_text_for_encoding(corpus.render(corpus.chunks[key]))
+                old, new = make_custom_chunk_id(before, rendered), make_custom_chunk_id(after, rendered)
+                # A build at a parallelism above 1 names a chunk after its document and keeps the bare name in the chunk's row.
+                names |= {old: new, f"{before}-{old}": f"{after}-{new}"}
+    if not names:
+        return names, 0
+    workspace = index / "index" / json.loads((index / "ready.json").read_text()).get("workspace", "company-context")
+    held = len(names.keys() & json.loads((workspace / "kv_store_doc_status.json").read_text()).keys())
+    for path in (index / "ready.json", *workspace.iterdir()):
         if path.is_file():
-            path.write_bytes(STORED_DOCUMENT_NAMES.sub(lambda found: names.get(found[0].decode(), found[0].decode()).encode(),
-                                                       path.read_bytes()))
-    return {names.get(document, document) for document in pipeline_documents}
+            rename_stored(path, names)
+    return names, held
 
 
 async def withdraw(rag, documents):
@@ -1326,12 +1343,12 @@ async def build(snapshot, directory, models, previous=None, **options):
 
 @asynccontextmanager
 async def building(snapshot, directory, models, previous=None, *, parallelism=1, resume=None, response_stores=None,
-                   requested_snapshot=None, write_once=False, kept=None, document_stores=()):
+                   requested_snapshot=None, write_once=False, kept=None):
     """Yield the completed build's `ready`, its corpus and its engine, its model calls stopped and its stores still open; the engine closes when the block ends.
     With `write_once` the stores on disk are no checkpoint until withdrawal and indexing succeed: the caller must remove the candidate
     when the build fails or stops and never resume it.
     With a `kept` engine the engine stays open and its model calls running; each build after the first must build on the
-    generation the one before completed. `document_stores` are files outside the index that name its documents."""
+    generation the one before completed."""
     if (not response_stores) != (requested_snapshot is None):
         raise ValueError("A response store and the requested snapshot go together")
     corpus = Corpus(snapshot)
@@ -1355,13 +1372,11 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
             raise ValueError("Incremental builds require the same reader and a matching snapshot")
         if reusable(ready, prior, models, corpus.extraction_profile):
             pipeline_documents.update(ready.get("pipeline_documents", []))
+            old = Corpus(prior, pipeline_documents)
             if not (kept and kept.rag):
                 with stage("previous_generation"):
                     shutil.copytree(previous / "index", directory / "index")
-                    (directory / "index" / ready.get("workspace", "company-context")).rename(directory / "index" / workspace)
-                    pipeline_documents = rename_documents(prior, pipeline_documents, directory / "index" / workspace,
-                                                          document_stores)
-            old = Corpus(prior, pipeline_documents)
+                (directory / "index" / ready.get("workspace", "company-context")).rename(directory / "index" / workspace)
             withdrawn = set(old.document_ids.values()) - set(corpus.document_ids.values())
             if withdrawn:
                 retained = {key for document, keys in old.native_document_chunks.items()
