@@ -994,7 +994,7 @@ def joined(claims):
 class Evidence(NamedTuple):
     """What every Projects list of one generation reads."""
     sources: dict[str, set[str]]  # The sources of each Project entity whose name is not generic.
-    typed: dict[str, set[str]]  # The sources of each where it was extracted from a chunk holding text OCR did not read.
+    typed: dict[str, set[str]]  # The sources of each where a chunk it came from holds text OCR did not read or names it in its title.
     named: dict[str, list[str]]  # The Project names each source gives.
     filed: dict[str, list[Claim]]  # The claims of each source, filed under the names it gives.
 
@@ -1004,7 +1004,8 @@ async def evidence(corpus, rag, claimed: Claims):
     named = await project_names(corpus, rag, nodes)
     chunks = {name: held for name, held in (await entity_chunks(corpus, rag, nodes)).items() if not generic(name)}
     return Evidence({name: {chunk["source_id"] for chunk in held} for name, held in chunks.items()},
-                    {name: {chunk["source_id"] for chunk in held if chunk["chunk_id"] not in corpus.ocr_chunks}
+                    {name: {chunk["source_id"] for chunk in held
+                            if chunk["chunk_id"] not in corpus.ocr_chunks or name_key(name) in name_key(chunk["title"])}
                      for name, held in chunks.items()},
                     named, {source: resolved([Claim(**row) for row in entry["claims"]], named.get(source, ()))
                             for source, entry in claimed["sources"].items() if source in corpus.records})
@@ -1065,8 +1066,8 @@ def projects(corpus, config, claimed: Claims, evidence: Evidence, exclude, decla
         if claim.project in group:
             by_group[group[claim.project]].append(claim)
     for names, stated in zip(grouped, by_group):
-        if len(names) == 1 and not evidence.typed[names[0]] - excluded:
-            continue  # Only OCR read the name, and no other 사업 confirms it: it may be a garbled reading of one.
+        if not any(evidence.typed[name] - excluded for name in names):
+            continue  # Only OCR read every name, which may be garbled readings of a real one.
         own = {name_key(name) for name in names} | {name_key(claim.value) for claim in stated
                                                      if claim.attribute in ("formal_name", "alias") and not generic(claim.value)}
         stated = [without_own_org(claim, own) for claim in stated if not names_itself(claim, own)]

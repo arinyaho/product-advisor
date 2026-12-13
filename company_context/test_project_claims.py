@@ -2916,13 +2916,13 @@ SCANNED = "가온 하천 수휘 예측"
 SCANNED_TEXT = f"{SCANNED} {ORDERED}"
 
 
-def scanned_document(start=0, end=len(SCANNED_TEXT)):
-    return workspace_document("notion") | {"title": "스캔한 공문", "text": SCANNED_TEXT, "ocr_spans": [{"start": start, "end": end}]}
+def scanned_document(start=0, end=len(SCANNED_TEXT), provider="notion", text=SCANNED_TEXT, title="스캔한 공문"):
+    return workspace_document(provider) | {"title": title, "text": text, "ocr_spans": [{"start": start, "end": end or len(text)}]}
 
 
-def scanned_listed(tmp_path, profile, records, joined=None):
+def scanned_listed(tmp_path, profile, records, joined=None, names=(SCANNED,)):
     models, _ = chat(stating(*JOINED_CLAIMS, (SCANNED, "client", "미래기술진흥원", ORDERED)),
-                     entities=(*PROJECTS, (SCANNED, SCANNED, "Project")))
+                     entities=(*PROJECTS, *((name, name, "Project") for name in names)))
     root, _ = build(tmp_path, "generation", records, models, profile)
     return sorted(project["names"] for project in listed(root, models, profile, joined=joined)["projects"])
 
@@ -2947,3 +2947,22 @@ def test_a_project_whose_chunk_holds_text_ocr_did_not_read_is_listed(tmp_path, p
 def test_ocr_spans_out_of_order_or_outside_the_text_are_refused(tmp_path, profile, spans):
     with pytest.raises(ValueError, match="OCR spans"):
         scanned_listed(tmp_path, profile, [scanned_document() | {"ocr_spans": spans}])
+
+
+def test_a_project_named_in_the_typed_title_of_a_chunk_ocr_read_is_listed(tmp_path, profile):
+    assert scanned_listed(tmp_path, profile, [scanned_document(title=f"{SCANNED} 공문.png")]) == [[SCANNED]]
+
+
+MISREAD = "가온하천 수휘예측"
+
+
+@pytest.mark.parametrize("ocr", (True, False), ids=("read by OCR", "typed"))
+def test_a_group_whose_every_name_only_ocr_read_is_not_listed(tmp_path, profile, ocr):
+    record = scanned_document(end=None, text=f"{SCANNED_TEXT} {MISREAD}")
+    if not ocr:
+        del record["ocr_spans"]
+    assert scanned_listed(tmp_path, profile, [record], names=(SCANNED, MISREAD)) == ([] if ocr else [sorted([SCANNED, MISREAD])])
+
+
+def test_one_name_read_by_ocr_in_two_scans_is_not_listed(tmp_path, profile):
+    assert scanned_listed(tmp_path, profile, [scanned_document(), scanned_document(provider="drive")]) == []
