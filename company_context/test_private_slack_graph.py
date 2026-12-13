@@ -393,6 +393,21 @@ def test_a_record_whose_ocr_ranges_alone_changed_takes_no_batch_slot_and_is_publ
     assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2"], [], 0)
 
 
+@pytest.mark.parametrize("before, after", (("@김민수 확인", "<@U1> 확인"), ("<@U1> 확인", "@김민수 확인")))
+def test_a_record_whose_text_only_renders_the_same_keeps_its_published_text_and_ranges(tmp_path, profile, monkeypatch, before,
+                                                                                        after):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    people = {"U1": {"name": "김민수", "aliases": []}}
+    published = message(1, "2024-01-01T00:00:00+00:00", text=before)
+    previous = published_generation(tmp_path / "previous", [published], profile, people=people)
+    captured = published | {"text": after, "ocr_spans": [{"start": 0, "end": len(after)}]}
+    added = message(2, "2026-01-01T00:00:00+00:00")
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
+                                                          "records": [captured, added], "people": people}, profile)
+    assert seen["records"] == [published, added]
+    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2"], [], 0)
+
+
 def test_a_changed_real_name_counts_toward_the_batch_and_is_not_retained(tmp_path, profile, monkeypatch):
     monkeypatch.setattr(graph, "BATCH_SIZE", 1)
     people = {"U1": {"name": "김민수", "aliases": []}, "U2": {"name": "홍길동", "aliases": []}}

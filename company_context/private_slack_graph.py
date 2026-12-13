@@ -503,8 +503,10 @@ def plan_batch(records, old_records, people, old_people):
         old = old_records.get(row["source_id"])
         if old and same_apart_from_timestamps(without_ocr_spans(context.named_source(old, old_people, True)),
                                               without_ocr_spans(context.named_source(row, people, True))):
-            # New OCR ranges keep the document, so the generation takes them without a batch slot.
-            unchanged.append(without_ocr_spans(old) | ({"ocr_spans": row["ocr_spans"]} if "ocr_spans" in row else {}))
+            # New OCR ranges keep the document, so the generation takes them without a batch slot. Ranges index the text OCR
+            # read, so a record whose published text only renders the same keeps that text and its ranges.
+            ranges = {key: row[key] for key in ("ocr_spans",) if key in row}
+            unchanged.append(without_ocr_spans(old) | ranges if old["text"] == row["text"] else old)
         else:
             pending.append(row)
     pending = interleave_sources_newest_first([row for row in pending if row["source_id"] in old_records]) + interleave_sources_newest_first(
