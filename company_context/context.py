@@ -197,7 +197,6 @@ def read_only_by_ocr(text, start, end, spans):
 
 
 def document_id(named):
-    # Only the Projects list reads OCR ranges, so new ranges keep the document, its graph and its claims.
     return "doc-" + digest({key: value for key, value in named.items() if key not in ("collected_at", "ocr_spans")})
 
 
@@ -1111,7 +1110,6 @@ STORED_DOCUMENT_NAMES = re.compile(rb"doc-[0-9a-f]{64}(?:-chunk-[0-9a-f]{32})?|c
 
 
 def rename_stored(path, names):
-    """Replace each name of `names` that `path` holds, through a new file, so a failed write leaves `path` as it was."""
     held = path.read_bytes()
     renamed = STORED_DOCUMENT_NAMES.sub(lambda found: names.get(found[0].decode(), found[0].decode()).encode(), held)
     if renamed == held:
@@ -1128,10 +1126,7 @@ def rename_stored(path, names):
 
 
 def rename_ranged_documents(index):
-    """Rename in place, in the completed build at `index`, each document an engine that put OCR ranges in the document
-    identity named by an id over its ranges, and its chunks, to the names a build gives them now, with no model call.
-    Return the names it maps and how many documents the index held under the earlier ones; run again, it renames nothing.
-    It can go once every published generation has been renamed."""
+    """It can go once every published generation has been renamed."""
     snapshot = json.loads((index / "snapshot.json").read_text())
     corpus, people, names = Corpus(snapshot), directory(snapshot.get("people", {})), {}
     for row in snapshot["records"]:

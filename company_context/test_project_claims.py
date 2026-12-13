@@ -3053,7 +3053,6 @@ def test_a_project_whose_chunk_holds_text_ocr_did_not_read_is_listed(tmp_path, p
 
 
 def legacy_generation(tmp_path, models, profile, parallelism=1):
-    """A generation built by an engine that put OCR ranges in the document identity, with the projects it listed."""
     with patch.object(graph.context, "document_id", legacy_document_id):
         root, _ = build(tmp_path, "legacy", [DOCUMENT | {"ocr_spans": [{"start": 0, "end": 5}]}, THREAD], models, profile,
                         parallelism=parallelism)

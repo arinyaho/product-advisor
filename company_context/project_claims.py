@@ -329,7 +329,6 @@ def record(store, read, failed):
 
 
 def rewrite(store, held):
-    """Replaces the store and its journal with `held`; the caller holds the lock."""
     partial = store.with_name(store.name + ".partial")  # The caller deletes this name if a crash leaves it.
     with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
         os.fchmod(stream.fileno(), 0o600)  # A file a crash left keeps its own mode through O_CREAT.
@@ -350,7 +349,7 @@ def save(store, read, failed, requested):
 
 
 def rename_documents(store, names):
-    """Names each entry and failure by the documents' names in `names`. It can go with context.rename_ranged_documents."""
+    """It can go with context.rename_ranged_documents."""
     with locked(store):
         held = load(store)
         renamed = {part: {source: value | {"documents": [names.get(document, document) for document in value["documents"]]}

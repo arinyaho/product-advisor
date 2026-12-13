@@ -503,8 +503,6 @@ def plan_batch(records, old_records, people, old_people):
         old = old_records.get(row["source_id"])
         if old and same_apart_from_timestamps(without_ocr_spans(context.named_source(old, old_people, True)),
                                               without_ocr_spans(context.named_source(row, people, True))):
-            # New OCR ranges keep the document, so the generation takes them without a batch slot. Ranges index the text OCR
-            # read, so a record whose published text only renders the same keeps that text and its ranges.
             ranges = {key: row[key] for key in ("ocr_spans",) if key in row}
             unchanged.append(without_ocr_spans(old) | ranges if old["text"] == row["text"] else old)
         else:
@@ -845,9 +843,7 @@ async def serve_builds(folder, settings_root, parallelism, workspace_sources, re
 
 
 def rename_ranged_documents(root):
-    """Rename, in the published generation at `root`, its claims and its graph's claim store, the documents an engine that put
-    OCR ranges in the document identity named by ids over their ranges. Bizmap's upgrade runs it on each published generation;
-    it can go once every installation has run it."""
+    """Bizmap's upgrade runs it on each published generation; it can go once every installation has run it."""
     names, held = context.rename_ranged_documents(root / "index")
     if names:
         if (root / CLAIMS).is_file():

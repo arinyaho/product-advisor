@@ -1536,10 +1536,9 @@ def legacy_document_id(named):
 
 
 def rename_ranged_documents(root):
-    """Rename as Bizmap's upgrade does, ahead of processes that load the stores again: LightRAG keeps a workspace's stores in
-    memory for the life of a process, so the ones this test process loaded before are dropped."""
     reply = graph.main(SimpleNamespace(root=str(root), command="rename-ranged-documents", model_settings_root=None, parallelism=1,
                                        workspace_sources=False))
+    # LightRAG keeps a workspace's stores in memory for the life of a process, so drop the ones this test loaded before the rename.
     finalize_share_data()
     return reply
 
