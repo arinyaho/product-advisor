@@ -504,7 +504,7 @@ def batch_length(pending):
 
 
 def plan_batch(records, old_records, people, old_people):
-    unchanged, pending = [], []
+    unchanged, withdrawn, new, kept = [], [], [], []
     for row in records:
         old = old_records.get(row["source_id"])
         if old and same_apart_from_timestamps(without_ocr_spans(context.named_source(old, old_people, True)),
@@ -512,21 +512,19 @@ def plan_batch(records, old_records, people, old_people):
             ranges = {key: row[key] for key in ("ocr_spans",) if key in row}
             # Chunk ids hash the raw text, so a record whose new text only renders the same keeps its published text and ranges.
             unchanged.append(without_ocr_spans(old) | ranges if old["text"] == row["text"] else old)
+        elif not old:
+            new.append(row)
+        elif same_text_and_link(old, row) and same_names(old, people, old_people):
+            kept.append(row)
         else:
-            pending.append(row)
-
-    def stays(row):
-        """A changed record whose published version stays searchable until its own batch, as its text, link and names hold."""
-        old = old_records.get(row["source_id"])
-        return old is not None and same_text_and_link(old, row) and same_names(old, people, old_people)
-
-    # A withdrawn edit leads so it returns to the graph first; a record whose published version stays waits behind new ones.
-    pending = [*interleave_sources_newest_first([row for row in pending if row["source_id"] in old_records and not stays(row)]),
-               *interleave_sources_newest_first([row for row in pending if row["source_id"] not in old_records]),
-               *interleave_sources_newest_first([row for row in pending if stays(row)])]
+            withdrawn.append(row)
+    # A withdrawn record is out of the graph until its batch, so it leads; a kept one stays searchable, so it waits behind new ones.
+    pending = [*interleave_sources_newest_first(withdrawn), *interleave_sources_newest_first(new),
+               *interleave_sources_newest_first(kept)]
     size = batch_length(pending)
     batch, later = pending[:size], pending[size:]
-    retained = [old_records[row["source_id"]] for row in later if stays(row)]
+    staying = {row["source_id"] for row in kept}
+    retained = [old_records[row["source_id"]] for row in later if row["source_id"] in staying]
     return unchanged, batch, retained, len(later), sum(row["source_id"] in old_records for row in later)
 
 
