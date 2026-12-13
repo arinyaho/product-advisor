@@ -22,6 +22,7 @@ class SyntheticModels:
     calls = 0
     active_calls = frozenset()
     cut_off_replies = 0
+    summary_fallbacks = 0
     failed = False
 
     def __init__(self):

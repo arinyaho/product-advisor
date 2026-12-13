@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from lightrag.kg.shared_storage import finalize_share_data
+from lightrag import operate as lightrag_operate
+from lightrag.utils import TiktokenTokenizer
 import networkx
 import numpy as np
 import pytest
@@ -1209,6 +1211,63 @@ def test_a_batch_whose_model_server_does_not_answer_fails_as_unreachable_without
 def test_a_batch_whose_model_refuses_or_garbles_its_answer_fails_as_that_answer(tmp_path, profile, endpoint, answer, code):
     reply, sent = build_answering(tmp_path / "generation", profile, endpoint, 100, answer)
     assert (reply["error"], len(sent)) == (code, 1)
+
+
+def build_refusing_the_vendor_summary(root, profile, answer):
+    summaries = []
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        if url.endswith("/embeddings"):
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": [1.] * SETTINGS["dimensions"]} for index in range(len(json["input"]))]})
+        prompt = json["messages"][-1]["content"]
+        if '{"Description"' in prompt:
+            summaries.append(prompt)
+            if "Entity Name: Shared Vendor" in prompt:
+                if isinstance(answer, type):
+                    raise answer("synthetic", request=request)
+                if isinstance(answer, int):
+                    return httpx.Response(answer, request=request, json={"error": {}})
+                return httpx.Response(200, request=request, json=answer)
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": await MarkerModels().extract(prompt)}}]})
+
+    return build_two_records(root, profile, post), summaries
+
+
+@pytest.mark.parametrize("answer", (
+    {"choices": [{"finish_reason": "stop", "message": {"content": None, "refusal": "Withheld"}}]},
+    {"choices": [{"finish_reason": "content_filter", "message": {"content": "Withheld"}}]},
+    {"choices": [{"finish_reason": "stop", "message": {"content": ""}}]},
+))
+def test_a_batch_whose_model_refuses_a_description_summary_publishes_the_descriptions_unsummarized(
+        tmp_path, monkeypatch, profile, answer):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    monkeypatch.setattr(graph.context, "CHAT_BACKOFF", (0,))
+    root = tmp_path / "generation"
+    reply, summaries = build_refusing_the_vendor_summary(root, profile, answer)
+    assert "error" not in reply, {key: value for key, value in reply.items() if key != "stages"}
+    assert reply["summary_fallbacks"] == 1 and (root / "ready.json").exists()
+    stored = networkx.read_graphml(next((root / "index").rglob("*.graphml")))
+    notes = {f"Vendor note {marker}" + " detail" * 700 for marker in ("FIRSTMARK", "SECONDMARK")}
+    assert stored.nodes["Shared Vendor"]["description"] in notes
+    assert {data["description"] for _, _, data in stored.edges(data=True) if "Pilot Program" in data["description"]
+            or "Summary of" in data["description"]} == {"Summary of FIRSTMARK SECONDMARK"}
+    assert len([prompt for prompt in summaries if "Entity Name: Shared Vendor" in prompt]) == (
+        2 if answer["choices"][0]["message"]["content"] == "" else 1)
+    assert "Withheld" not in json.dumps(reply) and "Withheld" not in stored_text(root)
+
+
+@pytest.mark.parametrize("answer, code", ((503, "local_model_http_error"), (429, "local_model_rate_limit"),
+                                          (httpx.ReadTimeout, "local_model_timeout"),
+                                          (httpx.ConnectError, "local_model_unreachable")))
+def test_a_batch_whose_description_summary_call_fails_without_a_refusal_still_fails(tmp_path, monkeypatch, profile, answer,
+                                                                                     code):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    monkeypatch.setattr(graph.context, "CHAT_BACKOFF", (0,))
+    reply, _ = build_refusing_the_vendor_summary(tmp_path / "generation", profile, answer)
+    assert reply["error"] == code and not (tmp_path / "generation" / "ready.json").exists()
 
 
 @pytest.mark.parametrize("endpoint, role, status", (("/chat/completions", "chat", 503), ("/embeddings", "embedding", 504)))
@@ -2719,3 +2778,63 @@ def test_search_results_keep_how_each_matched():
     matched = [{"retrieval": "mix", "rank": 2}, {"retrieval": "keyword_text", "rank": 1}]
     result = {"graph": [], "results": [{"url": record()["url"], "text": "Original", "matched": matched}]}
     assert graph.safe_results(result, corpus)["results"][0]["matched"] == matched
+
+
+def test_a_refused_summary_whose_first_description_passes_the_bound_stores_it_cut_to_the_bound():
+    async def refuse(prompt, **kwargs):
+        raise graph.context.ReplyRefused("refused")
+
+    tokenizer = TiktokenTokenizer()
+    config = {"tokenizer": tokenizer, "summary_context_size": 12000, "summary_max_tokens": 1200, "force_llm_summary_on_merge": 8,
+              "summary_length_recommended": 600, "addon_params": {}, "role_llm_funcs": {"extract": refuse}, "llm_model_name": "m"}
+    text, _ = asyncio.run(lightrag_operate._handle_entity_relation_summary("Entity", "E", ["word " * 5000, "small"], "<SEP>", config))
+    assert 0 < len(tokenizer.encode(text)) <= 1200
+
+
+def chat_replies(replies):
+    async def post(url, json, headers):
+        return httpx.Response(200, request=httpx.Request("POST", url), json=replies.pop(0))
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    return client
+
+
+async def summarized(models, prompt):
+    token = graph.context.SUMMARY_CALL.set(True)
+    try:
+        return await models.extract(prompt)
+    finally:
+        graph.context.SUMMARY_CALL.reset(token)
+
+
+def test_a_client_restored_from_a_ledger_holding_a_refused_summary_keeps_taking_calls(tmp_path, monkeypatch):
+    monkeypatch.setattr(graph.context, "CHAT_BACKOFF", (0,))
+    ledger, refused = tmp_path / "receipts.jsonl", {"choices": [{"finish_reason": "content_filter", "message": {"content": "Withheld"}}]}
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=chat_replies(
+            [refused, {"choices": [{"finish_reason": "stop", "message": {"content": "fine"}}]}])):
+        models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True, receipts=ledger)
+        with pytest.raises(graph.context.ReplyRefused):
+            asyncio.run(summarized(models, "summarize"))
+        restored = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True, receipts=ledger)
+        assert not restored.failed
+        assert asyncio.run(restored.extract("next")) == "fine"
+    assert "Withheld" not in ledger.read_text()
+
+
+def test_a_batch_reports_the_endpoint_failure_that_follows_a_refused_summary(monkeypatch):
+    monkeypatch.setattr(graph.context, "CHAT_BACKOFF", (0,))
+    refused = {"choices": [{"finish_reason": "content_filter", "message": {"content": "Withheld"}}]}
+
+    async def post(url, json, headers):
+        if not replies:
+            return httpx.Response(503, request=httpx.Request("POST", url), json={})
+        return httpx.Response(200, request=httpx.Request("POST", url), json=replies.pop(0))
+    replies, client = [refused], AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
+        with pytest.raises(graph.context.ReplyRefused):
+            asyncio.run(summarized(models, "summarize"))
+        with pytest.raises(RuntimeError):
+            asyncio.run(models.extract("next"))
+    assert (models.summary_fallbacks, models.failure_code) == (1, "local_model_http_error")

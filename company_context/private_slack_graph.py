@@ -61,6 +61,7 @@ class FailureDiagnostics:
     failure_code = None
     failure_detail = None
     cut_off_replies = 0
+    summary_fallbacks = 0
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -69,11 +70,13 @@ class FailureDiagnostics:
     def record_receipt(self, receipt):
         super().record_receipt(receipt)
         self.cut_off_replies += bool(receipt.get("cut_off_reply_used"))
+        self.summary_fallbacks += bool(receipt.get("summary_refused"))
         if receipt.get("source_failure"):
             self.source_failure_details.setdefault(receipt["source_failure"], failure_detail(receipt))
         # A source failure leaves the client taking calls, so the batch reports the endpoint failure that stopped it, if any.
         if (receipt["status"] in ("completed", "chat_retry_cost_reserved", "embedding_retry_cost_reserved")
-                or receipt.get("source_failure") or receipt.get("embedding_backup") == "completed" or self.failure_code):
+                or receipt.get("source_failure") or receipt.get("summary_refused")
+                or receipt.get("embedding_backup") == "completed" or self.failure_code):
             return
         self.failure_detail = failure_detail(receipt)
         status, error = self.failure_detail.get("http_status"), self.failure_detail.get("error_type")
@@ -636,6 +639,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
                     with context.stage("claims"):
                         counts.update(await claim(corpus, rag, models, nodes))
                 counts["cut_off_replies"] = models.cut_off_replies
+                counts["summary_fallbacks"] = models.summary_fallbacks
         private_textbooks.write(config_file, approved_model_fields(config))
         with temporary.open("x", encoding="utf-8") as stream:
             json.dump(counts, stream)
