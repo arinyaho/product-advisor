@@ -34,7 +34,8 @@ from lightrag.kg.shared_storage import (commit_manual_retry_request, get_namespa
                                         set_all_update_flags, try_initialize_namespace)
 from lightrag.prompt import PROMPTS
 from lightrag.query_validation import meets_min_rag_query_weight
-from lightrag.utils import EmbeddingFunc, TruncatedResponse, make_relation_chunk_key, sanitize_text_for_encoding
+from lightrag.utils import (EmbeddingFunc, TruncatedResponse, atruncate_list_by_token_size, make_relation_chunk_key,
+                            sanitize_text_for_encoding)
 from lightrag.utils_pipeline import make_custom_chunk_id
 import numpy as np
 import yaml
@@ -495,6 +496,7 @@ class Models:
         self.failed = self.failed or any(
             row["status"] != "completed"
             and not row.get("source_failure")
+            and not row.get("summary_refused")
             and row["call"] not in reserved_retries
             and not (row["status"] == "pending_cost_unknown" and row["call"] in self.active_calls)
             and not (row["status"] == "reviewed_failure_cost_reserved" and row.get("operator_review"))
@@ -759,6 +761,9 @@ class Models:
             if source_call and cause in (ReplyCutOff, ReplyRefused, RequestRejected):
                 receipt["source_failure"] = cause.__name__
                 raise cause(failure) from None
+            if cause is ReplyRefused and SUMMARY_CALL.get():
+                receipt["summary_refused"] = True
+                raise ReplyRefused(failure) from None
             self.failed = True
             raise (ReplyCutOff if cause is ReplyCutOff else RuntimeError)(failure) from None
         finally:
@@ -945,6 +950,28 @@ def timed(name, function):
 lightrag_pipeline.merge_nodes_and_edges = timed("merge", lightrag_pipeline.merge_nodes_and_edges)
 lightrag_module.merge_nodes_and_edges = timed("merge", lightrag_module.merge_nodes_and_edges)
 LightRAG._process_extract_entities = timed("extraction", LightRAG._process_extract_entities)
+
+# Set while LightRAG summarizes one entity's or relation's descriptions, so a refusal stays with that summary.
+SUMMARY_CALL = ContextVar("summary_call", default=False)
+
+
+def unsummarized_on_refusal(summarize):
+    @wraps(summarize)
+    async def run(description_type, name, descriptions, separator, global_config, *args, **kwargs):
+        token = SUMMARY_CALL.set(True)
+        try:
+            return await summarize(description_type, name, descriptions, separator, global_config, *args, **kwargs)
+        except ReplyRefused:
+            # LightRAG keeps descriptions unsummarized only while they fit its description token bound, and keeps a lone one whole.
+            kept = await atruncate_list_by_token_size(descriptions, lambda text: text, separator,
+                                                      global_config["summary_max_tokens"], global_config["tokenizer"])
+            return sanitize_text_for_encoding(separator.join(kept or descriptions[:1])), False
+        finally:
+            SUMMARY_CALL.reset(token)
+    return run
+
+
+operate._handle_entity_relation_summary = unsummarized_on_refusal(operate._handle_entity_relation_summary)
 # LightRAG's vector stores call the embedding model at flush, so embedding calls count under storage_flush.
 LightRAG._flush_storages = timed("storage_flush", LightRAG._flush_storages)
 
