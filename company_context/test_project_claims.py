@@ -1709,9 +1709,9 @@ def test_a_bid_price_is_no_organization_or_years_budget_either(attribute, value)
     assert kept(attribute, value, "1차년도 가온소프트 투찰가: 13억 5천만원") is None
 
 
-def other_document(text, identity="Other_File-34"):
+def other_document(text, identity="Other_File-34", updated_at=None):
     return DOCUMENT | {"source_id": f"drive:{identity}", "url": f"https://drive.google.com/file/d/{identity}/view",
-                       "title": "다른 문서", "text": text, "updated_at": "2026-12-01T00:00:00+00:00",
+                       "title": "다른 문서", "text": text, "updated_at": updated_at,
                        "provider_scope": {**DOCUMENT["provider_scope"], "resource_id": identity}}
 
 
@@ -2334,7 +2334,7 @@ def test_an_edit_to_a_comment_or_docstring_of_what_a_claim_call_sends_keeps_the_
     assert module.read_stage(SyntheticModels.config) == claims.read_stage(SyntheticModels.config)
 
 
-OUTPUT_LIMIT = 8192
+OUTPUT_LIMIT = graph.context.extraction_options(SyntheticModels.config)["max_tokens"]
 ENCODING = tiktoken.get_encoding("o200k_base")
 
 
@@ -2890,7 +2890,7 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
     title = f"{FORMAL} 사업계획 변경 승인"
     later_title, later_date, earlier_title, earlier_date = f"{title} (2차)", "승인일: 2026년 11월 1일", f"{title} (1차)", "승인일: 2026년 9월 1일"
     later = DOCUMENT | {"text": f"{later_title}\n{later_date}\n총사업비: 1,300,000천원", "updated_at": "2026-11-02T00:00:00+00:00"}
-    earlier = other_document(f"{earlier_title}\n{earlier_date}\n총사업비: 1,400,000천원") | {"updated_at": "2026-12-05T00:00:00+00:00"}
+    earlier = other_document(f"{earlier_title}\n{earlier_date}\n총사업비: 1,400,000천원", updated_at="2026-12-05T00:00:00+00:00")
     models, _ = chat(stating(
         (FORMAL, "document", {"kind": "change_approval", "date": "2026-11-01"}, later_date),
         (FORMAL, "document", {"kind": "change_approval", "date": None}, later_title),
