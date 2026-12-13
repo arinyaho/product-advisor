@@ -961,12 +961,11 @@ def unsummarized_on_refusal(summarize):
     async def run(description_type, name, descriptions, separator, global_config, *args, **kwargs):
         token = SUMMARY_CALL.set(True)
         try:
-            for attempt in range(2):
+            for _ in range(2):
                 try:
                     return await summarize(description_type, name, descriptions, separator, global_config, *args, **kwargs)
                 except ReplyRefused:
-                    if attempt == 0:
-                        print(f"The model refused the description summary of {name}; asking once more", file=sys.stderr)
+                    pass
             if (models := MODELS.get(None)) is not None:
                 models.summary_fallbacks += 1
             bound, tokenizer = global_config["summary_max_tokens"], global_config["tokenizer"]
