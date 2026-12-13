@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from lightrag.kg.shared_storage import finalize_share_data
 import networkx
 import numpy as np
 import pytest
@@ -373,6 +374,39 @@ def test_batch_builds_changed_records_before_newer_new_ones_and_withdraws_later_
     assert seen["previous"] == previous / "index"
     assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2"], ["slack:5"], 4)
     assert seen["progress"] == {"processed_count": 1, "batch_total": 2, "retained_count": 1, "total_count": 6}
+
+
+SCANNED = [{"start": 0, "end": 11}]
+
+
+@pytest.mark.parametrize("before, after", ((None, SCANNED), (SCANNED, None), (SCANNED, [{"start": 2, "end": 9}])))
+def test_a_record_whose_ocr_ranges_alone_changed_takes_no_batch_slot_and_is_published_with_its_new_ranges(
+        tmp_path, profile, monkeypatch, before, after):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    published = message(1, "2024-01-01T00:00:00+00:00") | ({"ocr_spans": before} if before else {})
+    previous = published_generation(tmp_path / "previous", [published], profile)
+    captured = {key: value for key, value in published.items() if key != "ocr_spans"} | (
+        {"ocr_spans": after} if after else {}) | {"collected_at": "2026-02-01T00:00:00+00:00"}
+    added = message(2, "2026-01-01T00:00:00+00:00")
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
+                                                          "records": [captured, added]}, profile)
+    assert seen["records"] == [captured | {"collected_at": published["collected_at"]}, added]
+    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2"], [], 0)
+
+
+@pytest.mark.parametrize("before, after", (("@김민수 확인", "<@U1> 확인"), ("<@U1> 확인", "@김민수 확인")))
+def test_a_record_whose_text_only_renders_the_same_keeps_its_published_text_and_ranges(tmp_path, profile, monkeypatch, before,
+                                                                                        after):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    people = {"U1": {"name": "김민수", "aliases": []}}
+    published = message(1, "2024-01-01T00:00:00+00:00", text=before)
+    previous = published_generation(tmp_path / "previous", [published], profile, people=people)
+    captured = published | {"text": after, "ocr_spans": [{"start": 0, "end": len(after)}]}
+    added = message(2, "2026-01-01T00:00:00+00:00")
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
+                                                          "records": [captured, added], "people": people}, profile)
+    assert seen["records"] == [published, added]
+    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2"], [], 0)
 
 
 def test_a_changed_real_name_counts_toward_the_batch_and_is_not_retained(tmp_path, profile, monkeypatch):
@@ -780,7 +814,7 @@ def test_a_classified_failure_answers_only_its_code(tmp_path, monkeypatch, capsy
 def test_cli_help_advertises_the_commands_to_callers():
     process = subprocess.run([sys.executable, "-B", graph.__file__, "--help"],
                              check=True, capture_output=True, text=True)
-    assert "{build,build-batch,search,answer,projects,profile,serve,build-serve}" in process.stdout
+    assert "{build,build-batch,search,answer,projects,profile,serve,build-serve,rename-ranged-documents}" in process.stdout
     assert "--model-settings-root" in process.stdout
     assert "--workspace-sources" in process.stdout
 
@@ -1474,6 +1508,113 @@ def test_unchanged_batch_copies_previous_generation_and_deletes_nothing(tmp_path
     caches = [json.loads(next((root / "index").rglob("kv_store_llm_response_cache.json")).read_text())
               for root in (previous, candidate)]
     assert caches[0].keys() <= caches[1].keys()
+
+
+def ranged(row):
+    return row | {"ocr_spans": [{"start": 0, "end": len(row["text"])}]}
+
+
+def snapshot_corpus(root):
+    return graph.context.Corpus(json.loads((root / "index" / "snapshot.json").read_text()))
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_published_record_that_only_gains_ocr_ranges_keeps_its_document_and_calls_no_model(tmp_path, parallelism, profile):
+    kept, scanned = marker_record(1, "KEPTMARK"), marker_record(2, "SCANMARK")
+    delete = graph.context.LightRAG.adelete_by_doc_id
+    with patch.object(graph.context.LightRAG, "adelete_by_doc_id", autospec=True, side_effect=delete) as withdrawn:
+        previous, candidate = run_marker_batches(tmp_path, [kept, scanned], [kept, ranged(scanned)], profile, parallelism)
+    withdrawn.assert_not_called()
+    assert MarkerModels.prompts == []
+    before, after = snapshot_corpus(previous), snapshot_corpus(candidate)
+    assert after.document_ids == before.document_ids
+    assert after.ocr_chunks == set(after.source_chunks["slack:2"])
+
+
+def legacy_document_id(named):
+    return "doc-" + graph.context.digest({key: value for key, value in named.items() if key != "collected_at"})
+
+
+def rename_ranged_documents(root):
+    reply = graph.main(SimpleNamespace(root=str(root), command="rename-ranged-documents", model_settings_root=None, parallelism=1,
+                                       workspace_sources=False))
+    # LightRAG keeps a workspace's stores in memory for the life of a process, so drop the ones this test loaded before the rename.
+    finalize_share_data()
+    return reply
+
+
+def stored_bytes(root):
+    return {path: path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_published_generation_indexed_under_ids_over_ocr_ranges_is_renamed_in_place_and_answers(tmp_path, parallelism, profile):
+    records = [marker_record(1, "KEPTMARK"), ranged(marker_record(2, "SCANMARK"))]
+    legacy = legacy_document_id(graph.context.named_source(records[1], {}, True))
+    previous, candidate = tmp_path / "batch-1", tmp_path / "batch-2"
+    store = tmp_path / graph.CLAIM_STORE
+    delete = graph.context.LightRAG.adelete_by_doc_id
+
+    async def run():
+        previous.mkdir(mode=0o700)
+        candidate.mkdir(mode=0o700)
+        with patch.object(graph.context, "document_id", legacy_document_id):
+            await graph.build_batch(previous, {"revision": "a" * 64, "build": "build-a", "records": records},
+                                    parallelism=parallelism, profile=profile)
+        store.write_text(json.dumps({"entries": {"slack:2": {"documents": [legacy], "names": []}}, "failures": {}}))
+        store.chmod(0o600)
+        MarkerModels.prompts.clear()
+        assert rename_ranged_documents(previous) == {"renamed_documents": 1}
+        reply = await graph.search(previous, {"query": "Vendor update SCANMARK"}, profile=profile)
+        assert records[1]["url"] in {row["url"] for row in reply["results"]}
+        renamed = stored_bytes(tmp_path)
+        assert rename_ranged_documents(previous) == {"renamed_documents": 0}
+        assert stored_bytes(tmp_path) == renamed
+        with patch.object(graph.context.LightRAG, "adelete_by_doc_id", autospec=True, side_effect=delete) as withdrawn:
+            await graph.build_batch(candidate, {"revision": "b" * 64, "build": "build-b", "records": records,
+                                                "previous": str(previous)}, parallelism=parallelism, profile=profile)
+        withdrawn.assert_not_called()
+
+    MarkerModels.prompts = []
+    with patch.object(graph, "ConfiguredModels", MarkerModels):
+        asyncio.run(run())
+    assert MarkerModels.prompts == []
+    current = snapshot_corpus(previous).document_ids["slack:2"]
+    assert current != legacy and current in stored_text(previous)
+    assert legacy not in stored_text(previous) and legacy not in stored_text(candidate)
+    assert json.loads(store.read_text())["entries"]["slack:2"]["documents"] == [current]
+
+
+STORED_NAMES = re.compile(r"doc-[0-9a-f]{64}(?:-chunk-[0-9a-f]{32})?|chunk-[0-9a-f]{32}")
+
+
+def names_by_file(root):
+    ready = json.loads((root / "index" / "ready.json").read_text())
+    workspace = root / "index" / "index" / ready["workspace"]
+    return ready.get("pipeline_documents"), {path.name: sorted(STORED_NAMES.findall(path.read_text(errors="ignore")))
+                                             for path in workspace.iterdir() if path.is_file()}
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_renamed_generation_names_its_documents_and_chunks_as_a_build_now_names_them(tmp_path, parallelism, profile):
+    records = [marker_record(1, "KEPTMARK"), ranged(marker_record(2, "SCANMARK")), ranged(marker_record(3, "THIRDMARK"))]
+    renamed, native = tmp_path / "renamed" / "batch-1", tmp_path / "native" / "batch-1"
+
+    async def run():
+        for root in (renamed, native):
+            root.mkdir(mode=0o700, parents=True)
+        with patch.object(graph.context, "document_id", legacy_document_id):
+            await graph.build_batch(renamed, {"revision": "a" * 64, "build": "build-a", "records": records},
+                                    parallelism=parallelism, profile=profile)
+        await graph.build_batch(native, {"revision": "a" * 64, "build": "build-a", "records": records},
+                                parallelism=parallelism, profile=profile)
+
+    MarkerModels.prompts = []
+    with patch.object(graph, "ConfiguredModels", MarkerModels):
+        asyncio.run(run())
+    assert rename_ranged_documents(renamed) == {"renamed_documents": 2}
+    (renamed_pipeline, renamed_names), (native_pipeline, native_names) = names_by_file(renamed), names_by_file(native)
+    assert (sorted(renamed_pipeline or []), renamed_names) == (sorted(native_pipeline or []), native_names)
 
 
 def test_build_batch_reply_times_each_stage_and_counts_the_model_calls_the_endpoint_answered(tmp_path, profile):

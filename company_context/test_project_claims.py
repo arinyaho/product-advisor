@@ -21,7 +21,8 @@ import tiktoken
 
 from company_context import private_slack_graph as graph, project_claims as claims
 from company_context.test_native import SyntheticModels
-from company_context.test_private_slack_graph import SETTINGS, profile, record, workspace_document  # noqa: F401 (profile is a fixture)
+from company_context.test_private_slack_graph import (SETTINGS, legacy_document_id, profile, record,  # noqa: F401 (profile is a fixture)
+                                                      rename_ranged_documents, workspace_document)
 
 FORMAL = "제조 문서 검색 플랫폼 개발사업"
 SHORT = "제조 문서 과제"
@@ -3049,6 +3050,55 @@ def test_a_project_named_in_text_ocr_read_that_joins_a_project_named_elsewhere_i
 
 def test_a_project_whose_chunk_holds_text_ocr_did_not_read_is_listed(tmp_path, profile):
     assert scanned_listed(tmp_path, profile, [scanned_document(end=len(SCANNED))]) == [[SCANNED]]
+
+
+def legacy_generation(tmp_path, models, profile, parallelism=1):
+    with patch.object(graph.context, "document_id", legacy_document_id):
+        root, _ = build(tmp_path, "legacy", [DOCUMENT | {"ocr_spans": [{"start": 0, "end": 5}]}, THREAD], models, profile,
+                        parallelism=parallelism)
+        return root, listed(root, models, profile)["projects"]
+
+
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_a_generation_indexed_under_ids_over_ocr_ranges_answers_and_keeps_its_claims_once_renamed(tmp_path, profile, parallelism):
+    models, sent = chat(JOINED)
+    legacy, projects = legacy_generation(tmp_path, models, profile, parallelism)
+    assert projects and sent["claims"]
+    sent["extraction"].clear(), sent["claims"].clear()
+    assert rename_ranged_documents(legacy) == {"renamed_documents": 1}
+    assert listed(legacy, models, profile)["projects"] == projects
+    with patch.object(graph, "ConfiguredModels", models):
+        assert asyncio.run(graph.search(legacy, {"query": SHORT}, profile=profile, workspace_sources=True))["results"]
+    later, reply = build(tmp_path, "later", [DOCUMENT | {"ocr_spans": [{"start": 0, "end": 5}]}, THREAD], models, profile,
+                         previous=legacy, parallelism=parallelism, build="build-2")
+    assert (sent["extraction"], sent["claims"], reply["claims_remaining"]) == ([], [], 0)
+    assert listed(later, models, profile)["projects"] == projects
+
+
+def test_a_rename_a_full_disk_stops_keeps_every_stored_claim_and_finishes_when_run_again(tmp_path, profile):
+    models, sent = chat(JOINED)
+    legacy, projects = legacy_generation(tmp_path, models, profile)
+    store = tmp_path / graph.CLAIM_STORE
+    held = claims.load(store)
+    claims.journal(store).write_text(json.dumps(held, ensure_ascii=False) + "\n")
+    store.unlink()
+
+    def full_disk(value, stream, **options):
+        stream.write(json.dumps(value, **options)[:20])
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    with patch.object(claims.json, "dump", full_disk), pytest.raises(OSError):
+        rename_ranged_documents(legacy)
+    assert claims.load(store) == held
+    assert rename_ranged_documents(legacy) == {"renamed_documents": 0}
+    documents = graph.context.Corpus(json.loads((legacy / "index" / "snapshot.json").read_text())).document_ids
+    assert {source: entry["documents"] for source, entry in claims.load(store)["entries"].items()} == {
+        source: [documents[source]] for source in held["entries"]}
+    sent["extraction"].clear(), sent["claims"].clear()
+    later, _ = build(tmp_path, "later", [DOCUMENT | {"ocr_spans": [{"start": 0, "end": 5}]}, THREAD], models, profile,
+                     previous=legacy, build="build-2")
+    assert (sent["extraction"], sent["claims"]) == ([], [])
+    assert listed(later, models, profile)["projects"] == projects
 
 
 @pytest.mark.parametrize("spans", ([{"start": 3, "end": 2}], [{"start": 0, "end": len(SCANNED_TEXT) + 1}], [{"start": 0}],

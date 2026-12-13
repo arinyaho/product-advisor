@@ -462,6 +462,10 @@ def recency(row):
 TIMESTAMP_KEYS = ("collected_at", "updated_at")
 
 
+def without_ocr_spans(row):
+    return {key: value for key, value in row.items() if key != "ocr_spans"}
+
+
 def same_apart_from_timestamps(old, row):
     return old == {**row, **{key: old.get(key) for key in TIMESTAMP_KEYS}}
 
@@ -497,8 +501,11 @@ def plan_batch(records, old_records, people, old_people):
     unchanged, pending = [], []
     for row in records:
         old = old_records.get(row["source_id"])
-        if old and same_apart_from_timestamps(context.named_source(old, old_people, True), context.named_source(row, people, True)):
-            unchanged.append(old)
+        if old and same_apart_from_timestamps(without_ocr_spans(context.named_source(old, old_people, True)),
+                                              without_ocr_spans(context.named_source(row, people, True))):
+            ranges = {key: row[key] for key in ("ocr_spans",) if key in row}
+            # Chunk ids hash the raw text, so a record whose new text only renders the same keeps its published text and ranges.
+            unchanged.append(without_ocr_spans(old) | ranges if old["text"] == row["text"] else old)
         else:
             pending.append(row)
     pending = interleave_sources_newest_first([row for row in pending if row["source_id"] in old_records]) + interleave_sources_newest_first(
@@ -836,6 +843,16 @@ async def serve_builds(folder, settings_root, parallelism, workspace_sources, re
             await context.stop_model_calls(kept.rag)
 
 
+def rename_ranged_documents(root):
+    """Bizmap's upgrade runs it on each published generation; it can go once every installation has run it."""
+    names, held = context.rename_ranged_documents(root / "index")
+    if names:
+        if (root / CLAIMS).is_file():
+            context.rename_stored(root / CLAIMS, names)
+        project_claims.rename_documents(root.parent / CLAIM_STORE, names)
+    return {"renamed_documents": held}
+
+
 def private_root(root):
     if not root.is_absolute() or root.is_symlink():
         raise ValueError("Invalid root")
@@ -851,7 +868,8 @@ def parse_args():
     parser.add_argument("--model-settings-root")
     parser.add_argument("--parallelism", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--workspace-sources", action="store_true")
-    parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "projects", "profile", "serve", "build-serve"))
+    parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "projects", "profile", "serve", "build-serve",
+                                            "rename-ranged-documents"))
     return parser.parse_args()
 
 
@@ -862,6 +880,8 @@ def main(args=None, replies=None):
     if args.command == "profile":
         profile_id, config = configured_profile(args.model_settings_root, ())
         return {"profile_id": profile_id, "claim_stage": project_claims.stage(runtime_config(config))}
+    if args.command == "rename-ranged-documents":
+        return rename_ranged_documents(root)
     if args.command == "serve":
         return asyncio.run(serve(root, args.model_settings_root, args.workspace_sources, sys.stdin.buffer, replies))
     if args.command == "build-serve":
