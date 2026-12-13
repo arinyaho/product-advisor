@@ -418,6 +418,8 @@ class Spend:
 
 
 class Models:
+    summary_fallbacks = 0
+
     def __init__(self, config, max_calls=200, receipts=None, budget=5.0, authorize=None, *, ingestion=False, spend=None):
         self.config = config
         if "external_provider" in config and config["external_provider"] != "openrouter":
@@ -959,8 +961,14 @@ def unsummarized_on_refusal(summarize):
     async def run(description_type, name, descriptions, separator, global_config, *args, **kwargs):
         token = SUMMARY_CALL.set(True)
         try:
-            return await summarize(description_type, name, descriptions, separator, global_config, *args, **kwargs)
-        except ReplyRefused:
+            for attempt in range(2):
+                try:
+                    return await summarize(description_type, name, descriptions, separator, global_config, *args, **kwargs)
+                except ReplyRefused:
+                    if attempt == 0:
+                        print(f"The model refused the description summary of {name}; asking once more", file=sys.stderr)
+            if (models := MODELS.get(None)) is not None:
+                models.summary_fallbacks += 1
             bound, tokenizer = global_config["summary_max_tokens"], global_config["tokenizer"]
             kept = await atruncate_list_by_token_size(descriptions, lambda text: text, separator, bound, tokenizer)
             text = separator.join(kept) if kept else tokenizer.decode(tokenizer.encode(descriptions[0])[:bound])
