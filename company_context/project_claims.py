@@ -108,6 +108,15 @@ LOOSE_DOT = re.compile("(?<![0-9])\u00b7|\u00b7(?![0-9])")  # A dot between two 
 # 출원번호 10-2024-0123456.
 IDENTIFIER = re.compile(r"제?([0-9a-z_./#:-]+)호?")
 NUMBER_WORDS = re.compile("(?:특허|출원|등록|과제|고유|관리|번호|료)+:?")
+# Other names of no 사업: patent paperwork (an application, a registration fee, a patent firm's fee, an office action reply)
+# or an announcement number, as `name_key` writes the name; a first word that codes a work package or sub-task (WP3, B3-2) in
+# a name that does not end in 사업, 과제 or 용역; an issue-tracker ticket, a key that starts a title without Hangul and holds a
+# bracketed tag; and, in a group no document names, a name of SHORT_NAME characters or fewer, a nickname or a vendor's name.
+PAPERWORK = re.compile(r"출원$|등록료납부|대리인수수료|oa답변서|공고(?:번호)?:?제?[0-9][0-9-]*호?$")
+WORK_PACKAGE = re.compile(r"(?:wp-?[0-9]+|[a-uw-z][0-9]+-[0-9]+)(?:-[0-9]+)*")
+TICKET_KEY = re.compile(r"[A-Z][A-Z0-9]+-[0-9]+(?![A-Za-z0-9-])")
+TAG, HANGUL = re.compile(r"\[[^\]]+\]"), re.compile("[가-힣]")
+SHORT_NAME = 3
 # A generic name names no one 사업, so it is not listed and joins nothing: a name empty once compared, a bare generic word,
 # or a word a document uses for a 사업 it has already named (본 사업, 해당 과제, 이번 용역), which every document uses for its own.
 REFERRING = ("본", "당", "동", "해당", "상기", "이", "그", "이번", "금번")
@@ -256,6 +265,15 @@ def identifier(word):
 def numbered_only(name):
     words = re.sub(DASH, "-", MARKS.sub("", unicodedata.normalize("NFKC", name))).casefold().split()
     return any(map(identifier, words)) and all(identifier(word) or NUMBER_WORDS.fullmatch(word) for word in words)
+
+
+def names_no_project(name, documented):
+    """`documented` tells whether a document names the group, whose short name is then a 사업's own."""
+    stated = unicodedata.normalize("NFKC", name)
+    return (numbered_only(name) or not documented and len(spelling(name)) <= SHORT_NAME
+            or PAPERWORK.search(name_key(name)) is not None
+            or WORK_PACKAGE.fullmatch(stated.casefold().split()[0]) is not None and not spelling(name).endswith(OWN_SUFFIXES + ("용역",))
+            or TICKET_KEY.match(stated) is not None and TAG.search(stated) is not None and not HANGUL.search(stated))
 
 
 def placeholder(name):
@@ -917,14 +935,9 @@ def resolved(claims, names):
     return kept
 
 
-def groups(names, claims, named, declared, typed):
-    """`declared` holds the name lists a person declared one 사업 each; a name no longer among `names` joins nothing.
-    `typed` holds the names that text OCR did not read, or a title, gives."""
+def groups(names, claims, named, declared):
+    """`declared` holds the name lists a person declared one 사업 each; a name no longer among `names` joins nothing."""
     parent = {name: name for name in names}
-    clients = {name: set() for name in names}
-    for claim in claims:
-        if claim.attribute == "client" and claim.project in clients:
-            clients[claim.project].add(claim.spelled)
 
     def find(name):
         while parent[name] != name:
@@ -933,58 +946,27 @@ def groups(names, claims, named, declared, typed):
         return name
 
     def join(first, second):
-        first, second = find(first), find(second)
-        if first != second:
-            parent[first] = second
-            clients[second] |= clients.pop(first)
+        parent[find(first)] = find(second)
 
-    spelled, numbered, alike = {}, {}, {}
-    spellings, keys = {name: spelling(name) for name in names}, {name: name_key(name) for name in names}
+    keys, alike, numbered, formal = {name: name_key(name) for name in names}, {}, {}, {}
     for name in names:
-        join(spelled.setdefault(spellings[name], name), name)
-        alike.setdefault(keys[name], []).append(name)
+        join(alike.setdefault(keys[name], name), name)
         if len(numbers := grant_numbers(name)) == 1:
             join(numbered.setdefault(*numbers, name), name)
-    formal = {}
     for claim in claims:
         if claim.attribute not in ("formal_name", "alias") or generic(claim.value):
             continue
         if len(numbers := grant_numbers(claim.value)) == 1:
             join(numbered.setdefault(*numbers, claim.project), claim.project)
-        given = name_key(claim.value)
         if claim.attribute == "formal_name":
-            join(formal.setdefault(claim.spelled, claim.project), claim.project)
-            alike.setdefault(("formal_name", given), []).append(claim.project)
+            join(formal.setdefault(claim.alike, claim.project), claim.project)
         for name in named[claim.source_id]:  # A claim joins an entity only through a name its own source gives.
-            if name in parent and spellings[name] == claim.spelled:
+            if name in parent and keys[name] == claim.alike:
                 join(claim.project, name)
-            elif name in parent and keys[name] == given:
-                alike[keys[name]].append(claim.project)
     for one in declared:
         present = [name for name in one if name in parent]
         for name in present[1:]:
             join(present[0], name)
-    # Alike groups are judged all at once on the joins above, so no order changes the result. Groups whose clients differ never
-    # join, since an administrator can join two rows but cannot split one.
-    stated = {root: frozenset(clients[root]) for root in {find(name) for name in names}}
-    near = {root: set() for root in stated}
-    for members in alike.values():
-        roots = {find(name) for name in members}
-        for root in roots:
-            near[root] |= roots - {root}
-    for root, others in near.items():
-        for other in others:
-            if stated[other] == stated[root]:
-                join(root, other)
-    # A group of names only OCR read, which may be misread, states no client set a clientless group is judged by.
-    read = {find(name) for name in typed if name in parent}
-    reach = {}
-    for root in (root for root, held in stated.items() if not held):
-        reach.setdefault(find(root), set()).update(other for other in near[root] if stated[other] and find(other) in read)
-    for bare, stating in reach.items():
-        if len({stated[other] for other in stating}) == 1:
-            for other in stating:
-                join(bare, other)
     grouped = {}
     for name in sorted(names):
         grouped.setdefault(find(name), []).append(name)
@@ -1070,7 +1052,7 @@ def joined(claims):
 
 # The shape of project-evidence.json and the code of the values it stores for each claim; a change to either takes a new
 # number, and a list answers a file of another number as missing until a build or write-project-evidence writes it again.
-EVIDENCE_FORMAT = 1
+EVIDENCE_FORMAT = 2
 RECORD_FIELDS = ("source_id", "source_type", "record_kind", "url", "title", "updated_at", "provider_scope")
 
 
@@ -1085,7 +1067,7 @@ class Filed(NamedTuple):
     unit_quote: str | None
     key: str
     own: str | None
-    spelled: str | None
+    alike: str | None  # A formal name's or alias's `name_key`, which joins it to the names it is alike to.
 
 
 def filing(claim: Claim) -> Filed:
@@ -1094,7 +1076,7 @@ def filing(claim: Claim) -> Filed:
         own = own_key(value["name"])
     else:
         own = own_key(value["org"]) if attribute == "researcher" and value["org"] else None
-    return Filed(*claim, value_key(value), own, spelling(value) if attribute in ("client", "formal_name", "alias") else None)
+    return Filed(*claim, value_key(value), own, name_key(value) if attribute in ("formal_name", "alias") else None)
 
 
 def revalued(claim: Filed, value, **fields) -> Filed:
@@ -1214,7 +1196,7 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
 
     chosen = set(chosen)
     typed = {name for name in held if evidence.typed[name] - excluded or name in chosen}
-    listed, ocr_only, grouped = [], [], groups(held, found, named, declared, typed)
+    listed, ocr_only, grouped = [], [], groups(held, found, named, declared)
     by_group = [[] for _ in grouped]
     group = {name: number for number, names in enumerate(grouped) for name in names}
     for claim in found:
@@ -1224,7 +1206,9 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
         titles = [claim.value for claim in stated if claim.attribute in ("formal_name", "alias") and not generic(claim.value)]
         own = {own_key(name) for name in (*names, *titles)}
         stated = [without_own_org(claim, own) for claim in stated if not names_itself(claim, own)]
-        if not any(claim.attribute in EVIDENCE for claim in stated) or all(map(numbered_only, (*names, *titles))):
+        documented = any(records[source]["source_type"] in DOCUMENT_TYPES for name in names for source in held[name])
+        if not any(claim.attribute in EVIDENCE for claim in stated) or all(
+                names_no_project(name, documented) for name in (*names, *titles)):
             continue
         within = sorted(set().union(*(held[name] for name in names)), key=order.__getitem__)
         if not typed.intersection(names):  # Only OCR read every name, which may be garbled readings of a real one.

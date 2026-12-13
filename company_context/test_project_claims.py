@@ -3,7 +3,6 @@ import errno
 import gc
 import importlib.util
 import inspect
-import itertools
 from io import StringIO
 import json
 import os
@@ -1483,8 +1482,8 @@ def test_a_placeholder_name_of_a_form_is_not_listed(tmp_path, profile, name):
     assert listed(root, models, profile)["projects"] == []
 
 
-def listed_names(tmp_path, profile, names, *stated):
-    document = DOCUMENT | {"text": " / ".join(names) + f" {ORDERED} " + " ".join(claim[3] for claim in stated)}
+def listed_names(tmp_path, profile, names, *stated, record=DOCUMENT):
+    document = record | {"text": " / ".join(names) + f" {ORDERED} " + " ".join(claim[3] for claim in stated)}
     models, _ = chat(stating(*((name, "client", "미래기술진흥원", ORDERED) for name in names), *stated),
                      entities=tuple((name, name, "Project") for name in names))
     root, _ = build(tmp_path, "generation", [document], models, profile)
@@ -1509,55 +1508,24 @@ def test_a_name_after_an_organization_and_a_slash_keeps_its_own_row(tmp_path, pr
     assert listed_names(tmp_path, profile, names) == sorted([name] for name in names)
 
 
-def test_names_that_differ_only_by_a_suffix_or_a_middle_dot_keep_their_rows_when_their_clients_differ(tmp_path, profile):
-    assert rows(tmp_path, profile, ordered("하천 예측 과제", "미래기술진흥원"), ordered("하천 예측 용역", "가온시청"),
+def test_names_that_differ_only_by_a_suffix_spacing_or_a_middle_dot_are_one_row_whatever_their_clients(tmp_path, profile):
+    assert rows(tmp_path, profile, ordered("하천 예측 과제", "미래기술진흥원"), ordered("하천예측 용역", "가온시청"),
+                ordered("하천 예측 사업", "미래기술진흥원"), ordered("하천 예측 사업", "가온시청"),
                 ordered("가온·누리 실증", "미래기술진흥원"), ordered("가온누리 실증", "가온시청")) == [
-        ["가온·누리 실증"], ["가온누리 실증"], ["하천 예측 과제"], ["하천 예측 용역"]]
+        ["가온·누리 실증", "가온누리 실증"], ["하천 예측 과제", "하천 예측 사업", "하천예측 용역"]]
 
 
-def test_a_name_without_a_client_joins_a_name_differing_by_a_suffix_only_when_one_client_is_stated(tmp_path, profile):
+def test_a_name_without_a_client_joins_alike_names_of_two_clients(tmp_path, profile):
     funded = ("하천 예측", "participant_org", {"name": "가온소프트", "role": "주관"}, "하천 예측 주관: 가온소프트")
-    assert rows(tmp_path, profile, ordered("하천 예측 과제", "미래기술진흥원"), funded) == [["하천 예측", "하천 예측 과제"]]
-    (tmp_path / "two").mkdir()
-    assert rows(tmp_path / "two", profile, ordered("하천 예측 과제", "미래기술진흥원"), ordered("하천 예측 용역", "가온시청"),
-                funded) == [["하천 예측"], ["하천 예측 과제"], ["하천 예측 용역"]]
+    assert rows(tmp_path, profile, ordered("하천 예측 과제", "미래기술진흥원"), ordered("하천 예측 용역", "가온시청"),
+                funded) == [["하천 예측", "하천 예측 과제", "하천 예측 용역"]]
 
 
-def test_formal_names_that_differ_only_by_a_suffix_join_nothing_when_their_clients_differ(tmp_path, profile):
+def test_formal_names_that_differ_only_by_a_suffix_join_whatever_their_clients(tmp_path, profile):
     formal = [(name, "formal_name", value, f"{name} 사업명: {value}") for name, value in
               (("누리 하천", "누리 하천 예측 과제"), ("가온 하천", "누리 하천 예측 용역"))]
     assert rows(tmp_path, profile, ordered("누리 하천", "미래기술진흥원"), ordered("가온 하천", "가온시청"), *formal) == [
-        ["가온 하천"], ["누리 하천"]]
-
-
-def test_a_name_whose_sources_state_two_clients_joins_neither_name_stating_one_of_them(tmp_path, profile):
-    assert rows(tmp_path, profile, ordered("하천 예측 과제", "미래기술진흥원"), ordered("하천 예측 용역", "가온시청"),
-                ordered("하천 예측 사업", "미래기술진흥원"), ordered("하천 예측 사업", "가온시청")) == [
-        ["하천 예측 과제"], ["하천 예측 사업"], ["하천 예측 용역"]]
-
-
-def stated(project, attribute, value):
-    return claims.filing(claims.Claim("s1", "c1", project, attribute, value, value))
-
-
-@pytest.mark.parametrize(("names", "found", "expected"), (
-    (("하천 예측 과제", "하천 예측 용역", "하천 예측 사업"),
-     (stated("하천 예측 과제", "client", "가온청"), stated("하천 예측 용역", "client", "누리청"),
-      stated("하천 예측 사업", "client", "가온청"), stated("하천 예측 사업", "client", "누리청")),
-     [["하천 예측 과제"], ["하천 예측 사업"], ["하천 예측 용역"]]),
-    (("하천 예측", "하천 예측 과제", "누리 실증 사업"),
-     (stated("하천 예측 과제", "client", "가온청"), stated("누리 실증 사업", "client", "누리청"),
-      stated("하천 예측", "formal_name", "누리 실증 용역")),
-     [["누리 실증 사업"], ["하천 예측"], ["하천 예측 과제"]]),
-    (("하천 예측", "하천 예측 과제", "누리 실증", "누리 실증 사업"),
-     (stated("하천 예측 과제", "client", "가온청"), stated("누리 실증 사업", "client", "누리청"),
-      stated("하천 예측", "formal_name", "가온 하천 사업"), stated("누리 실증", "formal_name", "가온 하천 과제")),
-     [["누리 실증", "하천 예측"], ["누리 실증 사업"], ["하천 예측 과제"]])),
-    ids=("a group stating both clients", "a clientless name alike to two clients", "two clientless names alike to two clients"))
-def test_alike_names_join_only_groups_of_one_client_set_in_any_order(names, found, expected):
-    for order in itertools.permutations(names):
-        for claim_order in itertools.permutations(found):
-            assert claims.groups(list(order), list(claim_order), {"s1": list(order)}, [], names) == expected, (order, claim_order)
+        ["가온 하천", "누리 하천"]]
 
 
 def test_a_middle_dot_between_two_digits_keeps_names_apart_and_a_bullet_is_a_middle_dot(tmp_path, profile):
@@ -1574,7 +1542,11 @@ def test_a_participant_named_as_the_project_before_a_suffix_other_than_사업_or
 
 
 @pytest.mark.parametrize("name", ("Nuri PoC 2026", "Horizon 2020", "Smart City 2030", "Gaon Heatmap v2.0.1", "CES 2026 Gaon Pavilion",
-                                  "Vision 2030 사업", "ISO 27001 과제", "GAON-X100 용역", "AX 1000", "K-City 5G 100", "Sprint 123"))
+                                  "Vision 2030 사업", "ISO 27001 과제", "GAON-X100 용역", "AX 1000", "K-City 5G 100", "Sprint 123",
+                                  "N7 해상 관측 고도화 사업", "5G 특화망 실증", "B2B 정산 플랫폼 구축", "COVID-19 Response Platform",
+                                  "[2차] GAON-2 해양 관측 과제", "IP 출원 지원 사업", "2024년도 가온 실증 공고 대응 용역", "가온 실증",
+                                  "v2.0 플랫폼 고도화", "v3-1 정산 개편", "Q7.2 하천 관측", "Q7-2 해양 관측 과제", "x86-64 포팅 용역",
+                                  "R2-1 수소 충전 실증 사업", "[GAONLAB] NARAE-7 Harbor Data Platform"))
 def test_a_name_with_a_word_that_is_not_a_number_is_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == [[name]]
 
@@ -1590,6 +1562,26 @@ def test_a_numbered_name_with_a_formal_name_that_is_not_a_number_is_listed(tmp_p
                                   "특허 제10-1234567호"))
 def test_a_name_that_is_only_a_patent_reference_jira_or_registry_number_is_not_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == []
+
+
+@pytest.mark.parametrize("name", ("가온 화분 급수 장치 특허 출원", "10-2024-0123456 등록료 납부", "P24-0123KR 대리인수수료",
+                                  "OA 답변서 10-2024-0123456", "누리부 공고 제2024-0123호", "공고 제2024-0124호", "공고번호 2024-0125",
+                                  "WP3 가온 모듈 시제품 개발", "B3-2 열지도 정합 검증", "GAON-412 [FE] Fix heatmap legend overflow"))
+def test_a_name_of_patent_paperwork_an_announcement_number_a_work_package_or_a_ticket_is_not_listed(tmp_path, profile, name):
+    assert listed_names(tmp_path, profile, [name]) == []
+
+
+@pytest.mark.parametrize("name", ("누리샘", "가온", "NRX", "B-1"))
+def test_a_name_of_three_characters_or_fewer_is_listed_only_when_a_document_names_it(tmp_path, profile, name):
+    assert listed_names(tmp_path, profile, [name], record=THREAD) == []
+    (tmp_path / "document").mkdir()
+    assert listed_names(tmp_path / "document", profile, [name]) == [[name]]
+
+
+@pytest.mark.parametrize("name", ("누리샘", "B3-2 열지도 정합 검증", "누리부 공고 제2024-0123호"))
+def test_a_name_that_names_no_사업_with_a_formal_name_that_does_is_listed(tmp_path, profile, name):
+    formal = (name, "formal_name", "가온 열지도 구축 사업", f"{name} 사업명: 가온 열지도 구축 사업")
+    assert listed_names(tmp_path, profile, [name], formal, record=THREAD) == [[name]]
 
 
 def test_a_name_that_is_only_a_과제번호_joins_the_row_carrying_it(tmp_path, profile):
@@ -3244,16 +3236,13 @@ def test_a_group_of_alike_names_only_ocr_read_is_not_listed(tmp_path, profile, o
     assert scanned_listed(tmp_path, profile, [record], names=(SCANNED, alike)) == ([] if ocr else [sorted([SCANNED, alike])])
 
 
-@pytest.mark.parametrize(("scanned_client", "expected"), (
-    ("가온시청", [["하천 예측", "하천 예측 과제"]]), ("미래기술진흥원", [["하천 예측", "하천 예측 과제", "하천 예측 용역"]])),
-    ids=("another client", "the same client"))
-def test_a_clientless_name_is_joined_by_the_client_sets_of_typed_names_alone(tmp_path, profile, scanned_client, expected):
-    typed, scanned = ordered("하천 예측 과제", "미래기술진흥원"), ordered("하천 예측 용역", scanned_client)
+def test_an_alike_name_only_ocr_read_joins_the_typed_names_whatever_its_client(tmp_path, profile):
+    typed, scanned = ordered("하천 예측 과제", "미래기술진흥원"), ordered("하천 예측 용역", "가온시청")
     names = ("하천 예측", "하천 예측 과제", "하천 예측 용역")
     models, _ = chat(stating(typed, scanned), entities=tuple((name, name, "Project") for name in names))
     records = [DOCUMENT | {"text": f"하천 예측 착수. {typed[3]}"}, scanned_document(text=scanned[3], end=None)]
     root, _ = build(tmp_path, "generation", records, models, profile)
-    assert sorted(project["names"] for project in listed(root, models, profile)["projects"]) == expected
+    assert sorted(project["names"] for project in listed(root, models, profile)["projects"]) == [list(names)]
 
 
 def test_one_name_read_by_ocr_in_two_scans_is_not_listed(tmp_path, profile):
