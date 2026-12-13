@@ -4,7 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from functools import cached_property
+import gc
 import ipaddress
 import json
 import math
@@ -43,6 +43,7 @@ EXTRACTION_PROFILE = "business"
 RESPONSE_STORE = "extraction-responses.json"
 FAILURE_LOG = "graph-failures.log"
 CLAIMS = "claims.json"
+PROJECT_EVIDENCE = "project-evidence.json"
 CLAIM_STORE = "claim-responses.json"
 NO_CLAIMS = {"stage": None, "sources": {}, "failures": {}}
 # LightRAG caps a name at 256.
@@ -204,6 +205,10 @@ class ModelSettingsFailure(ValueError):
     def __init__(self, code="graph_model_settings_invalid"):
         super().__init__(code)
         self.code = code
+
+
+class ProjectEvidenceMissing(Exception):
+    """A generation built before builds wrote what its Projects lists read; `write-project-evidence` writes it."""
 
 
 class BuildProcessRestart(Exception):
@@ -636,6 +641,8 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
                 if claim is not None:
                     with context.stage("claims"):
                         counts.update(await claim(corpus, rag, models, nodes))
+                with context.stage("project_evidence"):
+                    await write_project_evidence(root, corpus, rag)
                 counts["cut_off_replies"] = models.cut_off_replies
                 counts["summary_fallbacks"] = models.summary_fallbacks
         private_textbooks.write(config_file, approved_model_fields(config))
@@ -655,6 +662,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         if not published:
             shutil.rmtree(index, ignore_errors=True)
             (root / CLAIMS).unlink(missing_ok=True)
+            (root / PROJECT_EVIDENCE).unlink(missing_ok=True)
             if profile is not None:
                 config_file.unlink(missing_ok=True)
 
@@ -691,46 +699,34 @@ def safe_results(result, corpus, *, workspace_sources=False):
     return numbered_results(result, corpus, workspace_sources=workspace_sources)[0]
 
 
-class Generation:
-    """A published generation open for reads, caching what reads derive from it; a published generation never changes."""
-
-    def __init__(self, root, corpus, rag):
-        self.root, self.corpus, self.rag = root, corpus, rag
-        self.allowed, self.project_evidence = {}, None
-
-    @cached_property
-    def claims(self):
-        return private_textbooks.read(self.root / CLAIMS, NO_CLAIMS)
-
-    async def evidence(self):
-        if self.project_evidence is None:
-            self.project_evidence = await project_claims.evidence(self.corpus, self.rag, self.claims)
-        return self.project_evidence
-
-    def approved(self, workspace_sources):
-        if workspace_sources not in self.allowed:
-            self.allowed[workspace_sources] = {source for source, row in self.corpus.records.items()
-                                               if source_is_approved(row, workspace_sources)}
-        return self.allowed[workspace_sources]
+async def write_project_evidence(root, corpus, rag):
+    held = await project_claims.evidence(corpus, rag, private_textbooks.read(root / CLAIMS, NO_CLAIMS))
+    private_textbooks.write(root / PROJECT_EVIDENCE, project_claims.stored(held))
 
 
-@asynccontextmanager
-async def opened(root, request, *, profile, generation=None):
-    """Yield the request's models, its exclusions and `generation`, or the generation at `root` opened for this request alone."""
+def requested(root, request, profile):
+    """The request's models and its exclusions."""
     exclude = request.get("exclude", [])
     if not isinstance(exclude, list) or not all(isinstance(source, str) for source in exclude):
         raise context.InvalidQuery("exclude must be a list of source IDs")
     ready_path = root / "ready.json"
     if not ready_path.is_file():
         raise ValueError("Candidate not ready")
-    models = ConfiguredModels(frozen_model(root, json.loads(ready_path.read_text()), profile))
+    return ConfiguredModels(frozen_model(root, json.loads(ready_path.read_text()), profile)), exclude
+
+
+@asynccontextmanager
+async def opened(root, request, *, profile, generation=None):
+    """Yield the request's models, its exclusions and `generation`, or the generation at `root` opened for this request alone;
+    either holds a `corpus` and a `rag`."""
+    models, exclude = requested(root, request, profile)
     with context.calling(models):
         if generation:
             yield models, exclude, generation
             return
         corpus, rag = await context.open_index(root / "index", models)
         try:
-            yield models, exclude, Generation(root, corpus, rag)
+            yield models, exclude, SimpleNamespace(corpus=corpus, rag=rag)
         finally:
             await context.close_engine(rag)
 
@@ -767,22 +763,30 @@ async def answer(root, request, *, profile=None, workspace_sources=False, genera
         return {**await context.write_answer(models, question, packed["context"], number_by_chunk_id), **found}
 
 
-async def projects(root, request, *, profile=None, workspace_sources=False, generation=None):
+def projects(root, request, *, profile=None, workspace_sources=False):
+    """Reads what the generation's build wrote for its Projects lists, never its graph, which can take minutes to open."""
     joined = request.get("joined", [])
     if not (isinstance(joined, list) and len(joined) <= MAX_JOINED and all(
             isinstance(names, list) and len(names) <= MAX_JOINED_NAMES
             and all(isinstance(name, str) and len(name) <= MAX_NAME_CHARACTERS for name in names) for names in joined)):
         raise context.InvalidQuery(f"joined must be a list of at most {MAX_JOINED} lists of at most {MAX_JOINED_NAMES} "
                                    f"Project names of at most {MAX_NAME_CHARACTERS} characters")
-    async with opened(root, request, profile=profile, generation=generation) as (models, exclude, held):
-        check_principal(held.corpus, workspace_sources)
-        approved = held.approved(workspace_sources)
-        return project_claims.projects(held.corpus, models.config, held.claims, await held.evidence(), exclude, joined,
-                                       lambda row: row["source_id"] in approved)
+    models, exclude = requested(root, request, profile)
+    gc.disable()  # Loading makes millions of objects and no cycle, which each collection would scan again.
+    try:
+        try:
+            evidence = project_claims.loaded(json.loads((root / PROJECT_EVIDENCE).read_bytes()))
+        except FileNotFoundError:
+            raise ProjectEvidenceMissing() from None
+        check_principal(evidence, workspace_sources)
+        approved = {source for source, row in evidence.records.items() if source_is_approved(row, workspace_sources)}
+        return project_claims.projects(models.config, evidence, exclude, joined, lambda row: row["source_id"] in approved)
+    finally:
+        gc.enable()
 
 
 def reads():
-    return {"search": (search, SEARCH_ROLES), "answer": (answer, ANSWER_ROLES), "projects": (projects, SEARCH_ROLES)}
+    return {"search": (search, SEARCH_ROLES), "answer": (answer, ANSWER_ROLES)}
 
 
 async def serve(root, settings_root, workspace_sources, requests, replies):
@@ -855,6 +859,20 @@ def rename_ranged_documents(root):
     return {"renamed_documents": held}
 
 
+async def write_missing_project_evidence(root):
+    """Bizmap's upgrade runs it on each published generation; it can go once every installation has run it. It opens the
+    graph with the generation's own model settings and calls no model."""
+    if (root / PROJECT_EVIDENCE).is_file():
+        return {"written": False}
+    models = ConfiguredModels(runtime_config(approved_model_fields(json.loads((root / "model-config.json").read_text()))))
+    corpus, rag = await context.open_index(root / "index", models)
+    try:
+        await write_project_evidence(root, corpus, rag)
+    finally:
+        await context.close_engine(rag)
+    return {"written": True}
+
+
 def private_root(root):
     if not root.is_absolute() or root.is_symlink():
         raise ValueError("Invalid root")
@@ -871,7 +889,7 @@ def parse_args():
     parser.add_argument("--parallelism", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--workspace-sources", action="store_true")
     parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "projects", "profile", "serve", "build-serve",
-                                            "rename-ranged-documents"))
+                                            "rename-ranged-documents", "write-project-evidence"))
     return parser.parse_args()
 
 
@@ -884,6 +902,8 @@ def main(args=None, replies=None):
         return {"profile_id": profile_id, "claim_stage": project_claims.stage(runtime_config(config))}
     if args.command == "rename-ranged-documents":
         return rename_ranged_documents(root)
+    if args.command == "write-project-evidence":
+        return asyncio.run(write_missing_project_evidence(root))
     if args.command == "serve":
         return asyncio.run(serve(root, args.model_settings_root, args.workspace_sources, sys.stdin.buffer, replies))
     if args.command == "build-serve":
@@ -892,6 +912,9 @@ def main(args=None, replies=None):
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
+    if args.command == "projects":
+        return projects(root, request, profile=configured_profile(args.model_settings_root, SEARCH_ROLES),
+                        workspace_sources=args.workspace_sources)
     if args.command in reads():
         read, roles = reads()[args.command]
         return asyncio.run(read(root, request, profile=configured_profile(args.model_settings_root, roles),
@@ -946,6 +969,8 @@ def failure(root, command, error):
         return {"error": "build_process_restart", "reason": error.reason}
     if isinstance(error, context.InvalidQuery):
         return {"error": "invalid_query"}
+    if isinstance(error, ProjectEvidenceMissing):
+        return {"error": "project_evidence_missing"}
     record_failure(root, command, failure_frames(error))
     return {"error": "slack_graph_failed", "exception": type(error).__name__}
 

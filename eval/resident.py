@@ -1,5 +1,6 @@
 """Measure the engine's long-lived processes. `reads` measures the read process on a published generation: how long it
-takes to open, its memory once open and at its peak, and how long warm search, answer and projects requests take.
+takes to open, its memory once open and at its peak, and how long warm search and answer requests take, and how long a
+`projects` command takes in a new process.
 `builds` builds the same records in batches twice, with one build-batch command per batch and with one build process, and
 reports each batch's stages and, for the build process, its memory after the batch.
 
@@ -53,21 +54,22 @@ async def write_claims(root, settings):
     corpus, rag = await context.open_index(root / "index", models)
     try:
         named = await project_claims.project_names(corpus, rag, await rag.chunk_entity_relation_graph.get_all_nodes())
+        stage, sources = project_claims.stage(models.config), {}
+        for source, names in named.items():
+            claims = []
+            for name in names[:3]:
+                chunk = next((key for key in corpus.source_chunks[source] if name in corpus.chunks[key]["text"]),
+                             corpus.source_chunks[source][0])
+                quote = next((line for line in corpus.chunks[chunk]["text"].split("\n") if name in line), "")[:200]
+                base = {"source_id": source, "chunk_id": chunk, "project": name, "quote": quote, "unit_quote": None}
+                claims += [{**base, "attribute": "client", "value": "가상기관" + name[-3:]},
+                           {**base, "attribute": "participant_org", "value": {"name": "예시기관" + name[-3:], "role": "주관"}},
+                           {**base, "attribute": "total_budget", "value": 1_000_000 * (int(name[-3:]) + 1)}]
+            sources[source] = {"stage": stage, "read": "x" * 64, "documents": [], "names": names, "status": "read", "claims": claims}
+        graph.private_textbooks.write(root / graph.CLAIMS, {"stage": stage, "sources": sources, "failures": {}})
+        await graph.write_project_evidence(root, corpus, rag)
     finally:
         await context.close_engine(rag)
-    stage, sources = project_claims.stage(models.config), {}
-    for source, names in named.items():
-        claims = []
-        for name in names[:3]:
-            chunk = next((key for key in corpus.source_chunks[source] if name in corpus.chunks[key]["text"]),
-                         corpus.source_chunks[source][0])
-            quote = next((line for line in corpus.chunks[chunk]["text"].split("\n") if name in line), "")[:200]
-            base = {"source_id": source, "chunk_id": chunk, "project": name, "quote": quote, "unit_quote": None}
-            claims += [{**base, "attribute": "client", "value": "가상기관" + name[-3:]},
-                       {**base, "attribute": "participant_org", "value": {"name": "예시기관" + name[-3:], "role": "주관"}},
-                       {**base, "attribute": "total_budget", "value": 1_000_000 * (int(name[-3:]) + 1)}]
-        sources[source] = {"stage": stage, "read": "x" * 64, "documents": [], "names": names, "status": "read", "claims": claims}
-    graph.private_textbooks.write(root / graph.CLAIMS, {"stage": stage, "sources": sources, "failures": {}})
 
 
 def build(out, records, parallelism, port):
@@ -99,6 +101,16 @@ def summary(seconds):
     return {"median": round(statistics.median(seconds), 3), "max": round(seconds[-1], 3), "n": len(seconds)}
 
 
+def projects(root, settings):
+    """Seconds a `projects` command takes in a new process, as Bizmap runs it."""
+    started = time.perf_counter()
+    process = subprocess.run([sys.executable, str(ENGINE), "--root", str(root), "--model-settings-root", str(settings), "projects"],
+                             input="{}", capture_output=True, text=True)
+    if process.returncode or "error" in json.loads(process.stdout):
+        raise SystemExit(f"projects failed: {process.stdout[:500]}")
+    return time.perf_counter() - started
+
+
 def reads(root, settings, repeat):
     ready = json.loads((root / "ready.json").read_text())
     started = time.perf_counter()
@@ -109,12 +121,10 @@ def reads(root, settings, repeat):
             raise SystemExit("The read process did not open the generation")
         opened, held = time.perf_counter() - started, memory(process.pid)
         query = f"{stage_timing.name(1, 7919)} 일정과 범위 검토"
-        first = timed(process, {"command": "projects"})
         result = {"records": ready["source_count"], "chunks": ready["chunk_count"], "nodes": ready["node_count"],
                   "relations": ready["relation_count"], "open_seconds": round(opened, 1), "rss_mib": held["VmRSS"],
-                  "peak_mib": held["VmHWM"], "first_projects_seconds": round(first, 3)}
-        for name, request in (("projects", {"command": "projects"}), ("search", {"command": "search", "query": query}),
-                              ("answer", {"command": "answer", "query": query})):
+                  "peak_mib": held["VmHWM"], "projects_seconds": summary([projects(root, settings) for _ in range(repeat)])}
+        for name, request in (("search", {"command": "search", "query": query}), ("answer", {"command": "answer", "query": query})):
             result[name + "_seconds"] = summary([timed(process, request) for _ in range(repeat)])
         result["rss_mib_after_reads"] = memory(process.pid)["VmRSS"]
         return result
