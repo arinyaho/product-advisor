@@ -870,7 +870,6 @@ CHECKS = {
 
 
 async def entity_chunks(corpus, rag, nodes):
-    """The chunks each Project entity was extracted from."""
     # A node keeps at most max_source_ids_per_entity chunk IDs; entity_chunks tracks all of them.
     held = {node["id"]: node for node in nodes if node.get("entity_type") == PROJECT}
     tracked = await rag.entity_chunks.get_by_ids(list(held))

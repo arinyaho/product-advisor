@@ -175,7 +175,6 @@ def named_source(source, people, requires_person_id):
 
 
 def ocr_spans(source):
-    """The [start, end) ranges of a record's text that OCR read, from its optional `ocr_spans`."""
     spans, position = source.get("ocr_spans", []), 0
     if not isinstance(spans, list):
         raise ValueError("OCR spans are ordered, separate ranges of the record's text")
@@ -188,7 +187,6 @@ def ocr_spans(source):
 
 
 def read_only_by_ocr(text, start, end, spans):
-    """Whether every character of text[start:end] that is not whitespace lies inside one of `spans`."""
     for low, high in spans:
         if high <= start:
             continue
@@ -229,7 +227,7 @@ class Corpus:
         self.document_ids, self.native_chunks = {}, {}
         self.native_document_chunks = {}
         self.source_chunks = {}
-        self.ocr_chunks = set()  # The chunks whose every word OCR read.
+        self.ocr_chunks = set()
         self.chunk_people = {}
         for source in rows:
             for key in ("source_id", "source_type", "url", "title", "text"):
