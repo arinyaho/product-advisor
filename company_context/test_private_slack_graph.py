@@ -1211,6 +1211,67 @@ def test_a_batch_whose_model_refuses_or_garbles_its_answer_fails_as_that_answer(
     assert (reply["error"], len(sent)) == (code, 1)
 
 
+def build_refusing_the_vendor_summary(root, profile, answer):
+    """Build the two marker records with the summary of the Shared Vendor entity answered by `answer` and every other call
+    answered as usual; return the batch reply and the summary prompts that reached the model."""
+    summaries = []
+
+    async def post(url, json, headers):
+        request = httpx.Request("POST", url)
+        if url.endswith("/embeddings"):
+            return httpx.Response(200, request=request, json={"data": [
+                {"index": index, "embedding": [1.] * SETTINGS["dimensions"]} for index in range(len(json["input"]))]})
+        prompt = json["messages"][-1]["content"]
+        if '{"Description"' in prompt:
+            summaries.append(prompt)
+            if "Entity Name: Shared Vendor" in prompt:
+                if isinstance(answer, type):
+                    raise answer("synthetic", request=request)
+                if isinstance(answer, int):
+                    return httpx.Response(answer, request=request, json={"error": {}})
+                return httpx.Response(200, request=request, json=answer)
+        return httpx.Response(200, request=request, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": await MarkerModels().extract(prompt)}}]})
+
+    return build_two_records(root, profile, post), summaries
+
+
+@pytest.mark.parametrize("answer", (
+    {"choices": [{"finish_reason": "stop", "message": {"content": None, "refusal": "Withheld"}}]},
+    {"choices": [{"finish_reason": "content_filter", "message": {"content": "Withheld"}}]},
+    {"choices": [{"finish_reason": "stop", "message": {"content": ""}}]},
+))
+def test_a_batch_whose_model_refuses_a_description_summary_publishes_the_descriptions_unsummarized(
+        tmp_path, monkeypatch, profile, answer):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    monkeypatch.setattr(graph.context, "CHAT_BACKOFF", (0,))
+    root = tmp_path / "generation"
+    reply, summaries = build_refusing_the_vendor_summary(root, profile, answer)
+    assert "error" not in reply, {key: value for key, value in reply.items() if key != "stages"}
+    assert reply["summary_fallbacks"] == 1 and (root / "ready.json").exists()
+    stored = networkx.read_graphml(next((root / "index").rglob("*.graphml")))
+    notes = {f"Vendor note {marker}" + " detail" * 700 for marker in ("FIRSTMARK", "SECONDMARK")}
+    # The two notes together exceed LightRAG's 1200-token bound on a description it keeps unsummarized, so one stays.
+    assert stored.nodes["Shared Vendor"]["description"] in notes
+    # The relation's summary is the next call and the model still answers it.
+    assert {data["description"] for _, _, data in stored.edges(data=True) if "Pilot Program" in data["description"]
+            or "Summary of" in data["description"]} == {"Summary of FIRSTMARK SECONDMARK"}
+    assert len([prompt for prompt in summaries if "Entity Name: Shared Vendor" in prompt]) == (
+        2 if answer["choices"][0]["message"]["content"] == "" else 1)
+    assert "Withheld" not in json.dumps(reply) and "Withheld" not in stored_text(root)
+
+
+@pytest.mark.parametrize("answer, code", ((503, "local_model_http_error"), (429, "local_model_rate_limit"),
+                                          (httpx.ReadTimeout, "local_model_timeout"),
+                                          (httpx.ConnectError, "local_model_unreachable")))
+def test_a_batch_whose_description_summary_call_fails_without_a_refusal_still_fails(tmp_path, monkeypatch, profile, answer,
+                                                                                     code):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    monkeypatch.setattr(graph.context, "CHAT_BACKOFF", (0,))
+    reply, _ = build_refusing_the_vendor_summary(tmp_path / "generation", profile, answer)
+    assert reply["error"] == code and not (tmp_path / "generation" / "ready.json").exists()
+
+
 @pytest.mark.parametrize("endpoint, role, status", (("/chat/completions", "chat", 503), ("/embeddings", "embedding", 504)))
 def test_a_batch_whose_slow_5xx_persists_fails_with_its_last_answer(tmp_path, monkeypatch, profile, endpoint, role, status):
     original_wait_for = asyncio.wait_for
