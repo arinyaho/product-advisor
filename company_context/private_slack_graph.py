@@ -44,6 +44,8 @@ RESPONSE_STORE = "extraction-responses.json"
 FAILURE_LOG = "graph-failures.log"
 CLAIMS = "claims.json"
 PROJECT_EVIDENCE = "project-evidence.json"
+# Source IDs an earlier generation of this lineage published and this one withdrew until their own batch.
+WITHDRAWN = "withdrawn.json"
 CLAIM_STORE = "claim-responses.json"
 NO_CLAIMS = {"stage": None, "sources": {}, "failures": {}}
 # LightRAG caps a name at 256.
@@ -503,8 +505,8 @@ def batch_length(pending):
     return min(len(pending), BATCH_SIZE)
 
 
-def plan_batch(records, old_records, people, old_people):
-    unchanged, withdrawn, new, kept = [], [], [], []
+def plan_batch(records, old_records, withdrawn, people, old_people):
+    unchanged, out, new, kept = [], [], [], []
     for row in records:
         old = old_records.get(row["source_id"])
         if old and same_apart_from_timestamps(without_ocr_spans(context.named_source(old, old_people, True)),
@@ -512,20 +514,21 @@ def plan_batch(records, old_records, people, old_people):
             ranges = {key: row[key] for key in ("ocr_spans",) if key in row}
             # Chunk ids hash the raw text, so a record whose new text only renders the same keeps its published text and ranges.
             unchanged.append(without_ocr_spans(old) | ranges if old["text"] == row["text"] else old)
-        elif not old:
-            new.append(row)
-        elif same_text_and_link(old, row) and same_names(old, people, old_people):
+        elif old and same_text_and_link(old, row) and same_names(old, people, old_people):
             kept.append(row)
+        elif old or row["source_id"] in withdrawn:
+            out.append(row)
         else:
-            withdrawn.append(row)
-    # A withdrawn record is out of the graph until its batch, so it leads; a kept one stays searchable, so it waits behind new ones.
-    pending = [*interleave_sources_newest_first(withdrawn), *interleave_sources_newest_first(new),
-               *interleave_sources_newest_first(kept)]
+            new.append(row)
+    # Withdrawn and new records take turns, so neither waits for the other; a kept record stays searchable, so it comes last.
+    turns = zip_longest(interleave_sources_newest_first(out), interleave_sources_newest_first(new))
+    pending = [row for turn in turns for row in turn if row is not None] + interleave_sources_newest_first(kept)
     size = batch_length(pending)
     batch, later = pending[:size], pending[size:]
-    staying = {row["source_id"] for row in kept}
+    staying, leaving = {row["source_id"] for row in kept}, {row["source_id"] for row in out}
     retained = [old_records[row["source_id"]] for row in later if row["source_id"] in staying]
-    return unchanged, batch, retained, len(later), sum(row["source_id"] in old_records for row in later)
+    still_out = [row["source_id"] for row in later if row["source_id"] in leaving]
+    return unchanged, batch, retained, len(later), len(retained) + len(still_out), still_out
 
 
 async def build_batch(root, request, *, profile=None, parallelism=1, workspace_sources=False, kept=None):
@@ -545,8 +548,13 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             stream.close()
     source = snapshot(request, workspace_sources=workspace_sources)
     previous = prior = None
+    withdrawn = []
     if "previous" in request:
         previous, prior = previous_index(root, request["previous"], source["principal"])
+        earlier = previous.parent / WITHDRAWN
+        withdrawn = json.loads(earlier.read_text()) if earlier.is_file() and not earlier.is_symlink() else []
+        if not isinstance(withdrawn, list) or not all(isinstance(value, str) for value in withdrawn):
+            raise ValueError("Previous Slack graph is incomplete")
         previous_profile = json.loads((previous.parent / "ready.json").read_text()).get("profile_id")
         if previous_profile is None:
             raise ModelSettingsFailure("graph_generation_model_invalid")
@@ -562,9 +570,11 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         if kept and kept.rag and not reuse:
             raise BuildProcessRestart("previous_not_reusable")
         old_records = {row["source_id"]: row for row in prior["records"]} if reuse else {}
-        unchanged, batch, retained, remaining, redo = plan_batch(source["records"], old_records, context.directory(source["people"]),
-                                                                 context.directory(prior.get("people", {}) if reuse else {}))
+        unchanged, batch, retained, remaining, redo, still_out = plan_batch(
+            source["records"], old_records, set(withdrawn) if reuse else set(), context.directory(source["people"]),
+            context.directory(prior.get("people", {}) if reuse else {}))
         plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining, redo=redo)
+        private_textbooks.write(root / WITHDRAWN, still_out)
         progress.write_text(json.dumps({
             "processed_count": len(unchanged), "batch_total": len(unchanged) + len(batch),
             "retained_count": len(retained), "total_count": len(source["records"])}))
