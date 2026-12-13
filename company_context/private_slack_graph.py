@@ -504,6 +504,7 @@ def plan_batch(records, old_records, people, old_people):
         if old and same_apart_from_timestamps(without_ocr_spans(context.named_source(old, old_people, True)),
                                               without_ocr_spans(context.named_source(row, people, True))):
             ranges = {key: row[key] for key in ("ocr_spans",) if key in row}
+            # Chunk ids hash the raw text, so a record whose new text only renders the same keeps its published text and ranges.
             unchanged.append(without_ocr_spans(old) | ranges if old["text"] == row["text"] else old)
         else:
             pending.append(row)
