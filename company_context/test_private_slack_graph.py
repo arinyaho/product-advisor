@@ -2793,3 +2793,52 @@ def test_a_refused_summary_whose_first_description_passes_the_bound_stores_it_cu
               "summary_length_recommended": 600, "addon_params": {}, "role_llm_funcs": {"extract": refuse}, "llm_model_name": "m"}
     text, _ = asyncio.run(lightrag_operate._handle_entity_relation_summary("Entity", "E", ["word " * 5000, "small"], "<SEP>", config))
     assert 0 < len(tokenizer.encode(text)) <= 1200
+
+
+def chat_replies(replies):
+    async def post(url, json, headers):
+        return httpx.Response(200, request=httpx.Request("POST", url), json=replies.pop(0))
+    client = AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    return client
+
+
+async def summarized(models, prompt):
+    token = graph.context.SUMMARY_CALL.set(True)
+    try:
+        return await models.extract(prompt)
+    finally:
+        graph.context.SUMMARY_CALL.reset(token)
+
+
+def test_a_client_restored_from_a_ledger_holding_a_refused_summary_keeps_taking_calls(tmp_path, monkeypatch):
+    monkeypatch.setattr(graph.context, "CHAT_BACKOFF", (0,))
+    ledger, refused = tmp_path / "receipts.jsonl", {"choices": [{"finish_reason": "content_filter", "message": {"content": "Withheld"}}]}
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=chat_replies(
+            [refused, {"choices": [{"finish_reason": "stop", "message": {"content": "fine"}}]}])):
+        models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True, receipts=ledger)
+        with pytest.raises(graph.context.ReplyRefused):
+            asyncio.run(summarized(models, "summarize"))
+        restored = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True, receipts=ledger)
+        assert not restored.failed
+        assert asyncio.run(restored.extract("next")) == "fine"
+    assert "Withheld" not in ledger.read_text()
+
+
+def test_a_batch_reports_the_endpoint_failure_that_follows_a_refused_summary(monkeypatch):
+    monkeypatch.setattr(graph.context, "CHAT_BACKOFF", (0,))
+    refused = {"choices": [{"finish_reason": "content_filter", "message": {"content": "Withheld"}}]}
+
+    async def post(url, json, headers):
+        if not replies:
+            return httpx.Response(503, request=httpx.Request("POST", url), json={})
+        return httpx.Response(200, request=httpx.Request("POST", url), json=replies.pop(0))
+    replies, client = [refused], AsyncMock()
+    client.__aenter__.return_value = SimpleNamespace(post=post)
+    with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
+        models = graph.ConfiguredModels(graph.private_textbooks.OPENROUTER_DEFAULT, ingestion=True)
+        with pytest.raises(graph.context.ReplyRefused):
+            asyncio.run(summarized(models, "summarize"))
+        with pytest.raises(RuntimeError):
+            asyncio.run(models.extract("next"))
+    assert (models.summary_fallbacks, models.failure_code) == (1, "local_model_http_error")
