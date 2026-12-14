@@ -67,7 +67,6 @@ UNITED = rf"{NUMERAL}(?:[십백천][만억조]?|[만억조])"
 # as 15억 3천만원 or 3천 5백원, or ending in 만, 억 or 조 with no number after it, as 15억 or 5천만.
 AMOUNT = re.compile(rf"(?<![0-9.,])(?:{UNITED}\s*)*{NUMERAL}(?:[십백천]?[만억조]?원|[십백천]?[만억조](?!\s*[0-9]))")
 PART = re.compile(rf"({NUMERAL})([십백천]?)([만억조]?)")
-# A number written without a unit, which takes the scale of the unit its quote or window states.
 UNITLESS = re.compile(rf"(?<![0-9.,]){NUMERAL}(?![0-9]|[.,][0-9]|[십백천만억조])")
 # A unit written apart from a number, as in (단위: 천원), 총사업비(천원) or 1,500,000 (천원), which numbers without a unit take.
 UNIT = re.compile(rf"(?<![0-9가-힣])([십백천]?)([만억조]?)\s*원{WORD_END}")
@@ -110,11 +109,6 @@ LOOSE_DOT = re.compile("(?<![0-9])\u00b7|\u00b7(?![0-9])")  # A dot between two 
 # 출원번호 10-2024-0123456.
 IDENTIFIER = re.compile(r"제?([0-9a-z_./#:-]+)호?")
 NUMBER_WORDS = re.compile("(?:특허|출원|등록|과제|고유|관리|번호|료)+:?")
-# Other names of no 사업, each matched only where nothing else a 사업 is called could match: a name, as `spelling` writes it,
-# that ends in patent paperwork (an application, a registration fee, a patent firm's fee, an office action reply) or is an
-# announcement number alone; a name that is one code alone, a work package's (B3-2) or a ticket's key (GAON-412); a name
-# whose first word codes a work package (WP3) and that does not end, before a bracketed tail, in one of SUFFIXES; and, in a
-# group no document the caller may read names, a name of SHORT_NAME characters or fewer, a nickname or a vendor's name.
 PAPERWORK = re.compile(r"(?:출원|등록료납부|대리인수수료|oa답변서)건?$|^공고(?:번호)?:?제?[0-9][0-9-]*호?$")
 ONE_CODE, WORK_PACKAGE = re.compile(r"[a-z][a-z0-9]+-[0-9]+(?:-[0-9]+)*"), re.compile(r"wp-?[0-9]+(?:-[0-9]+)*")
 TAIL = re.compile(r"(?:\([^()]*\)|\[[^\[\]]*\])+$")
@@ -629,8 +623,6 @@ def units(text):
 
 
 def unitless_scale(quote, unit_quote, before, texts):
-    """The scale of a number the quote writes without a unit: the unit the quote writes apart from a number, else the unit
-    stated nearest before the quote, which a `unit_quote` must state, else 1 when the window states no unit but 원."""
     quoted, copied = units(quote), units(unit_quote or "")
     if unit_quote is not None and len(copied) != 1 or len(quoted | copied) > 1:
         raise Unstated
@@ -643,7 +635,6 @@ def unitless_scale(quote, unit_quote, before, texts):
 
 
 def nearest_unit(before):
-    """The last unit stated in the first of `before`, the texts before a quote nearest first, that states one."""
     for text in before:
         if found := UNIT.findall(attached(text)):
             small, big = found[-1]
@@ -727,12 +718,10 @@ def blank(value):
 
 
 def null_if_blank(check):
-    """A blank value is null; any other value its quote does not state drops the claim."""
     return lambda value, quote: None if blank(value) else check(value, quote)
 
 
 def null_if_unstated(check):
-    """A blank value, or one its quote does not state, is null, and the claim is kept."""
     def checked(value, quote):
         with suppress(Unstated):
             return null_if_blank(check)(value, quote)
@@ -1039,7 +1028,6 @@ def whole(value):
 
 
 class One(NamedTuple):
-    """An attribute a 사업 shows one value of, under `field`."""
     field: str
 
 
@@ -1098,13 +1086,11 @@ def filled_by_period(row, others):
 
 
 def agrees(row, claim):
-    """Every field but `org` that both state holds one value."""
     return all(same(row.value[field]) == same(stated) for field, stated in claim.value.items()
                if field != "org" and stated is not None and row.value[field] is not None)
 
 
 def filled(row, claim):
-    """`row` with its null fields taken from `claim`, quoting both when any was."""
     value = {field: claim.value[field] if stated is None else stated for field, stated in row.value.items()}
     return row if value == row.value else revalued(row, value, quote=f"{row.quote}\n{claim.quote}")
 
@@ -1205,8 +1191,6 @@ def loaded(value) -> Evidence | None:
 
 
 def source_documents(records, filed):
-    """Each `docs`, `upload` or `notion` source's kind and date, as one `document` claim: its first claim that names a kind,
-    dated by itself or else by the first dated one, quoting both."""
     documents = {}
     for source, claims in filed.items():
         if records[source]["source_type"] in DOCUMENT_TYPES and (
