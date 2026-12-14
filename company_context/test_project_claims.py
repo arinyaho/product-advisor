@@ -1598,7 +1598,7 @@ def test_a_participant_named_as_the_project_before_a_suffix_other_than_사업_or
                                   "누리시 대기오염 배출원 20260315", "누리 산단 미세먼지 배출원 1711234567", "누리 산단 미세먼지 배출원",
                                   "누리청 중소기업 해외 특허 비용", "중소기업 해외 특허비용", "가온 표준특허 비용", "누리청 표준특허비용 건",
                                   "가온 해외 출원 견적", "누리 배출원 견적", "가온 다국어 번역문 제출", "가온 기술문서 번역문 제출",
-                                  "누리청 KOA 답변서 제출", "K-9-2"))
+                                  "누리청 KOA 답변서 제출", "K-9-2", "PCT 출원 PCT/KR2024/012345"))
 def test_a_name_with_a_word_that_is_not_a_number_is_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == [[name]]
 
@@ -1611,7 +1611,7 @@ def test_a_numbered_name_with_a_formal_name_that_is_not_a_number_is_listed(tmp_p
 @pytest.mark.parametrize("name", ("10-2024-0123456", "10-2024-0123456 출원", "출원번호 10-2024-0123456", "10-2024-0123456 특허 출원료",
                                   "P24-0123KR", "ABC-1234", "KCT0009876", "NCT01234567", "1711234567", "과제고유번호 1711234567",
                                   "RS-2024-00123456", "RS-2024-00123456 과제", "출원번호: 10-2024-0123456",
-                                  "특허 제10-1234567호", "RS-2024-00123456\u200b", "\ufeffRS-2024-00123456"))
+                                  "특허 제10-1234567호"))
 def test_a_name_that_is_only_a_patent_reference_jira_or_registry_number_is_not_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == []
 

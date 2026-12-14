@@ -271,7 +271,6 @@ def numbered_only(name):
 
 def names_no_project(name, documented):
     """`documented` tells whether a document names the group, whose short name is then a 사업's own."""
-    name = "".join(character for character in name if unicodedata.category(character) != "Cf")  # As U+200B or U+FEFF.
     words = re.sub(DASH, "-", unicodedata.normalize("NFKC", name)).casefold().split()
     spaced = " ".join(re.sub(DASH, "-", MARKS.sub("", unicodedata.normalize("NFKC", name))).casefold().split())
     return (numbered_only(name) or not documented and len(spelling(name)) <= SHORT_NAME
