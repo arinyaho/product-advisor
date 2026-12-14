@@ -13,7 +13,7 @@ import subprocess
 import sys
 import zlib
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from lightrag.kg.shared_storage import finalize_share_data
@@ -264,7 +264,8 @@ def fake_building(effect=None, corpus=None, rag=None):
         building.calls.append(SimpleNamespace(args=args, kwargs=kwargs))
         if effect:
             await effect(*args, **kwargs)
-        yield None, corpus, rag
+        with patch.object(graph, "write_project_evidence", AsyncMock()):
+            yield None, corpus, rag
     building.calls = []
     return building
 
@@ -816,7 +817,8 @@ def test_a_classified_failure_answers_only_its_code(tmp_path, monkeypatch, capsy
 def test_cli_help_advertises_the_commands_to_callers():
     process = subprocess.run([sys.executable, "-B", graph.__file__, "--help"],
                              check=True, capture_output=True, text=True)
-    assert "{build,build-batch,search,answer,projects,profile,serve,build-serve,rename-ranged-documents}" in process.stdout
+    assert ("{build,build-batch,search,answer,projects,profile,serve,build-serve,rename-ranged-documents,write-project-evidence}"
+            in process.stdout)
     assert "--model-settings-root" in process.stdout
     assert "--workspace-sources" in process.stdout
 
@@ -2508,10 +2510,10 @@ def test_a_read_runs_while_the_openrouter_chat_key_it_never_sends_is_blank(tmp_p
     graph.private_textbooks.write(settings_root / "settings.json", settings)
     arguments = SimpleNamespace(root=str(generation), model_settings_root=str(settings_root), command=command,
                                 parallelism=1, workspace_sources=False)
-    with patch.object(graph, command, AsyncMock(return_value={"graph": [], "results": []})) as read, \
-            patch.object(graph.sys, "stdin", StringIO('{"query": "Synthetic question"}')):
+    read = (AsyncMock if command == "search" else Mock)(return_value={"graph": [], "results": []})
+    with patch.object(graph, command, read), patch.object(graph.sys, "stdin", StringIO('{"query": "Synthetic question"}')):
         assert graph.main(arguments) == {"graph": [], "results": []}
-    profile_id, config = read.await_args.kwargs["profile"]
+    profile_id, config = read.call_args.kwargs["profile"]
     assert profile_id == graph.profile_id(graph.approved_model_fields(settings))
     assert config["embedding_key"] == "k" and "chat_key" not in config
 
