@@ -122,7 +122,8 @@ MONTH = re.compile(r"^(?:1[0-2]|0?[1-9]) ?월(?![가-힣])")
 ONE_CODE, WORK_PACKAGE = re.compile(r"[a-z][a-z0-9]+-[0-9]+(?:-[0-9]+)*"), re.compile(r"wp-?[0-9]+(?:-[0-9]+)*")
 CODE_WORD, LABEL = re.compile(r"[a-z][a-z0-9]*-[0-9]+(?:-[0-9]+)*"), re.compile(r"^(?:(?:연구개발)?과제(?:고유)? ?번호|협약 ?번호|사업 ?번호|계약 ?번호|(?:project )?no\.?(?![a-z]))\s*:?\s*")
 BRACKETED = re.compile(r"^[(\[]\s*(.*?)\s*[)\]]$")
-TAIL = re.compile(r"(?:\([^()]*\)|\[[^\[\]]*\])+$")
+# The bracketed groups that end a name, matched on the name reversed, since a pattern anchored at the end is tried from every start.
+TAIL = re.compile(r"(?:\)[^()]*\(|\][^\[\]]*\[)*")
 SHORT_NAME = 3
 # A generic name names no one 사업, so it is not listed and joins nothing: a name empty once compared, a bare generic word,
 # or a word a document uses for a 사업 it has already named (본 사업, 해당 과제, 이번 용역), which every document uses for its own.
@@ -282,7 +283,11 @@ def shaped_no_project(name):
             or (quote or cost) and PATENT_NUMBER.search(spaced) is not None or cost and MONTH.search(spaced) is not None
             or len(words) == 1 and ONE_CODE.fullmatch(words[0]) is not None
             or bool(words) and WORK_PACKAGE.fullmatch(words[0]) is not None
-            and not TAIL.sub("", spelling(name)).endswith(SUFFIXES))
+            and not without_tail(spelling(name)).endswith(SUFFIXES))
+
+
+def without_tail(name):
+    return name[:len(name) - TAIL.match(name[::-1]).end()]
 
 
 def short(name, documented):

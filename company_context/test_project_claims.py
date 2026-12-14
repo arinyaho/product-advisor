@@ -1659,6 +1659,12 @@ def test_a_long_name_is_judged_in_linear_time():
         assert time.perf_counter() - started < 1
 
 
+
+def test_a_long_work_package_name_with_bracketed_tails_is_judged_in_linear_time():
+    started = time.perf_counter()
+    claims.names_no_project("WP3 " + "()" * 50_000 + "x", True)
+    assert time.perf_counter() - started < 1
+
 def test_a_row_names_its_formal_name_first_then_names_and_numbers_or_codes_last(tmp_path, profile):
     (tmp_path / "numbered").mkdir(), (tmp_path / "coded").mkdir()
     numbered = ("RS-2024-00123456", "하천 수위 예측 RS-2024-00123456", "가온 하천 수위 예측 과제")
