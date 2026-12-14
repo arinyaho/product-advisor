@@ -6,12 +6,13 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 import fcntl
 import inspect
+from itertools import combinations
 import json
 import os
 from pathlib import Path
 import re
 import sys
-from typing import Literal, NamedTuple, TypedDict
+from typing import Callable, Literal, NamedTuple, TypedDict
 import unicodedata
 
 from lightrag.utils import TruncatedResponse
@@ -66,10 +67,10 @@ UNITED = rf"{NUMERAL}(?:[십백천][만억조]?|[만억조])"
 # as 15억 3천만원 or 3천 5백원, or ending in 만, 억 or 조 with no number after it, as 15억 or 5천만.
 AMOUNT = re.compile(rf"(?<![0-9.,])(?:{UNITED}\s*)*{NUMERAL}(?:[십백천]?[만억조]?원|[십백천]?[만억조](?!\s*[0-9]))")
 PART = re.compile(rf"({NUMERAL})([십백천]?)([만억조]?)")
-BARE = re.compile(rf"(?<![0-9.,]){NUMERAL}(?![0-9]|[.,][0-9]|[십백천만억조])")
+UNITLESS = re.compile(rf"(?<![0-9.,]){NUMERAL}(?![0-9]|[.,][0-9]|[십백천만억조])")
 # A unit written apart from a number, as in (단위: 천원), 총사업비(천원) or 1,500,000 (천원), which numbers without a unit take.
 UNIT = re.compile(rf"(?<![0-9가-힣])([십백천]?)([만억조]?)\s*원{WORD_END}")
-CURRENCY = re.compile(rf"[$€¥]|(?<![A-Za-z])(?:USD|EUR)(?![A-Za-z])|(?<![가-힣])(?:달러|엔|위안){WORD_END}")
+FOREIGN_CURRENCY = re.compile(rf"[$€¥]|(?<![A-Za-z])(?:USD|EUR)(?![A-Za-z])|(?<![가-힣])(?:달러|엔|위안){WORD_END}")
 YEAR = re.compile(r"(?<![0-9])20[0-9]{2}(?![0-9])")
 SCALES = {"": 1, "십": 10, "백": 100, "천": 1_000, "만": 10_000, "억": 100_000_000, "조": 10**12}
 AMOUNTS = ("total_budget", "org_budget", "annual_budget")
@@ -101,13 +102,17 @@ FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 # these attributes so a caller can tell which values keep a row listed. Sources write one 사업 with or without the trailing
 # SUFFIXES, as 가온 실증 용역 계약의 건, and with any middle dot or none. A participant is the 사업 itself only when its name
 # equals the 사업's less OWN_SUFFIXES, so 가온소프트 계약 keeps 가온소프트 as its participant.
-EVIDENCE, SUFFIXES, OWN_SUFFIXES = ("client", "participant_org", *AMOUNTS), ("의건", "계약", "용역", "사업", "과제"), ("사업", "과제")
+EVIDENCE, SUFFIXES, OWN_SUFFIXES = ("client", "participant_org", *AMOUNTS), ("의건", "계약건", "계약", "용역", "사업", "과제"), ("사업", "과제")
 MIDDLE_DOTS = re.compile("[\u00b7\u119e\u2022\u2027\u2219\u22c5\u30fb]")  # NFKC has already folded ㆍ to ᆞ and ･ to ・.
 LOOSE_DOT = re.compile("(?<![0-9])\u00b7|\u00b7(?![0-9])")  # A dot between two digits separates, as in 1·2공구.
 # A name whose words are only identifiers (a patent, Jira, trial registry or 과제 number) and NUMBER_WORDS names no 사업, as
 # 출원번호 10-2024-0123456.
 IDENTIFIER = re.compile(r"제?([0-9a-z_./#:-]+)호?")
 NUMBER_WORDS = re.compile("(?:특허|출원|등록|과제|고유|관리|번호|료)+:?")
+PAPERWORK = re.compile(r"(?:출원|등록료납부|대리인수수료|oa답변서)건?$|^공고(?:번호)?:?제?[0-9][0-9-]*호?$")
+ONE_CODE, WORK_PACKAGE = re.compile(r"[a-z][a-z0-9]+-[0-9]+(?:-[0-9]+)*"), re.compile(r"wp-?[0-9]+(?:-[0-9]+)*")
+TAIL = re.compile(r"(?:\([^()]*\)|\[[^\[\]]*\])+$")
+SHORT_NAME = 3
 # A generic name names no one 사업, so it is not listed and joins nothing: a name empty once compared, a bare generic word,
 # or a word a document uses for a 사업 it has already named (본 사업, 해당 과제, 이번 용역), which every document uses for its own.
 REFERRING = ("본", "당", "동", "해당", "상기", "이", "그", "이번", "금번")
@@ -256,6 +261,15 @@ def identifier(word):
 def numbered_only(name):
     words = re.sub(DASH, "-", MARKS.sub("", unicodedata.normalize("NFKC", name))).casefold().split()
     return any(map(identifier, words)) and all(identifier(word) or NUMBER_WORDS.fullmatch(word) for word in words)
+
+
+def names_no_project(name, documented):
+    """`documented` tells whether a document names the group, whose short name is then a 사업's own."""
+    words = re.sub(DASH, "-", unicodedata.normalize("NFKC", name)).casefold().split()
+    return (numbered_only(name) or not documented and len(spelling(name)) <= SHORT_NAME
+            or PAPERWORK.search(spelling(name)) is not None or len(words) == 1 and ONE_CODE.fullmatch(words[0]) is not None
+            or bool(words) and WORK_PACKAGE.fullmatch(words[0]) is not None
+            and not TAIL.sub("", spelling(name)).endswith(SUFFIXES))
 
 
 def placeholder(name):
@@ -583,7 +597,7 @@ def checked(row, source, window, corpus, names) -> Claim | None:
         return None
     try:
         before = [held[:held.index(quote)], *(texts[number] for number in sorted(texts, reverse=True) if number < chunk)]
-        scale = unit(quote, unit_quote, before, texts.values()) if attribute in AMOUNTS else 1
+        scale = unitless_scale(quote, unit_quote, before, texts.values()) if attribute in AMOUNTS else 1
         value = check(value, Quote(quote, scale, written_on(corpus, source, window[chunk], quote)))
     except Unstated:
         return None
@@ -596,7 +610,7 @@ class Unstated(Exception):
 
 class Quote(NamedTuple):
     text: str
-    unit: int | None
+    scale: int | None  # What a number the quote writes without a unit is multiplied by, None when no unit can be told.
     written: date | None
 
 
@@ -608,25 +622,31 @@ def units(text):
     return {SCALES[small] * SCALES[big] for small, big in UNIT.findall(attached(text))}
 
 
-def unit(quote, unit_quote, before, texts):
-    if unit_quote is not None and len(units(unit_quote)) != 1:
+def unitless_scale(quote, unit_quote, before, texts):
+    quoted, copied = units(quote), units(unit_quote or "")
+    if unit_quote is not None and len(copied) != 1 or len(quoted | copied) > 1:
         raise Unstated
-    stated = units(quote) | units(unit_quote or "")
-    if len(stated) > 1:
-        raise Unstated
-    if units(quote):
-        return stated.pop()
-    nearest = set()
+    if quoted:
+        return quoted.pop()
+    nearest = nearest_unit(before)
+    if unit_quote is not None:
+        return copied_unit(copied, nearest)
+    return 1 if nearest == 1 or nearest is None and not any(units(text) - {1} for text in texts) else None
+
+
+def nearest_unit(before):
     for text in before:
         if found := UNIT.findall(attached(text)):
             small, big = found[-1]
-            nearest = {SCALES[small] * SCALES[big]}
-            break
-    if unit_quote is not None:
-        if stated != nearest:
-            raise Unstated
-        return stated.pop()
-    return 1 if nearest == {1} or not nearest and not any(units(text) - {1} for text in texts) else None
+            return SCALES[small] * SCALES[big]
+    return None
+
+
+def copied_unit(copied, nearest):
+    """The unit nearest before a quote governs its table, so a `unit_quote` copied from another table or from below states none."""
+    if copied != {nearest}:
+        raise Unstated
+    return nearest
 
 
 def rendered(corpus, text):
@@ -697,14 +717,14 @@ def blank(value):
     return value is None or value == ""
 
 
-def nullable(check):
+def null_if_blank(check):
     return lambda value, quote: None if blank(value) else check(value, quote)
 
 
-def optional(check):
+def null_if_unstated(check):
     def checked(value, quote):
         with suppress(Unstated):
-            return nullable(check)(value, quote)
+            return null_if_blank(check)(value, quote)
         return None
     return checked
 
@@ -731,11 +751,11 @@ def won(expression):
 
 def amount(value, quote):
     said = attached(undated(quote.text))
-    if CURRENCY.search(said):
+    if FOREIGN_CURRENCY.search(said):
         raise Unstated
     stated = {won(expression) for expression in AMOUNT.findall(said)}
-    if quote.unit is not None:
-        stated |= {Decimal(number.replace(",", "")) * quote.unit for number in BARE.findall(AMOUNT.sub(" ", said))}
+    if quote.scale is not None:
+        stated |= {Decimal(number.replace(",", "")) * quote.scale for number in UNITLESS.findall(AMOUNT.sub(" ", said))}
     if type(value) is not int or value <= 0 or value not in stated:
         raise Unstated
     return value
@@ -877,10 +897,10 @@ CHECKS = {
     "annual_budget": annual_budget,
     "deadline": lambda value, quote: fields(value, quote, date=lambda value, quote: day(value, quote, due=True), what=text),
     "participant_org": lambda value, quote: fields(value, quote, name=real_name, role=one_of(*ORGANIZATION_ROLES)),
-    "researcher": lambda value, quote: fields(value, quote, name=text, org=optional(real_name), role=one_of(*RESEARCHER_ROLES),
-                                              rate=nullable(rate)) | span(value, quote),
+    "researcher": lambda value, quote: fields(value, quote, name=text, org=null_if_unstated(real_name), role=one_of(*RESEARCHER_ROLES),
+                                              rate=null_if_blank(rate)) | span(value, quote),
     "manager": manager,
-    "document": lambda value, quote: fields(value, quote, kind=document_kind, date=optional(day)),
+    "document": lambda value, quote: fields(value, quote, kind=document_kind, date=null_if_unstated(day)),
 }
 
 
@@ -917,14 +937,11 @@ def resolved(claims, names):
     return kept
 
 
-def groups(names, claims, named, declared, typed):
-    """`declared` holds the name lists a person declared one 사업 each; a name no longer among `names` joins nothing.
-    `typed` holds the names that text OCR did not read, or a title, gives."""
+def groups(names, claims, named, declared):
+    """`declared` holds the name lists a person declared one 사업 each; a name no longer among `names` joins nothing. One
+    과제번호 or one declared list joins names outright; alike names join unless both sides state a total period and no two of
+    their periods overlap, and a side that states none joins the alike sides that do only when they are one 사업."""
     parent = {name: name for name in names}
-    clients = {name: set() for name in names}
-    for claim in claims:
-        if claim.attribute == "client" and claim.project in clients:
-            clients[claim.project].add(claim.spelled)
 
     def find(name):
         while parent[name] != name:
@@ -933,58 +950,50 @@ def groups(names, claims, named, declared, typed):
         return name
 
     def join(first, second):
-        first, second = find(first), find(second)
-        if first != second:
-            parent[first] = second
-            clients[second] |= clients.pop(first)
+        parent[find(first)] = find(second)
 
-    spelled, numbered, alike = {}, {}, {}
-    spellings, keys = {name: spelling(name) for name in names}, {name: name_key(name) for name in names}
+    keys, numbered, alike, pairs, periods = {name: name_key(name) for name in names}, {}, {}, set(), {}
     for name in names:
-        join(spelled.setdefault(spellings[name], name), name)
-        alike.setdefault(keys[name], []).append(name)
+        alike.setdefault(("name", keys[name]), set()).add(name)
         if len(numbers := grant_numbers(name)) == 1:
             join(numbered.setdefault(*numbers, name), name)
-    formal = {}
     for claim in claims:
+        if claim.attribute == "total_period":
+            periods.setdefault(claim.project, []).append((claim.value["start"], claim.value["end"]))
         if claim.attribute not in ("formal_name", "alias") or generic(claim.value):
             continue
         if len(numbers := grant_numbers(claim.value)) == 1:
             join(numbered.setdefault(*numbers, claim.project), claim.project)
-        given = name_key(claim.value)
         if claim.attribute == "formal_name":
-            join(formal.setdefault(claim.spelled, claim.project), claim.project)
-            alike.setdefault(("formal_name", given), []).append(claim.project)
+            alike.setdefault(("formal", claim.alike), set()).add(claim.project)
         for name in named[claim.source_id]:  # A claim joins an entity only through a name its own source gives.
-            if name in parent and spellings[name] == claim.spelled:
-                join(claim.project, name)
-            elif name in parent and keys[name] == given:
-                alike[keys[name]].append(claim.project)
+            if name in parent and keys[name] == claim.alike:
+                pairs.add((claim.project, name))
     for one in declared:
         present = [name for name in one if name in parent]
         for name in present[1:]:
             join(present[0], name)
-    # Alike groups are judged all at once on the joins above, so no order changes the result. Groups whose clients differ never
-    # join, since an administrator can join two rows but cannot split one.
-    stated = {root: frozenset(clients[root]) for root in {find(name) for name in names}}
-    near = {root: set() for root in stated}
-    for members in alike.values():
-        roots = {find(name) for name in members}
-        for root in roots:
-            near[root] |= roots - {root}
-    for root, others in near.items():
-        for other in others:
-            if stated[other] == stated[root]:
-                join(root, other)
-    # A group of names only OCR read, which may be misread, states no client set a clientless group is judged by.
-    read = {find(name) for name in typed if name in parent}
+    # Every alike join is judged on the groups the outright joins left, so the order of names and claims changes no group.
+    stated = {}
+    for name, spans in periods.items():
+        stated.setdefault(find(name), []).extend(spans)
+    for bucket in alike.values():
+        pairs.update(combinations(sorted(bucket), 2))
+    edges = {(find(first), find(second)) for first, second in pairs if find(first) != find(second)}
+    for first, second in edges:
+        if first in stated and second in stated and any(
+                start <= other_end and other_start <= end for start, end in stated[first] for other_start, other_end in stated[second]):
+            join(first, second)
+        elif first not in stated and second not in stated:
+            join(first, second)
     reach = {}
-    for root in (root for root, held in stated.items() if not held):
-        reach.setdefault(find(root), set()).update(other for other in near[root] if stated[other] and find(other) in read)
-    for bare, stating in reach.items():
-        if len({stated[other] for other in stating}) == 1:
-            for other in stating:
-                join(bare, other)
+    for first, second in edges:
+        for undated, dated in ((first, second), (second, first)):
+            if undated not in stated and dated in stated:
+                reach.setdefault(find(undated), set()).add(find(dated))
+    for undated, dated in reach.items():
+        if len(dated) == 1:
+            join(undated, *dated)
     grouped = {}
     for name in sorted(names):
         grouped.setdefault(find(name), []).append(name)
@@ -1018,59 +1027,77 @@ def whole(value):
     return tuple(sorted(same(value).items()))
 
 
+class One(NamedTuple):
+    field: str
+
+
+class Rows(NamedTuple):
+    """An attribute a 사업 shows rows of, under `field`; the first-ranked source gives one row per `row_key`."""
+    field: str
+    row_key: Callable[[str | int | dict], object]
+
+
 SHOWN = {
-    "formal_name": ("formal_name", None), "total_period": ("period", None), "alias": ("aliases", key),
-    "client": ("client", None), "sector": ("sector", None), "kind": ("kind", None), "total_budget": ("total_budget", None),
-    "org_budget": ("org_budgets", lambda value: key(value["name"])),
-    "annual_budget": ("annual_budgets", lambda value: value["year"]), "deadline": ("deadlines", whole),
-    "participant_org": ("participant_orgs", lambda value: key(value["name"])), "researcher": ("researchers", whole),
-    "manager": ("manager", None),
+    "formal_name": One("formal_name"), "total_period": One("period"), "alias": Rows("aliases", key), "client": One("client"),
+    "sector": One("sector"), "kind": One("kind"), "total_budget": One("total_budget"),
+    "org_budget": Rows("org_budgets", lambda value: key(value["name"])),
+    "annual_budget": Rows("annual_budgets", lambda value: value["year"]), "deadline": Rows("deadlines", whole),
+    "participant_org": Rows("participant_orgs", lambda value: key(value["name"])), "researcher": Rows("researchers", whole),
+    "manager": One("manager"),
 }
 
 
 def joined(claims):
-    named, unnamed = {}, {}
+    """One source's researcher rows, with each row without 소속기관 joined to the one row of its name with it. Returns the rows
+    and the conflicts: a row without 소속기관 beside several rows of its name with it, or one that states another value."""
+    with_org, without_org = {}, {}
     for claim in claims:
-        (named if claim.value["org"] else unnamed).setdefault(key(claim.value["name"]), []).append(claim)
+        (with_org if claim.value["org"] else without_org).setdefault(key(claim.value["name"]), []).append(claim)
     rows, conflicts = [], []
-
-    def agrees(row, claim):
-        return all(same(row.value[field]) == same(stated) for field, stated in claim.value.items()
-                   if field != "org" and stated is not None and row.value[field] is not None)
-
-    def fill(row, claim):
-        filled = {field: claim.value[field] if stated is None else stated for field, stated in row.value.items()}
-        return row if filled == row.value else revalued(row, filled, quote=f"{row.quote}\n{claim.quote}")
-
     for claim in claims:
         name = key(claim.value["name"])
-        if not claim.value["org"]:
-            if name not in named:
-                rows.append(claim)
-            elif len(named[name]) > 1:
-                conflicts.append(claim)
-            continue
-        if len(named[name]) > 1 or name not in unnamed:
+        if claim.value["org"] and len(with_org[name]) == 1 and name in without_org:
+            filled, conflicting = filled_by_period(claim, without_org[name])
+            rows += filled
+            conflicts += conflicting
+        elif claim.value["org"] or name not in with_org:
             rows.append(claim)
-            continue
-        periods = {}
-        for other in sorted(unnamed[name], key=lambda other: (other.value["start"] is not None or other.value["end"] is not None,
-                                                              json.dumps(other.value, sort_keys=True), other.quote)):
-            period = (other.value["start"], other.value["end"])
-            row = periods.get(period, claim)
-            if not agrees(row, other):
-                conflicts.append(other)
-            elif period == (None, None):
-                claim = fill(claim, other)
-            else:
-                periods[period] = fill(row, other)
-        rows += list(periods.values()) or [claim]
+        elif len(with_org[name]) > 1:
+            conflicts.append(claim)
     return rows, sorted(conflicts, key=claims.index)
+
+
+def filled_by_period(row, others):
+    """`row` filled by `others`, the rows of its name without 소속기관: one without a period fills `row`, and each period the
+    others state gives its own row, `row` so filled and then filled by the rows of that period. Sorting the others first
+    makes the result independent of their order."""
+    periods, conflicts = {}, []
+    for other in sorted(others, key=lambda other: (other.value["start"] is not None or other.value["end"] is not None,
+                                                   json.dumps(other.value, sort_keys=True), other.quote)):
+        period = (other.value["start"], other.value["end"])
+        joining = periods.get(period, row)
+        if not agrees(joining, other):
+            conflicts.append(other)
+        elif period == (None, None):
+            row = filled(row, other)
+        else:
+            periods[period] = filled(joining, other)
+    return list(periods.values()) or [row], conflicts
+
+
+def agrees(row, claim):
+    return all(same(row.value[field]) == same(stated) for field, stated in claim.value.items()
+               if field != "org" and stated is not None and row.value[field] is not None)
+
+
+def filled(row, claim):
+    value = {field: claim.value[field] if stated is None else stated for field, stated in row.value.items()}
+    return row if value == row.value else revalued(row, value, quote=f"{row.quote}\n{claim.quote}")
 
 
 # The shape of project-evidence.json and the code of the values it stores for each claim; a change to either takes a new
 # number, and a list answers a file of another number as missing until a build or write-project-evidence writes it again.
-EVIDENCE_FORMAT = 1
+EVIDENCE_FORMAT = 2
 RECORD_FIELDS = ("source_id", "source_type", "record_kind", "url", "title", "updated_at", "provider_scope")
 
 
@@ -1085,7 +1112,7 @@ class Filed(NamedTuple):
     unit_quote: str | None
     key: str
     own: str | None
-    spelled: str | None
+    alike: str | None  # A formal name's or alias's `name_key`, which joins it to the names it is alike to.
 
 
 def filing(claim: Claim) -> Filed:
@@ -1094,7 +1121,7 @@ def filing(claim: Claim) -> Filed:
         own = own_key(value["name"])
     else:
         own = own_key(value["org"]) if attribute == "researcher" and value["org"] else None
-    return Filed(*claim, value_key(value), own, spelling(value) if attribute in ("client", "formal_name", "alias") else None)
+    return Filed(*claim, value_key(value), own, name_key(value) if attribute in ("formal_name", "alias") else None)
 
 
 def revalued(claim: Filed, value, **fields) -> Filed:
@@ -1163,37 +1190,42 @@ def loaded(value) -> Evidence | None:
                                "filed": {source: [Filed(source, *row) for row in rows] for source, rows in value["filed"].items()}})
 
 
+def source_documents(records, filed):
+    documents = {}
+    for source, claims in filed.items():
+        if records[source]["source_type"] in DOCUMENT_TYPES and (
+                stated := [claim for claim in claims if claim.attribute == "document"]):
+            kind = next((claim for claim in stated if claim.value["kind"] != "other"), stated[0])
+            dated = kind if kind.value["date"] else next((claim for claim in stated if claim.value["date"]), kind)
+            documents[source] = kind if dated is kind else revalued(
+                kind, kind.value | {"date": dated.value["date"]}, quote=f"{kind.quote}\n{dated.quote}")
+    return documents
+
+
+def rank(row, document):
+    """A source's rank, highest first: the kind of its document (a change approval first, then an agreement plan, a proposal
+    and the rest), the document's date, the formality of its source type and its record's last update."""
+    stated = document.value if document else {"kind": "other", "date": None}
+    return (-DOCUMENTS.index(stated["kind"]), stated["date"] or "", -FORMALITY.get(row["source_type"], len(FORMALITY)),
+            context.timestamp(row["updated_at"]) if row["updated_at"] else datetime.min.replace(tzinfo=timezone.utc))
+
+
 def projects(config, evidence: Evidence, exclude, declared, approved, chosen=()):
     """`chosen` holds the names a person read and listed, so OCR alone reading them leaves out no group."""
     excluded, records = set(exclude), evidence.records
     order = {source: number for number, source in enumerate(records)}
     held = {name: sources - excluded for name, sources in evidence.sources.items() if sources - excluded}
     entries = {source: entry for source, entry in evidence.entries.items() if source not in excluded}
-
-    def updated(source):
-        value = records[source]["updated_at"]
-        return context.timestamp(value) if value else datetime.min.replace(tzinfo=timezone.utc)
-
     named = evidence.named
     # Every key the claims are ordered by is their source's, so the sources are ordered and keep their claims in order.
     ordered = [source for source in entries if approved(records[source])]
     filed = {source: [claim for claim in evidence.filed[source] if claim.project in held] for source in ordered}
-    documents = {}
-    for source in ordered:
-        if records[source]["source_type"] in DOCUMENT_TYPES and (
-                stated := [claim for claim in filed[source] if claim.attribute == "document"]):
-            kind = next((claim for claim in stated if claim.value["kind"] != "other"), stated[0])
-            dated = kind if kind.value["date"] else next((claim for claim in stated if claim.value["date"]), kind)
-            documents[source] = kind if dated is kind else revalued(
-                kind, kind.value | {"date": dated.value["date"]}, quote=f"{kind.quote}\n{dated.quote}")
+    documents = source_documents(records, filed)
 
     def document(claim, field):
         return documents[claim.source_id].value[field] if claim.source_id in documents else None
 
-    ordered.sort(key=updated, reverse=True)
-    ordered.sort(key=lambda source: FORMALITY.get(records[source]["source_type"], len(FORMALITY)))
-    ordered.sort(key=lambda source: (documents[source].value["date"] or "") if source in documents else "", reverse=True)
-    ordered.sort(key=lambda source: DOCUMENTS.index(documents[source].value["kind"] if source in documents else "other"))
+    ordered.sort(key=lambda source: rank(records[source], documents.get(source)), reverse=True)
     found = [claim for source in ordered for claim in filed[source]]
 
     def stated_at(claim, sources):
@@ -1214,7 +1246,7 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
 
     chosen = set(chosen)
     typed = {name for name in held if evidence.typed[name] - excluded or name in chosen}
-    listed, ocr_only, grouped = [], [], groups(held, found, named, declared, typed)
+    listed, ocr_only, grouped = [], [], groups(held, found, named, declared)
     by_group = [[] for _ in grouped]
     group = {name: number for number, names in enumerate(grouped) for name in names}
     for claim in found:
@@ -1224,7 +1256,10 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
         titles = [claim.value for claim in stated if claim.attribute in ("formal_name", "alias") and not generic(claim.value)]
         own = {own_key(name) for name in (*names, *titles)}
         stated = [without_own_org(claim, own) for claim in stated if not names_itself(claim, own)]
-        if not any(claim.attribute in EVIDENCE for claim in stated) or all(map(numbered_only, (*names, *titles))):
+        documented = any(records[source]["source_type"] in DOCUMENT_TYPES and approved(records[source])
+                         for name in names for source in held[name])
+        if not any(claim.attribute in EVIDENCE for claim in stated) or all(
+                names_no_project(name, documented) for name in (*names, *titles)):
             continue
         within = sorted(set().union(*(held[name] for name in names)), key=order.__getitem__)
         if not typed.intersection(names):  # Only OCR read every name, which may be garbled readings of a real one.
@@ -1234,7 +1269,7 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
         project, conflicts, by_attribute = {"names": names}, [], {}
         for claim in stated:
             by_attribute.setdefault(claim.attribute, []).append(claim)
-        for attribute, (field, identity) in SHOWN.items():
+        for attribute, shown_as in SHOWN.items():
             given = by_attribute.get(attribute, [])
             if attribute == "manager":  # A handover is stated later, in whatever kind of source.
                 sources = list(dict.fromkeys(claim.source_id for claim in given))
@@ -1253,7 +1288,7 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
             for claim in first:
                 if any(claim.key == row.key for row in rows):
                     continue
-                row_key = identity(claim.value) if identity else None
+                row_key = shown_as.row_key(claim.value) if isinstance(shown_as, Rows) else None
                 if row_key in keys:
                     disagreeing.append(claim)
                 else:
@@ -1269,7 +1304,7 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
                 once.setdefault(claim.key, claim)
             conflicts += [shown(claim, by_key, attribute=attribute) for claim in once.values()]
             values = [shown(claim, by_key) for claim in rows]
-            project[field] = values if identity else next(iter(values), None)
+            project[shown_as.field] = values if isinstance(shown_as, Rows) else next(iter(values), None)
         listed.append(project | {"conflicts": conflicts, "sources": [
             {"url": records[source]["url"], "title": records[source]["title"],
              "document": {**documents[source].value, "quote": documents[source].quote,
