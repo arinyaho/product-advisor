@@ -348,6 +348,7 @@ def test_a_changed_stage_keeps_a_sources_old_claims_until_it_is_read_again(tmp_p
                                              "evidence_attributes": list(claims.EVIDENCE), "projects": before, "ocr_only": []}
 
 
+
 def test_a_change_to_the_checks_alone_checks_the_stored_replies_again_with_no_model_call(tmp_path, profile, monkeypatch):
     models, sent = chat(JOINED)
     monkeypatch.setattr(claims, "MIN_QUOTE", 100)  # A check that drops every claim of these sources.
@@ -1630,6 +1631,14 @@ def test_a_name_that_names_no_사업_with_a_formal_name_that_does_is_listed(tmp_
     assert listed_names(tmp_path, profile, [name], formal, record=THREAD) == [[name]]
 
 
+
+@pytest.mark.parametrize(("name", "formal", "listed"), (("미국특허출원 제17/123456호", "가온 화분 자동 급수 장치", False),
+                                                       ("AB-2026-12345678", "가온 열지도 구축 사업", True)))
+def test_a_formal_name_lists_a_group_named_only_by_a_number_but_not_one_named_only_by_patent_paperwork(
+        tmp_path, profile, name, formal, listed):
+    stated = (name, "formal_name", formal, f"{name} 명칭: {formal}")
+    assert listed_names(tmp_path, profile, [name], stated) == ([[name]] if listed else [])
+
 @pytest.mark.parametrize("numbered, name", (
     ("RS-2024-00123456", "누리샘"), ("1711234567", "누리샘"), ("K-9-2", "하천 관측 고도화"),
     ("계약번호 20261234567", "누리 하천 관측 고도화"), ("과제번호 : RS-2024-00123456", "누리샘"), ("(RS-2024-00123456)", "누리샘"),
@@ -1812,6 +1821,80 @@ def other_document(text, identity="Other_File-34", updated_at=None):
     return DOCUMENT | {"source_id": f"drive:{identity}", "url": f"https://drive.google.com/file/d/{identity}/view",
                        "title": "다른 문서", "text": text, "updated_at": updated_at,
                        "provider_scope": {**DOCUMENT["provider_scope"], "resource_id": identity}}
+
+
+GRID, WATER, RIVER = "가온 열지도 구축 사업", "나래 수질 예측 플랫폼", "누리 하천 관측 고도화"
+GRID_ORDERED, RIVER_ORDERED = ordered(GRID, "누리청"), ordered(RIVER, "다온시청")
+GRID_JOINED = (GRID, "participant_org", {"name": "가온소프트", "role": "참여"}, f"{GRID} 참여기관: 가온소프트")
+
+
+def carrying(identity="Carrying-1", note=""):
+    """A document naming GRID and RIVER as Projects and WATER, which the first build types as no Project."""
+    return other_document(f"{GRID_ORDERED[3]}. {GRID_JOINED[3]}. {RIVER_ORDERED[3]}. {WATER} 협의 중.{note}", identity=identity)
+
+
+def typing(water, reply):
+    return chat(reply, entities=((GRID, GRID, "Project"), (RIVER, RIVER, "Project"), (WATER, WATER, water)))
+
+
+def unreachable(prompt, system_prompt):
+    raise RuntimeError("The endpoint is down.")
+
+
+def clients(reply):
+    return [(project["names"], project["client"] and project["client"]["value"]) for project in reply["projects"]]
+
+
+def test_a_source_given_one_more_name_keeps_its_claims_and_is_read_first_until_its_new_read_replaces_them(
+        tmp_path, profile, monkeypatch):
+    document, water = carrying(), other_document(f"{WATER} 발주처: 나래시청.", identity="Water-2")
+    models, _ = typing("Organization", stating(GRID_ORDERED, RIVER_ORDERED))
+    first, _ = build(tmp_path, "generation-1", [document], models, profile)
+    assert clients(listed(first, models, profile)) == [([GRID], "누리청"), ([RIVER], "다온시청")]
+    monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)
+    models, sent = typing("Project", unreachable)
+    second, built = build(tmp_path, "generation-2", [water, document], models, profile, previous=first)
+    # The source now names WATER too, and is asked before the never-read one.
+    assert [WATER in prompt and GRID in prompt for prompt in sent["claims"]] == [True]
+    reply = listed(second, models, profile)
+    assert clients(reply) == [([GRID], "누리청"), ([RIVER], "다온시청")]
+    assert (reply["pending_sources"], built["claims_remaining"]) == (2, 2)
+    monkeypatch.setattr(claims, "BATCH_CHUNKS", 3000)
+    models, _ = typing("Project", stating(GRID_JOINED, ordered(WATER, "나래시청")))
+    third, built = build(tmp_path, "generation-3", [water, document], models, profile, previous=second)
+    reply = listed(third, models, profile)
+    assert (clients(reply), reply["pending_sources"], built["claims_remaining"]) == (
+        [([GRID], None), ([WATER], "나래시청")], 0, 0)
+    assert about(third, models, profile, GRID)["participant_orgs"] == [
+        shown(document, name="가온소프트", role="참여", quote=GRID_JOINED[3])]
+
+
+def test_a_source_whose_names_lose_one_keeps_only_the_claims_of_the_names_it_still_carries(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(claims, "MAX_NAMES", 2)  # Once WATER is a Project, the source's two names are GRID and WATER.
+    document, water = carrying(), other_document(f"{WATER} 발주처: 나래시청.", identity="Water-2")
+    models, _ = typing("Organization", stating(GRID_ORDERED, RIVER_ORDERED))
+    first, _ = build(tmp_path, "generation-1", [document], models, profile)
+    assert clients(listed(first, models, profile)) == [([GRID], "누리청"), ([RIVER], "다온시청")]
+    models, _ = typing("Project", unreachable)
+    second, _ = build(tmp_path, "generation-2", [water, document], models, profile, previous=first)
+    assert clients(listed(second, models, profile)) == [([GRID], "누리청")]
+
+
+def test_sources_whose_names_changed_are_read_before_never_read_ones_the_earliest_change_first(tmp_path, profile, monkeypatch):
+    unread, earlier, later = (carrying(identity, f" {note} 문서.") for identity, note in (
+        ("Carrying-0", "셋째"), ("Carrying-1", "첫"), ("Carrying-2", "둘째")))
+    models, _ = typing("Project", stating(GRID_ORDERED, RIVER_ORDERED))
+    first, _ = build(tmp_path, "generation-1", [unread, later, earlier], models, profile)
+    store = tmp_path / graph.CLAIM_STORE
+    held = json.loads(store.read_text())
+    del held["entries"][unread["source_id"]]
+    for source, changed in ((later["source_id"], "2026-02-01T00:00:00+00:00"), (earlier["source_id"], "2026-01-01T00:00:00+00:00")):
+        held["entries"][source] |= {"names": [GRID, RIVER], "names_changed_at": changed}
+    store.write_text(json.dumps(held, ensure_ascii=False))
+    monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)
+    models, sent = typing("Project", stating(GRID_ORDERED, RIVER_ORDERED))
+    build(tmp_path, "generation-2", [unread, later, earlier], models, profile, previous=first)
+    assert ["첫 문서" in prompt for prompt in sent["claims"]] == [True]
 
 
 def test_a_source_cannot_join_or_rename_a_project_it_does_not_name(tmp_path, profile):

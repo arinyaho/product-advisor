@@ -114,7 +114,7 @@ PATENT_NUMBER = re.compile(r"(?<![0-9])(?:[1-4]0-(?:19|20)[0-9]{2}-[0-9]{7}|[0-9
                            r"|[0-9]{2} ?[0-9]{3} ?[0-9]{3}\.[0-9](?: ?- ?[0-9]{4})?)(?![0-9])")
 FILING = (r"(?:^|(?<=[\s/\])가-])|(?<=특허|국제|해외|국내|미국|일본|유럽|중국|분할|계속|상표)|(?<=pct|디자인)|(?<=실용신안)"
           r"|(?<=우선권주장))출원")
-SPELLED = re.compile(r"(?:등록료납부|대리인수수료)건?$|^공고(?:번호)?:?제?[0-9][0-9-]*호?$")
+PAID, ANNOUNCEMENT = re.compile(r"(?:등록료납부|대리인수수료)건?$"), re.compile(r"^공고(?:번호)?:?제?[0-9][0-9-]*호?$")
 PAPERWORK = re.compile(rf"(?:{FILING}|(?<![a-z])oa ?-? ?답변서(?:[ -]?제출)?|청구항 ?번역문 ?제출)(?: ?건)?$"
                        rf"|{FILING}(?: ?번호)?:? ?제? ?{PATENT_NUMBER.pattern} ?호?$")
 QUOTE, COST = re.compile(rf"{FILING} ?견적(?: ?건)?$"), re.compile(r"특허 ?비용(?: ?건)?$")
@@ -175,14 +175,15 @@ class Checked(TypedDict):
     stage: str
     read: str
     documents: list[str]
-    names: list[str]
+    names: list[str]  # The names the replies answer for, which differ from the source's while it waits to be read again.
     status: Literal["read", "unreadable"]
     claims: list[dict]
 
 
-class Entry(Checked):
+class Entry(Checked, total=False):
     """A source's replies, stored under the read digest, and the claims the checks of `stage` kept from them."""
     replies: list[Reply]
+    names_changed_at: str  # When a batch first found the source's names other than `names`.
 
 
 class Failure(TypedDict):
@@ -276,12 +277,17 @@ def numbered_only(name):
     return any(map(identifier, words)) and all(identifier(word) or NUMBER_WORDS.fullmatch(word) for word in words)
 
 
-def shaped_no_project(name):
-    words = re.sub(DASH, "-", unicodedata.normalize("NFKC", name)).casefold().split()
+def patent_paperwork(name):
+    """A formal name claim lists no such name, since the model reads a patent's invention title as its formal name."""
     spaced = " ".join(re.sub(DASH, "-", MARKS.sub("", unicodedata.normalize("NFKC", name))).casefold().split())
     quote, cost = QUOTE.search(spaced) is not None, COST.search(spaced) is not None
-    return (numbered_only(name) or SPELLED.search(spelling(name)) is not None or PAPERWORK.search(spaced) is not None
-            or (quote or cost) and PATENT_NUMBER.search(spaced) is not None or cost and MONTH.search(spaced) is not None
+    return (PAID.search(spelling(name)) is not None or PAPERWORK.search(spaced) is not None
+            or (quote or cost) and PATENT_NUMBER.search(spaced) is not None or cost and MONTH.search(spaced) is not None)
+
+
+def shaped_no_project(name):
+    words = re.sub(DASH, "-", unicodedata.normalize("NFKC", name)).casefold().split()
+    return (numbered_only(name) or patent_paperwork(name) or ANNOUNCEMENT.search(spelling(name)) is not None
             or len(words) == 1 and ONE_CODE.fullmatch(words[0]) is not None
             or bool(words) and WORK_PACKAGE.fullmatch(words[0]) is not None
             and not without_tail(spelling(name)).endswith(SUFFIXES))
@@ -415,19 +421,28 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     def made_now(record, source):
         return source in basis and all(record.get(field) == value for field, value in basis[source].items())
 
+    def renamed(entry, source):
+        """An entry read now for the source's document but for other names keeps the claims of the names the source still
+        gives until the source is read again; mixing replies made for two name lists is not wanted."""
+        return (source in basis and entry.get("read") == reading and entry.get("documents") == basis[source]["documents"]
+                and entry.get("names") != basis[source]["names"])
+
     held = load(store)
-    entries = {source: entry for source, entry in held["entries"].items() if made_now(entry, source)}
+    entries = {source: entry for source, entry in held["entries"].items() if made_now(entry, source) or renamed(entry, source)}
     failures = {source: failure for source, failure in held["failures"].items()
                 if made_now(failure, source) and failure.get("read") == reading}
 
+    def changed(source):
+        return entries.get(source, {}).get("names", named[source]) != named[source]
+
     def waiting(source, failing):
-        return entries.get(source, {}).get("read") != reading and failing.get(source, {}).get("build") != build
+        return (entries.get(source, {}).get("read") != reading or changed(source)) and failing.get(source, {}).get("build") != build
 
     dropped = rechecked = 0
 
     def check(entry, source):
         nonlocal dropped
-        found, rows_dropped = claims_of(corpus, source, named[source], entry["replies"])
+        found, rows_dropped = claims_of(corpus, source, entry["names"], entry["replies"])
         dropped += rows_dropped
         return entry | {"stage": current} | found
 
@@ -441,16 +456,22 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     # the stage move while it sends no call.
     read = {}
     for source, entry in entries.items():
-        if entry.get("read") == reading and entry["stage"] != current:
+        if changed(source) and "names_changed_at" not in entry:
+            entries[source] = entry = entry | {"names_changed_at": datetime.now(timezone.utc).isoformat()}
+            # The failure goes along, since the journal takes an entry for a new read, which ends the source's failures.
+            try_write(record, store, {source: entry}, {source: held["failures"][source]} if source in held["failures"] else {})
+        if entry.get("read") == reading and entry["stage"] != current and not changed(source):
             read[source] = check(entry, source)
             try_write(record, store, {source: read[source]}, {})
             rechecked += 1
             try_write(report, rechecked)
 
     chosen, chunks = [], 0
-    # Untried sources first, then the longest-failed, so one that keeps failing neither starves the others nor jumps the queue.
+    # Untried sources first, those whose names changed earliest leading, then the longest-failed, so one that keeps failing
+    # neither starves the others nor jumps the queue.
     for source in sorted((source for source in named if waiting(source, failures)),
-                         key=lambda source: failures.get(source, {}).get("failed_at", "")):
+                         key=lambda source: (failures.get(source, {}).get("failed_at", ""), not changed(source),
+                                             entries.get(source, {}).get("names_changed_at", ""))):
         chunks += len(corpus.source_chunks[source])
         if chosen and chunks > BATCH_CHUNKS:
             break
@@ -548,7 +569,8 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     save(store, read, failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
     entries |= read
     failing = failures | failed
-    checked_now = {source: {field: value for field, value in entries[source].items() if field != "replies"}
+    checked_now = {source: {field: value for field, value in entries[source].items() if field not in ("replies", "names_changed_at")}
+                   | {"claims": [claim for claim in entries[source]["claims"] if claim["project"] in named[source]]}
                    for source in named if source in entries}
     return {"stage": current, "sources": checked_now,
             "failures": {source: failing[source] for source in named if source in failing and source not in read}}, {
@@ -1127,7 +1149,7 @@ def filled(row, claim):
 
 # The shape of project-evidence.json and the code of the values it stores for each claim; a change to either takes a new
 # number, and a list answers a file of another number as missing until the graph's next build writes it.
-EVIDENCE_FORMAT = 2
+EVIDENCE_FORMAT = 3
 RECORD_FIELDS = ("source_id", "source_type", "record_kind", "url", "title", "updated_at", "provider_scope")
 
 
@@ -1164,7 +1186,9 @@ class Evidence(NamedTuple):
     principal: str
     records: dict[str, dict]  # RECORD_FIELDS of each source, in snapshot order.
     claim_stage: str | None
-    entries: dict[str, dict]  # The stage and status of each source's claims, and whether its checks kept any.
+    # The stage and status of each source's claims, whether its checks kept any, and whether it waits to be read again for
+    # names it gives now.
+    entries: dict[str, dict]
     failures: dict[str, Failure]
     sources: dict[str, set[str]]  # The sources of each Project entity whose name is not generic.
     typed: dict[str, set[str]]  # The sources of each where a chunk it came from holds text OCR did not read or names it in its title.
@@ -1194,8 +1218,8 @@ async def evidence(corpus, rag, claimed: Claims) -> Evidence:
     return Evidence(corpus.principal,
                     {source: {field: row[field] for field in RECORD_FIELDS if field in row} for source, row in corpus.records.items()},
                     claimed["stage"],
-                    {source: {"stage": entry["stage"], "status": entry["status"], "claimed": bool(entry["claims"])}
-                     for source, entry in held.items()},
+                    {source: {"stage": entry["stage"], "status": entry["status"], "claimed": bool(entry["claims"]),
+                              "waiting": entry["names"] != named.get(source)} for source, entry in held.items()},
                     {source: failure for source, failure in claimed["failures"].items() if source in corpus.records},
                     {name: {chunk["source_id"] for chunk in held} for name, held in chunks.items()},
                     {name: {chunk["source_id"] for chunk in held
@@ -1290,7 +1314,7 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
                          for name in names for source in held[name])
         shaped = {name: shaped_no_project(name) for name in (*names, *titles)}
         if not any(claim.attribute in EVIDENCE for claim in stated) or all(
-                shaped[name] or short(name, documented) for name in (*names, *titles)):
+                shaped[name] or short(name, documented) for name in (*names, *titles)) or all(map(patent_paperwork, names)):
             continue
         formal = {claim.alike for claim in stated if claim.attribute == "formal_name"}
         names = sorted(names, key=lambda name: title(name, shaped[name], formal))
@@ -1349,8 +1373,8 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
     failed = [{"url": row["url"], "title": row["title"], "error": failing[source]["error"],
                "failed_reads": failing[source]["failed_reads"]}
               for source, row in records.items() if source in failing and source not in excluded and approved(row)]
-    pending = [source for source in named
-               if source not in excluded and entries.get(source, {}).get("stage") != current]
+    pending = [source for source in named if source not in excluded
+               and (entries.get(source, {}).get("stage") != current or entries[source]["waiting"])]
     return {"claim_stage": evidence.claim_stage,
             "stage_current": all(entry["stage"] == current for entry in entries.values() if entry["claimed"]),
             "pending_sources": len(pending),
