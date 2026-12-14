@@ -397,17 +397,6 @@ def save(store, read, failed, requested):
                         for part in ("entries", "failures")})
 
 
-def rename_documents(store, names):
-    """It can go with context.rename_ranged_documents."""
-    with locked(store):
-        held = load(store)
-        renamed = {part: {source: value | {"documents": [names.get(document, document) for document in value["documents"]]}
-                          if "documents" in value else value for source, value in held[part].items()}
-                   for part in ("entries", "failures")}
-        if renamed != held:
-            rewrite(store, renamed)
-
-
 async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build) -> tuple[Claims, dict, dict | None]:
     """Checks again the stored replies of every source whose replies are current but whose claims are not, and reads the
     sources whose replies are not current. `build` is the caller's id for the build, the same in each of its batches, so a
@@ -1131,7 +1120,7 @@ def filled(row, claim):
 
 
 # The shape of project-evidence.json and the code of the values it stores for each claim; a change to either takes a new
-# number, and a list answers a file of another number as missing until a build or write-project-evidence writes it again.
+# number, and a list answers a file of another number as missing until the graph's next build writes it.
 EVIDENCE_FORMAT = 2
 RECORD_FIELDS = ("source_id", "source_type", "record_kind", "url", "title", "updated_at", "provider_scope")
 

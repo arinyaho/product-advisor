@@ -1,7 +1,7 @@
 """Private graph index for an already authorized Slack or Workspace snapshot."""
 import argparse
 import asyncio
-from contextlib import asynccontextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import asynccontextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import gc
@@ -894,34 +894,6 @@ async def serve_builds(folder, settings_root, parallelism, workspace_sources, re
             await context.stop_model_calls(kept.rag)
 
 
-def rename_ranged_documents(root):
-    """Bizmap's upgrade runs it on each published generation; it can go once every installation has run it."""
-    names, held = context.rename_ranged_documents(root / "index")
-    if names:
-        if (root / CLAIMS).is_file():
-            context.rename_stored(root / CLAIMS, names)
-        project_claims.rename_documents(root.parent / CLAIM_STORE, names)
-    return {"renamed_documents": held}
-
-
-async def write_missing_project_evidence(root):
-    """Bizmap's upgrade runs it on each published generation; it can go once every installation has run it."""
-    with suppress(AttributeError, FileNotFoundError, ValueError):
-        if json.loads((root / PROJECT_EVIDENCE).read_bytes()).get("format") == project_claims.EVIDENCE_FORMAT:
-            return {"written": False}
-    try:
-        fields = approved_model_fields(json.loads((root / "model-config.json").read_text()))
-    except (ModelSettingsFailure, AttributeError, KeyError, OSError, TypeError, ValueError):
-        raise ModelSettingsFailure("graph_generation_model_invalid") from None
-    models = ConfiguredModels(frozen_model(root, json.loads((root / "ready.json").read_text()), (profile_id(fields), fields)))
-    corpus, rag = await context.open_index(root / "index", models)
-    try:
-        await write_project_evidence(root, corpus, rag)
-    finally:
-        await context.close_engine(rag)
-    return {"written": True}
-
-
 def private_root(root):
     if not root.is_absolute() or root.is_symlink():
         raise ValueError("Invalid root")
@@ -937,8 +909,7 @@ def parse_args():
     parser.add_argument("--model-settings-root")
     parser.add_argument("--parallelism", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--workspace-sources", action="store_true")
-    parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "projects", "profile", "serve", "build-serve",
-                                            "rename-ranged-documents", "write-project-evidence"))
+    parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "projects", "profile", "serve", "build-serve"))
     return parser.parse_args()
 
 
@@ -949,10 +920,6 @@ def main(args=None, replies=None):
     if args.command == "profile":
         profile_id, config = configured_profile(args.model_settings_root, ())
         return {"profile_id": profile_id, "claim_stage": project_claims.stage(runtime_config(config))}
-    if args.command == "rename-ranged-documents":
-        return rename_ranged_documents(root)
-    if args.command == "write-project-evidence":
-        return asyncio.run(write_missing_project_evidence(root))
     if args.command == "serve":
         return asyncio.run(serve(root, args.model_settings_root, args.workspace_sources, sys.stdin.buffer, replies))
     if args.command == "build-serve":
