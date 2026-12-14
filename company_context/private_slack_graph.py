@@ -1,7 +1,7 @@
 """Private graph index for an already authorized Slack or Workspace snapshot."""
 import argparse
 import asyncio
-from contextlib import asynccontextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import asynccontextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import gc
@@ -784,7 +784,9 @@ def projects(root, request, *, profile=None, workspace_sources=False):
         try:
             evidence = project_claims.loaded(json.loads((root / PROJECT_EVIDENCE).read_bytes()))
         except FileNotFoundError:
-            raise ProjectEvidenceMissing() from None
+            evidence = None
+        if evidence is None:
+            raise ProjectEvidenceMissing()
         check_principal(evidence, workspace_sources)
         approved = {source for source, row in evidence.records.items() if source_is_approved(row, workspace_sources)}
         return project_claims.projects(models.config, evidence, exclude, joined, lambda row: row["source_id"] in approved)
@@ -868,11 +870,17 @@ def rename_ranged_documents(root):
 
 
 async def write_missing_project_evidence(root):
-    """Bizmap's upgrade runs it on each published generation; it can go once every installation has run it. It opens the
-    graph with the generation's own model settings and calls no model."""
-    if (root / PROJECT_EVIDENCE).is_file():
-        return {"written": False}
-    models = ConfiguredModels(runtime_config(approved_model_fields(json.loads((root / "model-config.json").read_text()))))
+    """Bizmap's upgrade runs it on each published generation; it can go once every installation has run it. It writes a
+    missing file or one of another format, opening the graph with the generation's own model settings and calling no model,
+    and refuses a generation that search refuses for its model settings with the same code."""
+    with suppress(AttributeError, FileNotFoundError, ValueError):
+        if json.loads((root / PROJECT_EVIDENCE).read_bytes()).get("format") == project_claims.EVIDENCE_FORMAT:
+            return {"written": False}
+    try:
+        fields = approved_model_fields(json.loads((root / "model-config.json").read_text()))
+    except (ModelSettingsFailure, AttributeError, KeyError, OSError, TypeError, ValueError):
+        raise ModelSettingsFailure("graph_generation_model_invalid") from None
+    models = ConfiguredModels(frozen_model(root, json.loads((root / "ready.json").read_text()), (profile_id(fields), fields)))
     corpus, rag = await context.open_index(root / "index", models)
     try:
         await write_project_evidence(root, corpus, rag)

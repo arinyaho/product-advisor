@@ -200,6 +200,36 @@ def test_write_project_evidence_gives_a_generation_built_without_it_the_list_a_b
         assert json.loads(run("write-project-evidence", "generation-1", {})) == {"written": False}
 
 
+def test_a_list_file_of_another_format_answers_like_a_missing_one_until_write_project_evidence_rewrites_it(
+        tmp_path, monkeypatch, capsys):
+    run, root = built_through_the_command_line(tmp_path, monkeypatch, capsys)
+    shown_projects = run("projects", "generation-1", {})
+    written = json.loads((root / "project-evidence.json").read_text())
+    written.pop("format", None)
+    graph.private_textbooks.write(root / "project-evidence.json", written)
+    with pytest.raises(SystemExit):
+        run("projects", "generation-1", {})
+    assert json.loads(capsys.readouterr().out) == {"error": "project_evidence_missing"}
+    assert json.loads(run("write-project-evidence", "generation-1", {})) == {"written": True}
+    assert run("projects", "generation-1", {}) == shown_projects
+
+
+@pytest.mark.parametrize("refused", ("model settings", "profile"))
+def test_write_project_evidence_refuses_a_generation_search_refuses_with_its_code_and_opens_nothing(
+        tmp_path, monkeypatch, capsys, refused):
+    run, root = built_through_the_command_line(tmp_path, monkeypatch, capsys)
+    (root / "project-evidence.json").unlink()
+    if refused == "model settings":
+        graph.private_textbooks.write(root / "model-config.json", {"chat_model": ""})
+    else:
+        ready = json.loads((root / "ready.json").read_text())
+        (root / "ready.json").write_text(json.dumps(ready | {"profile_id": "b" * 64}))
+    with patch.object(graph.context, "open_index", AsyncMock(side_effect=AssertionError("the command opened the graph"))), \
+            pytest.raises(SystemExit):
+        run("write-project-evidence", "generation-1", {})
+    assert json.loads(capsys.readouterr().out) == {"error": "graph_generation_model_invalid"}
+
+
 def test_a_period_on_a_page_that_does_not_name_the_project_is_found(tmp_path, profile):
     document = DOCUMENT | {"text": f"{NAMED} 공고문".ljust(graph.context.CHUNK_CHARACTERS) + PERIOD}
     models, sent = chat(stating(FUNDED, (FORMAL, "total_period", WHOLE, PERIOD)))

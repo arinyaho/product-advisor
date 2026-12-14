@@ -1068,6 +1068,9 @@ def joined(claims):
     return rows, sorted(conflicts, key=claims.index)
 
 
+# The shape of project-evidence.json and the code of the values it stores for each claim; a change to either takes a new
+# number, and a list answers a file of another number as missing until a build or write-project-evidence writes it again.
+EVIDENCE_FORMAT = 1
 # The fields of a record that a Projects list and its access check read.
 RECORD_FIELDS = ("source_id", "source_type", "record_kind", "url", "title", "updated_at", "provider_scope")
 
@@ -1148,12 +1151,16 @@ async def evidence(corpus, rag, claimed: Claims) -> Evidence:
 def stored(held: Evidence):
     """`held` as JSON values, which `loaded` reads back. A claim is the list of its fields after the source it is filed under,
     which reads faster than an object."""
-    return held._replace(sources={name: sorted(sources) for name, sources in held.sources.items()},
-                         typed={name: sorted(sources) for name, sources in held.typed.items()},
-                         filed={source: [claim[1:] for claim in claims] for source, claims in held.filed.items()})._asdict()
+    return {"format": EVIDENCE_FORMAT} | held._replace(
+        sources={name: sorted(sources) for name, sources in held.sources.items()},
+        typed={name: sorted(sources) for name, sources in held.typed.items()},
+        filed={source: [claim[1:] for claim in claims] for source, claims in held.filed.items()})._asdict()
 
 
-def loaded(value) -> Evidence:
+def loaded(value) -> Evidence | None:
+    """None for a file of another format."""
+    if value.pop("format", None) != EVIDENCE_FORMAT:
+        return None
     return Evidence(**value | {"sources": {name: set(sources) for name, sources in value["sources"].items()},
                                "typed": {name: set(sources) for name, sources in value["typed"].items()},
                                "filed": {source: [Filed(source, *row) for row in rows] for source, rows in value["filed"].items()}})
