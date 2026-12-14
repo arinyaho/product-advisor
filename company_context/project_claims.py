@@ -20,7 +20,7 @@ from lightrag.utils import TruncatedResponse
 
 from company_context import context, keywords, ontology
 
-BATCH_CHUNKS = 3000
+BATCH_CHUNKS = 15000
 WINDOW_CHARACTERS = 24_000
 MAX_NAMES = 50
 MIN_QUOTE = 8
