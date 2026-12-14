@@ -1880,6 +1880,19 @@ def test_a_source_whose_names_lose_one_keeps_only_the_claims_of_the_names_it_sti
     assert clients(listed(second, models, profile)) == [([GRID], "누리청")]
 
 
+def test_a_code_only_stage_change_checks_a_kept_entry_again_while_its_source_still_waits(tmp_path, profile, monkeypatch):
+    document, water = carrying(), other_document(f"{WATER} 발주처: 나래시청.", identity="Water-2")
+    models, _ = typing("Organization", stating(GRID_ORDERED, RIVER_ORDERED))
+    first, _ = build(tmp_path, "generation-1", [document], models, profile)
+    models, _ = typing("Project", unreachable)
+    second, _ = build(tmp_path, "generation-2", [water, document], models, profile, previous=first)
+    monkeypatch.setattr(claims, "CODE", "0" * 64)  # What an edit to a check gives.
+    third, built = build(tmp_path, "generation-3", [water, document], models, profile, previous=second)
+    reply = listed(third, models, profile)
+    assert (reply["stage_current"], reply["pending_sources"], built["claims_remaining"]) == (True, 2, 2)
+    assert clients(reply) == [([GRID], "누리청"), ([RIVER], "다온시청")]
+
+
 def test_sources_whose_names_changed_are_read_before_never_read_ones_the_earliest_change_first(tmp_path, profile, monkeypatch):
     unread, earlier, later = (carrying(identity, f" {note} 문서.") for identity, note in (
         ("Carrying-0", "셋째"), ("Carrying-1", "첫"), ("Carrying-2", "둘째")))

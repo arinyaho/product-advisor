@@ -454,17 +454,23 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
 
     # Each entry checked again is journaled and counted as a finished read is, so a stopped batch keeps it and a caller sees
     # the stage move while it sends no call.
-    read = {}
+    # An entry kept for changed names takes the time the stage first found the change, which orders the reads, and keeps its
+    # source's failure, since the journal and the last save end the failures of every source whose entry they take.
+    read, kept = {}, {}
     for source, entry in entries.items():
-        if changed(source) and "names_changed_at" not in entry:
+        marked = changed(source) and "names_changed_at" not in entry
+        if marked:
             entries[source] = entry = entry | {"names_changed_at": datetime.now(timezone.utc).isoformat()}
-            # The failure goes along, since the journal takes an entry for a new read, which ends the source's failures.
-            try_write(record, store, {source: entry}, {source: held["failures"][source]} if source in held["failures"] else {})
-        if entry.get("read") == reading and entry["stage"] != current and not changed(source):
+        if source in held["failures"] and changed(source):
+            kept[source] = held["failures"][source]
+        if entry.get("read") == reading and entry["stage"] != current:
             read[source] = check(entry, source)
-            try_write(record, store, {source: read[source]}, {})
+            try_write(record, store, {source: read[source]}, {source: kept[source]} if source in kept else {})
             rechecked += 1
             try_write(report, rechecked)
+        elif marked:
+            read[source] = entry
+            try_write(record, store, {source: entry}, {source: kept[source]} if source in kept else {})
 
     chosen, chunks = [], 0
     # Untried sources first, those whose names changed earliest leading, then the longest-failed, so one that keeps failing
@@ -566,14 +572,14 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         detail = models.failure_detail or {}
         error, logged = models.failure_code or "local_extraction_failed", (logged or {}) | detail
         refused = {"claims_" + field: value for field, value in context.refusal(detail).items()}
-    save(store, read, failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
+    save(store, read, kept | failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
     entries |= read
     failing = failures | failed
     checked_now = {source: {field: value for field, value in entries[source].items() if field not in ("replies", "names_changed_at")}
                    | {"claims": [claim for claim in entries[source]["claims"] if claim["project"] in named[source]]}
                    for source in named if source in entries}
     return {"stage": current, "sources": checked_now,
-            "failures": {source: failing[source] for source in named if source in failing and source not in read}}, {
+            "failures": {source: failing[source] for source in named if source in failing and (source not in read or changed(source))}}, {
         "claims_dropped": dropped,
         "claims_remaining": sum(waiting(source, failing) for source in named),
         "claims_error": error, **refused}, {"claims_error": error, **logged} if error else None
