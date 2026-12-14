@@ -1263,6 +1263,9 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
         if not any(claim.attribute in EVIDENCE for claim in stated) or all(
                 names_no_project(name, documented) for name in (*names, *titles)):
             continue
+        formal = {claim.alike for claim in stated if claim.attribute == "formal_name"}
+        # Bizmap titles a row by its first name: a formal name's, then a 사업's, and a number or a code last.
+        names = sorted(names, key=lambda name: (name_key(name) not in formal, names_no_project(name, documented)))
         within = sorted(set().union(*(held[name] for name in names)), key=order.__getitem__)
         if not typed.intersection(names):  # Only OCR read every name, which may be garbled readings of a real one.
             ocr_only.append({"names": names, "sources": [{"url": records[source]["url"], "title": records[source]["title"]}

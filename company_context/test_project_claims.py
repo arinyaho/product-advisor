@@ -1641,9 +1641,19 @@ def test_a_name_that_names_no_사업_with_a_formal_name_that_does_is_listed(tmp_
     assert listed_names(tmp_path, profile, [name], formal, record=THREAD) == [[name]]
 
 
+def test_a_row_names_its_formal_name_first_then_names_and_numbers_or_codes_last(tmp_path, profile):
+    (tmp_path / "numbered").mkdir(), (tmp_path / "coded").mkdir()
+    numbered = ("RS-2024-00123456", "하천 수위 예측 RS-2024-00123456", "가온 하천 수위 예측 과제")
+    formal = ("RS-2024-00123456", "formal_name", "가온 하천 수위 예측 과제", "RS-2024-00123456 과제명: 가온 하천 수위 예측 과제")
+    assert listed_names(tmp_path / "numbered", profile, numbered, formal) == [
+        ["가온 하천 수위 예측 과제", "하천 수위 예측 RS-2024-00123456", "RS-2024-00123456"]]
+    alias = ("B-1", "alias", "하천 관측 고도화", "B-1(하천 관측 고도화)")
+    assert listed_names(tmp_path / "coded", profile, ("B-1", "하천 관측 고도화"), alias) == [["하천 관측 고도화", "B-1"]]
+
+
 def test_a_name_that_is_only_a_과제번호_joins_the_row_carrying_it(tmp_path, profile):
     names = ("RS-2024-00123456", "하천 수위 예측 RS-2024-00123456")
-    assert listed_names(tmp_path, profile, names) == [sorted(names)]
+    assert listed_names(tmp_path, profile, names) == [[names[1], names[0]]]
 
 
 @pytest.mark.parametrize("name", ("HTTP 5xx 장애 대응 용역", "20XX 가온 박람회 운영 용역", "OO-Link 연동 용역", "○ 가온 실증 과제"))
@@ -1707,7 +1717,7 @@ def test_a_과제번호_in_a_formal_name_or_an_alias_joins_the_name_carrying_it(
     names = ("하천 수위 예측", "RS-2024-00123456 과제")
     value = "하천 수위 예측 기술 개발(RS-2024-00123456)"
     quote = f"{names[0]}의 정식 명칭은 {value}이다."
-    assert listed_names(tmp_path, profile, names, (names[0], attribute, value, quote)) == [sorted(names)]
+    assert listed_names(tmp_path, profile, names, (names[0], attribute, value, quote)) == [list(names)]
 
 
 @pytest.mark.parametrize("organization", (FORMAL.removesuffix("사업"), "제조-문서 검색 플랫폼 개발 과제", SHORT),
@@ -3206,7 +3216,7 @@ def test_a_listed_value_other_than_a_list_of_names_is_refused(tmp_path, listed):
 
 def test_a_project_named_in_text_ocr_read_that_joins_a_project_named_elsewhere_is_listed_under_the_joined_row(tmp_path, profile):
     assert scanned_listed(tmp_path, profile, [DOCUMENT, scanned_document()], joined=[[FORMAL, SCANNED]]) == [
-        sorted([FORMAL, SHORT, SCANNED])]
+        [FORMAL, SCANNED, SHORT]]
 
 
 def test_a_project_whose_chunk_holds_text_ocr_did_not_read_is_listed(tmp_path, profile):
