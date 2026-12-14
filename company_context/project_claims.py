@@ -109,9 +109,14 @@ LOOSE_DOT = re.compile("(?<![0-9])\u00b7|\u00b7(?![0-9])")  # A dot between two 
 # 출원번호 10-2024-0123456.
 IDENTIFIER = re.compile(r"제?([0-9a-z_./#:-]+)호?")
 NUMBER_WORDS = re.compile("(?:특허|출원|등록|과제|고유|관리|번호|료)+:?")
-PAPERWORK = re.compile(r"(?:출원(?:견적)?|등록료납부|대리인수수료|oa답변서(?:제출)?|번역문제출|특허비용)건?$"
-                       r"|출원(?:번호)?:?제?(?:[0-9][./,-]?){8,}호?$|^공고(?:번호)?:?제?[0-9][0-9-]*호?$")
-ONE_CODE, WORK_PACKAGE = re.compile(r"[a-z][a-z0-9]*-[0-9]+(?:-[0-9]+)*"), re.compile(r"wp-?[0-9]+(?:-[0-9]+)*")
+# Patent paperwork is matched on the name with single spaces, so 출원 counts only after a space or a patent word (배출원 does
+# not) and a patent number is one of the shapes 10-2024-0123456, 17/123,456 and 22 123 456.1 - 1234.
+PATENT_NUMBER = r"(?<![0-9])(?:[1-4]0-(?:19|20)[0-9]{2}-[0-9]{7}|[0-9]{2}/[0-9]{3},?[0-9]{3}|[0-9]{2} ?[0-9]{3} ?[0-9]{3}\.[0-9](?: ?- ?[0-9]{4})?)(?![0-9])"
+FILING = r"(?:^|(?<=\s)|(?<=특허)|(?<=국제)|(?<=해외)|(?<=pct))출원"
+PAPERWORK = re.compile(rf"(?:{FILING}|등록료 ?납부|대리인 ?수수료|(?<![a-z])oa ?답변서(?: ?제출)?|청구항 ?번역문 ?제출"
+                       rf"|(?=.*{PATENT_NUMBER}).*{FILING} ?견적|(?=.*(?:[0-9] ?월|{PATENT_NUMBER})).*특허 ?비용)(?: ?건)?$"
+                       rf"|{FILING}(?: ?번호)?:? ?제? ?{PATENT_NUMBER} ?호?$|^공고(?: ?번호)?:? ?제? ?[0-9][0-9-]*호?$")
+ONE_CODE, WORK_PACKAGE = re.compile(r"[a-z][a-z0-9]+-[0-9]+(?:-[0-9]+)*"), re.compile(r"wp-?[0-9]+(?:-[0-9]+)*")
 TAIL = re.compile(r"(?:\([^()]*\)|\[[^\[\]]*\])+$")
 SHORT_NAME = 3
 # A generic name names no one 사업, so it is not listed and joins nothing: a name empty once compared, a bare generic word,
@@ -268,8 +273,9 @@ def names_no_project(name, documented):
     """`documented` tells whether a document names the group, whose short name is then a 사업's own."""
     name = "".join(character for character in name if unicodedata.category(character) != "Cf")  # As U+200B or U+FEFF.
     words = re.sub(DASH, "-", unicodedata.normalize("NFKC", name)).casefold().split()
+    spaced = " ".join(re.sub(DASH, "-", MARKS.sub("", unicodedata.normalize("NFKC", name))).casefold().split())
     return (numbered_only(name) or not documented and len(spelling(name)) <= SHORT_NAME
-            or PAPERWORK.search(spelling(name)) is not None or len(words) == 1 and ONE_CODE.fullmatch(words[0]) is not None
+            or PAPERWORK.search(spaced) is not None or len(words) == 1 and ONE_CODE.fullmatch(words[0]) is not None
             or bool(words) and WORK_PACKAGE.fullmatch(words[0]) is not None
             and not TAIL.sub("", spelling(name)).endswith(SUFFIXES))
 
@@ -1264,8 +1270,8 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
                 names_no_project(name, documented) for name in (*names, *titles)):
             continue
         formal = {claim.alike for claim in stated if claim.attribute == "formal_name"}
-        # Bizmap titles a row by its first name: a formal name's, then a 사업's, and a number or a code last.
-        names = sorted(names, key=lambda name: (name_key(name) not in formal, names_no_project(name, documented)))
+        # Bizmap titles a row by its first name: a formal name's, then a 사업's, and a number, a code or a short name last.
+        names = sorted(names, key=lambda name: (name_key(name) not in formal, names_no_project(name, False)))
         within = sorted(set().union(*(held[name] for name in names)), key=order.__getitem__)
         if not typed.intersection(names):  # Only OCR read every name, which may be garbled readings of a real one.
             ocr_only.append({"names": names, "sources": [{"url": records[source]["url"], "title": records[source]["title"]}
