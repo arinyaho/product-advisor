@@ -278,8 +278,8 @@ def numbered_only(name):
 
 
 def patent_paperwork(name):
-    """A formal name claim lists no such name unless it ends as a 사업's name does, since the model reads a patent's invention
-    title as its formal name."""
+    """A formal name claim lists no such name unless it ends in 사업 or 과제, since the model reads a patent's invention title
+    as its formal name."""
     spaced = " ".join(re.sub(DASH, "-", MARKS.sub("", unicodedata.normalize("NFKC", name))).casefold().split())
     quote, cost = QUOTE.search(spaced) is not None, COST.search(spaced) is not None
     return (PAID.search(spelling(name)) is not None or PAPERWORK.search(spaced) is not None
@@ -456,15 +456,15 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     # Each entry checked again is journaled and counted as a finished read is, so a stopped batch keeps it and a caller sees
     # the stage move while it sends no call.
     # An entry kept for changed names takes the time the stage first found the change, which orders the reads, and loses it
-    # once its names are the source's again. It keeps its source's failure until the source is read, since the journal and the
-    # last save end the failures of every source whose entry they take.
+    # once its names are the source's again. Either way it keeps its source's failure until the source is read, since the
+    # journal and the last save end the failures of every source whose entry they take.
     read, kept = {}, {}
     for source, entry in entries.items():
         marked = changed(source) != ("names_changed_at" in entry)
         if marked:
             entries[source] = entry = {field: value for field, value in entry.items() if field != "names_changed_at"} | (
                 {"names_changed_at": datetime.now(timezone.utc).isoformat()} if changed(source) else {})
-        if source in held["failures"] and changed(source):
+        if source in held["failures"] and (changed(source) or marked):
             kept[source] = held["failures"][source]
         if entry.get("read") == reading and entry["stage"] != current:
             read[source] = check(entry, source)
@@ -583,7 +583,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
                    | {"claims": [claim for claim in entries[source]["claims"] if claim["project"] in named[source]]}
                    for source in named if source in entries}
     return {"stage": current, "sources": checked_now,
-            "failures": {source: failing[source] for source in named if source in failing and (source not in read or changed(source))}}, {
+            "failures": {source: failing[source] for source in named if source in failing and (source not in read or source in kept)}}, {
         "claims_dropped": dropped,
         "claims_remaining": sum(waiting(source, failing) for source in named),
         "claims_error": error, **refused}, {"claims_error": error, **logged} if error else None
@@ -1323,7 +1323,7 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
         documented = any(records[source]["source_type"] in DOCUMENT_TYPES and approved(records[source])
                          for name in names for source in held[name])
         shaped = {name: shaped_no_project(name) for name in (*names, *titles)}
-        formal_project = any(without_tail(spelling(claim.value)).endswith(SUFFIXES)
+        formal_project = any(without_tail(spelling(claim.value)).endswith(OWN_SUFFIXES)
                              for claim in stated if claim.attribute == "formal_name")
         if not any(claim.attribute in EVIDENCE for claim in stated) or all(
                 shaped[name] or short(name, documented) for name in (*names, *titles)) or (

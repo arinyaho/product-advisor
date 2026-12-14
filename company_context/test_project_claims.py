@@ -1951,6 +1951,25 @@ def test_a_source_whose_names_change_back_loses_the_time_they_changed(tmp_path, 
     assert "names_changed_at" not in json.loads(store.read_text())["entries"][document["source_id"]]
 
 
+def test_a_source_whose_names_change_back_keeps_its_failure_for_them(tmp_path, profile, monkeypatch):
+    document, water = carrying(), other_document(f"{WATER} 발주처: 나래시청.", identity="Water-2")
+    models, _ = typing("Organization", stating(GRID_ORDERED, RIVER_ORDERED))
+    first, _ = build(tmp_path, "generation-1", [document], models, profile)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + " ")
+    models, _ = typing("Project", unreachable)
+    second, _ = build(tmp_path, "generation-2", [water, document], models, profile, previous=first)
+    store = tmp_path / graph.CLAIM_STORE
+    held = json.loads(store.read_text())  # Two builds failed to read the source for its first names under the new prompt.
+    source = document["source_id"]
+    held["failures"][source] |= {"names": held["entries"][source]["names"], "error": "claim_reply_cut_off", "failed_reads": 2,
+                                 "build": "older"}
+    store.write_text(json.dumps(held, ensure_ascii=False))
+    monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)  # A never-read source takes the batch, so this one waits.
+    models, _ = typing("Organization", unreachable)
+    third, _ = build(tmp_path, "generation-3", [carrying("Carrying-9"), document], models, profile, previous=second)
+    assert [failed["failed_reads"] for failed in listed(third, models, profile)["failed_sources"]] == [2]
+
+
 def test_a_source_cannot_join_or_rename_a_project_it_does_not_name(tmp_path, profile):
     poc = "신규 챗봇 PoC"
     renamed = f"{poc}(이하 제조문서)의 정식 명칭은 사내 챗봇 실증사업이다."
