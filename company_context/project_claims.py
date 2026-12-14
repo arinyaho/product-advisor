@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 import fcntl
 import inspect
+from itertools import combinations
 import json
 import os
 from pathlib import Path
@@ -102,22 +103,21 @@ FORMALITY = {"docs": 0, "upload": 0, "notion": 1, "slack": 2}
 # these attributes so a caller can tell which values keep a row listed. Sources write one 사업 with or without the trailing
 # SUFFIXES, as 가온 실증 용역 계약의 건, and with any middle dot or none. A participant is the 사업 itself only when its name
 # equals the 사업's less OWN_SUFFIXES, so 가온소프트 계약 keeps 가온소프트 as its participant.
-EVIDENCE, SUFFIXES, OWN_SUFFIXES = ("client", "participant_org", *AMOUNTS), ("의건", "계약", "용역", "사업", "과제"), ("사업", "과제")
+EVIDENCE, SUFFIXES, OWN_SUFFIXES = ("client", "participant_org", *AMOUNTS), ("의건", "계약건", "계약", "용역", "사업", "과제"), ("사업", "과제")
 MIDDLE_DOTS = re.compile("[\u00b7\u119e\u2022\u2027\u2219\u22c5\u30fb]")  # NFKC has already folded ㆍ to ᆞ and ･ to ・.
 LOOSE_DOT = re.compile("(?<![0-9])\u00b7|\u00b7(?![0-9])")  # A dot between two digits separates, as in 1·2공구.
 # A name whose words are only identifiers (a patent, Jira, trial registry or 과제 number) and NUMBER_WORDS names no 사업, as
 # 출원번호 10-2024-0123456.
 IDENTIFIER = re.compile(r"제?([0-9a-z_./#:-]+)호?")
 NUMBER_WORDS = re.compile("(?:특허|출원|등록|과제|고유|관리|번호|료)+:?")
-# Other names of no 사업: patent paperwork (an application, a registration fee, a patent firm's fee, an office action reply)
-# or an announcement number, as `name_key` writes the name; a first word that codes a work package or sub-task (WP3, B3-2) in
-# a name that does not end, before a bracketed tail, in one of SUFFIXES; an issue-tracker ticket, a key that starts a title
-# without Hangul and a tag of one word in brackets; and, in a group no document the caller may read names, a name of
-# SHORT_NAME characters or fewer, a nickname or a vendor's name.
-PAPERWORK = re.compile(r"출원$|등록료납부|대리인수수료|oa답변서|공고(?:번호)?:?제?[0-9][0-9-]*호?$")
-WORK_PACKAGE = re.compile(r"(?:wp-?[0-9]+|[a-uw-z][0-9]+-[0-9]+)(?:-[0-9]+)*")
-TICKET_KEY = re.compile(r"[A-Z][A-Z0-9]+-[0-9]+(?![A-Za-z0-9-])")
-TAG, HANGUL = re.compile(r"\[[^\]\s]+\]"), re.compile("[가-힣]")
+# Other names of no 사업, each matched only where nothing else a 사업 is called could match: a name, as `spelling` writes it,
+# that ends in patent paperwork (an application, a registration fee, a patent firm's fee, an office action reply) or is an
+# announcement number alone; a name that is one code alone, a work package's (B3-2) or a ticket's key (GAON-412); a name
+# whose first word codes a work package (WP3) and that does not end, before a bracketed tail, in one of SUFFIXES; and, in a
+# group no document the caller may read names, a name of SHORT_NAME characters or fewer, a nickname or a vendor's name.
+PAPERWORK = re.compile(r"(?:출원|등록료납부|대리인수수료|oa답변서)건?$|^공고(?:번호)?:?제?[0-9][0-9-]*호?$")
+ONE_CODE, WORK_PACKAGE = re.compile(r"[a-z][a-z0-9]+-[0-9]+(?:-[0-9]+)*"), re.compile(r"wp-?[0-9]+(?:-[0-9]+)*")
+TAIL = re.compile(r"(?:\([^()]*\)|\[[^\[\]]*\])+$")
 SHORT_NAME = 3
 # A generic name names no one 사업, so it is not listed and joins nothing: a name empty once compared, a bare generic word,
 # or a word a document uses for a 사업 it has already named (본 사업, 해당 과제, 이번 용역), which every document uses for its own.
@@ -271,12 +271,11 @@ def numbered_only(name):
 
 def names_no_project(name, documented):
     """`documented` tells whether a document names the group, whose short name is then a 사업's own."""
-    stated = unicodedata.normalize("NFKC", name)
+    words = re.sub(DASH, "-", unicodedata.normalize("NFKC", name)).casefold().split()
     return (numbered_only(name) or not documented and len(spelling(name)) <= SHORT_NAME
-            or PAPERWORK.search(name_key(name)) is not None
-            or WORK_PACKAGE.fullmatch(re.sub(DASH, "-", stated).casefold().split()[0]) is not None
-            and not re.sub(r"\([^()]*\)$", "", spelling(name)).endswith(SUFFIXES)
-            or TICKET_KEY.match(stated) is not None and TAG.search(stated) is not None and not HANGUL.search(stated))
+            or PAPERWORK.search(spelling(name)) is not None or len(words) == 1 and ONE_CODE.fullmatch(words[0]) is not None
+            or bool(words) and WORK_PACKAGE.fullmatch(words[0]) is not None
+            and not TAIL.sub("", spelling(name)).endswith(SUFFIXES))
 
 
 def placeholder(name):
@@ -950,7 +949,9 @@ def resolved(claims, names):
 
 
 def groups(names, claims, named, declared):
-    """`declared` holds the name lists a person declared one 사업 each; a name no longer among `names` joins nothing."""
+    """`declared` holds the name lists a person declared one 사업 each; a name no longer among `names` joins nothing. One
+    과제번호 or one declared list joins names outright; alike names join unless both sides state a total period and no two of
+    their periods overlap, and a side that states none joins the alike sides that do only when they are one 사업."""
     parent = {name: name for name in names}
 
     def find(name):
@@ -962,25 +963,48 @@ def groups(names, claims, named, declared):
     def join(first, second):
         parent[find(first)] = find(second)
 
-    keys, alike, numbered, formal = {name: name_key(name) for name in names}, {}, {}, {}
+    keys, numbered, alike, pairs, periods = {name: name_key(name) for name in names}, {}, {}, set(), {}
     for name in names:
-        join(alike.setdefault(keys[name], name), name)
+        alike.setdefault(("name", keys[name]), set()).add(name)
         if len(numbers := grant_numbers(name)) == 1:
             join(numbered.setdefault(*numbers, name), name)
     for claim in claims:
+        if claim.attribute == "total_period":
+            periods.setdefault(claim.project, []).append((claim.value["start"], claim.value["end"]))
         if claim.attribute not in ("formal_name", "alias") or generic(claim.value):
             continue
         if len(numbers := grant_numbers(claim.value)) == 1:
             join(numbered.setdefault(*numbers, claim.project), claim.project)
         if claim.attribute == "formal_name":
-            join(formal.setdefault(claim.alike, claim.project), claim.project)
+            alike.setdefault(("formal", claim.alike), set()).add(claim.project)
         for name in named[claim.source_id]:  # A claim joins an entity only through a name its own source gives.
             if name in parent and keys[name] == claim.alike:
-                join(claim.project, name)
+                pairs.add((claim.project, name))
     for one in declared:
         present = [name for name in one if name in parent]
         for name in present[1:]:
             join(present[0], name)
+    # Every alike join is judged on the groups the outright joins left, so the order of names and claims changes no group.
+    stated = {}
+    for name, spans in periods.items():
+        stated.setdefault(find(name), []).extend(spans)
+    for bucket in alike.values():
+        pairs.update(combinations(sorted(bucket), 2))
+    edges = {(find(first), find(second)) for first, second in pairs if find(first) != find(second)}
+    for first, second in edges:
+        if first in stated and second in stated and any(
+                start <= other_end and other_start <= end for start, end in stated[first] for other_start, other_end in stated[second]):
+            join(first, second)
+        elif first not in stated and second not in stated:
+            join(first, second)
+    reach = {}
+    for first, second in edges:
+        for undated, dated in ((first, second), (second, first)):
+            if undated not in stated and dated in stated:
+                reach.setdefault(find(undated), set()).add(find(dated))
+    for undated, dated in reach.items():
+        if len(dated) == 1:
+            join(undated, *dated)
     grouped = {}
     for name in sorted(names):
         grouped.setdefault(find(name), []).append(name)

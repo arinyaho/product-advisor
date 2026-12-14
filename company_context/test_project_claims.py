@@ -1521,6 +1521,40 @@ def test_a_name_without_a_client_joins_alike_names_of_two_clients(tmp_path, prof
                 funded) == [["하천 예측", "하천 예측 과제", "하천 예측 용역"]]
 
 
+def lasting(name, start, end):
+    period = f"{name} 사업기간: {start.replace('-', '.')} ~ {end.replace('-', '.')}"
+    return name, "total_period", {"start": start, "end": end}, period
+
+
+def test_alike_names_whose_stated_periods_do_not_overlap_are_two_rows_and_a_name_alike_to_both_joins_neither(tmp_path, profile):
+    apart = (ordered("가온 하천 관측 용역", "가온시청"), lasting("가온 하천 관측 용역", "2024-01-01", "2024-12-31"),
+             ordered("가온 하천 관측 사업", "가온시청"), lasting("가온 하천 관측 사업", "2026-01-01", "2026-12-31"))
+    for case in ("apart", "between", "overlapping"):
+        (tmp_path / case).mkdir()
+    assert rows(tmp_path / "apart", profile, *apart) == [["가온 하천 관측 사업"], ["가온 하천 관측 용역"]]
+    assert rows(tmp_path / "between", profile, *apart, ordered("가온 하천 관측 계약 건", "가온시청")) == [
+        ["가온 하천 관측 계약 건"], ["가온 하천 관측 사업"], ["가온 하천 관측 용역"]]
+    overlapping = (ordered("가온 하천 관측 용역", "가온시청"), lasting("가온 하천 관측 용역", "2024-01-01", "2026-03-31"),
+                   ordered("가온 하천 관측 사업", "미래기술진흥원"), lasting("가온 하천 관측 사업", "2026-01-01", "2026-12-31"),
+                   ordered("가온 하천 관측 계약 건", "가온시청"))
+    assert rows(tmp_path / "overlapping", profile, *overlapping) == [
+        ["가온 하천 관측 계약 건", "가온 하천 관측 사업", "가온 하천 관측 용역"]]
+
+
+def test_alike_names_are_grouped_by_their_periods_whatever_order_the_names_and_claims_come_in():
+    stated = {"가온 관측 사업": ("2024-01-01", "2024-12-31"), "가온 관측 용역": ("2026-01-01", "2026-12-31"),
+              "가온 관측 과제": ("2024-06-01", "2026-06-30"), "가온 관측": None, "누리 관측 사업": ("2024-01-01", "2024-12-31"),
+              "누리 관측 용역": ("2026-01-01", "2026-12-31"), "누리 관측": None}
+    found = [claims.filing(claims.Claim("docs:1", "chunk-1", name, "total_period", {"start": start, "end": end}, "기간"))
+             for name, period in stated.items() if period for start, end in [period]]
+    expected = [["가온 관측", "가온 관측 과제", "가온 관측 사업", "가온 관측 용역"], ["누리 관측"], ["누리 관측 사업"], ["누리 관측 용역"]]
+    for seed in range(20):
+        names, shuffled = list(stated), list(found)
+        random.Random(seed).shuffle(names)
+        random.Random(seed).shuffle(shuffled)
+        assert claims.groups(names, shuffled, {"docs:1": names}, []) == expected
+
+
 def test_formal_names_that_differ_only_by_a_suffix_join_whatever_their_clients(tmp_path, profile):
     formal = [(name, "formal_name", value, f"{name} 사업명: {value}") for name, value in
               (("누리 하천", "누리 하천 예측 과제"), ("가온 하천", "누리 하천 예측 용역"))]
@@ -1548,7 +1582,15 @@ def test_a_participant_named_as_the_project_before_a_suffix_other_than_사업_or
                                   "v2.0 플랫폼 고도화", "v3-1 정산 개편", "Q7.2 하천 관측", "Q7-2 해양 관측 과제", "x86-64 포팅 용역",
                                   "R2-1 수소 충전 실증 사업", "[GAONLAB] NARAE-7 Harbor Data Platform", "R2-1 수소 충전 실증 계약",
                                   "R2-1 수소 충전 실증 용역 계약의 건", "R2-1 수소 충전 실증 사업(2차)", "R2–1 수소 충전 실증 사업",
-                                  "NOVA-21 [Phase 2] Harbor Response Platform"))
+                                  "NOVA-21 [Phase 2] Harbor Response Platform", "x86-64 서버 이관 지원", "i9-13900 서버 구매",
+                                  "H2-2026 수소도시 실증", "G20-2026 정상회의 지원", "K9-2 성능개량", "R2-1 수소 충전 실증",
+                                  "K2-1 해상 관측 플랫폼 구축", "C1-1 가온센터 구축 사업단", "R2-1 수소 충전 실증 사업 [2차]",
+                                  "R2-1 수소 충전 실증 사업(1단계)(2026)", "R2-1 수소 충전 실증 사업 2차년도", "B3-2 열지도 정합 검증",
+                                  "WP3 가온 모듈 실증 사업 [2차]", "글로벌 IP 공동 출원 사업", "해외 특허 출원 과제", "누리청 전자출원 사업",
+                                  "가온 실증 지원사업 공고 2026-12", "가온 플랫폼 구축 공고 제2026-15호", "누리부 공고 제2024-0123호",
+                                  "가온 OA답변서 자동화 솔루션 구축", "가온 대리인수수료 지원사업", "가온 OA 답변서 작성 지원 용역",
+                                  "등록료 납부 대행 용역", "NOVA-21 [Phase2] Harbor Response Platform", "ARGO-3 [KR] Harbor Data Platform",
+                                  "HORIZON-2025 [EU] Data Space Pilot"))
 def test_a_name_with_a_word_that_is_not_a_number_is_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == [[name]]
 
@@ -1566,11 +1608,10 @@ def test_a_name_that_is_only_a_patent_reference_jira_or_registry_number_is_not_l
     assert listed_names(tmp_path, profile, [name]) == []
 
 
-@pytest.mark.parametrize("name", ("가온 화분 급수 장치 특허 출원", "10-2024-0123456 등록료 납부", "P24-0123KR 대리인수수료",
-                                  "OA 답변서 10-2024-0123456", "누리부 공고 제2024-0123호", "공고 제2024-0124호", "공고번호 2024-0125",
-                                  "WP3 가온 모듈 시제품 개발", "B3-2 열지도 정합 검증", "B3–2 열지도 정합 검증",
-                                  "GAON-412 [FE] Fix heatmap legend overflow"))
-def test_a_name_of_patent_paperwork_an_announcement_number_a_work_package_or_a_ticket_is_not_listed(tmp_path, profile, name):
+@pytest.mark.parametrize("name", ("가온 화분 급수 장치 특허 출원", "가온 화분 특허 출원 건", "10-2024-0123456 등록료 납부",
+                                  "P24-0123KR 대리인수수료", "10-2024-0123456 OA 답변서", "공고 제2024-0124호", "공고번호 2024-0125",
+                                  "WP3 가온 모듈 시제품 개발", "WP-2 가온 모듈 검증", "B3-2", "B3–2", "GAON-412"))
+def test_a_name_of_patent_paperwork_an_announcement_number_a_work_package_or_a_ticket_key_is_not_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == []
 
 
@@ -1590,7 +1631,7 @@ def test_a_short_name_is_listed_for_a_document_only_when_the_caller_may_read_tha
         assert listed(root, models, profile)["projects"] == []
 
 
-@pytest.mark.parametrize("name", ("누리샘", "B3-2 열지도 정합 검증", "누리부 공고 제2024-0123호"))
+@pytest.mark.parametrize("name", ("누리샘", "B3-2", "공고 제2024-0123호"))
 def test_a_name_that_names_no_사업_with_a_formal_name_that_does_is_listed(tmp_path, profile, name):
     formal = (name, "formal_name", "가온 열지도 구축 사업", f"{name} 사업명: 가온 열지도 구축 사업")
     assert listed_names(tmp_path, profile, [name], formal, record=THREAD) == [[name]]
