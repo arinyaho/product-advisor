@@ -208,7 +208,7 @@ class ModelSettingsFailure(ValueError):
 
 
 class ProjectEvidenceMissing(Exception):
-    """A generation built before builds wrote what its Projects lists read; `write-project-evidence` writes it."""
+    pass
 
 
 class BuildProcessRestart(Exception):
@@ -711,7 +711,6 @@ async def write_project_evidence(root, corpus, rag):
 
 
 def requested(root, request, profile):
-    """The request's models and its exclusions."""
     exclude = request.get("exclude", [])
     if not isinstance(exclude, list) or not all(isinstance(source, str) for source in exclude):
         raise context.InvalidQuery("exclude must be a list of source IDs")
@@ -723,8 +722,6 @@ def requested(root, request, profile):
 
 @asynccontextmanager
 async def opened(root, request, *, profile, generation=None):
-    """Yield the request's models, its exclusions and `generation`, or the generation at `root` opened for this request alone;
-    either holds a `corpus` and a `rag`."""
     models, exclude = requested(root, request, profile)
     with context.calling(models):
         if generation:
@@ -870,9 +867,7 @@ def rename_ranged_documents(root):
 
 
 async def write_missing_project_evidence(root):
-    """Bizmap's upgrade runs it on each published generation; it can go once every installation has run it. It writes a
-    missing file or one of another format, opening the graph with the generation's own model settings and calling no model,
-    and refuses a generation that search refuses for its model settings with the same code."""
+    """Bizmap's upgrade runs it on each published generation; it can go once every installation has run it."""
     with suppress(AttributeError, FileNotFoundError, ValueError):
         if json.loads((root / PROJECT_EVIDENCE).read_bytes()).get("format") == project_claims.EVIDENCE_FORMAT:
             return {"written": False}

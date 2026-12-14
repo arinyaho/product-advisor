@@ -259,7 +259,6 @@ def test_a_previous_generation_without_a_profile_id_is_invalid_for_build_batch(t
 
 
 def fake_building(effect=None, corpus=None, rag=None):
-    """Stands in for the graph a build makes, and so for the file of what Projects lists read that the build derives from it."""
     @asynccontextmanager
     async def building(*args, **kwargs):
         building.calls.append(SimpleNamespace(args=args, kwargs=kwargs))

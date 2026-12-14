@@ -1071,7 +1071,6 @@ def joined(claims):
 # The shape of project-evidence.json and the code of the values it stores for each claim; a change to either takes a new
 # number, and a list answers a file of another number as missing until a build or write-project-evidence writes it again.
 EVIDENCE_FORMAT = 1
-# The fields of a record that a Projects list and its access check read.
 RECORD_FIELDS = ("source_id", "source_type", "record_kind", "url", "title", "updated_at", "provider_scope")
 
 
@@ -1084,9 +1083,9 @@ class Filed(NamedTuple):
     value: str | int | dict
     quote: str
     unit_quote: str | None
-    key: str  # value_key(value)
-    own: str | None  # own_key of the organisation it names: a participant's, a budget's holder or a researcher's
-    spelled: str | None  # spelling(value) of a client, formal name or alias
+    key: str
+    own: str | None
+    spelled: str | None
 
 
 def filing(claim: Claim) -> Filed:
@@ -1149,8 +1148,7 @@ async def evidence(corpus, rag, claimed: Claims) -> Evidence:
 
 
 def stored(held: Evidence):
-    """`held` as JSON values, which `loaded` reads back. A claim is the list of its fields after the source it is filed under,
-    which reads faster than an object."""
+    """A claim is the list of its fields after the source it is filed under, which reads faster than an object."""
     return {"format": EVIDENCE_FORMAT} | held._replace(
         sources={name: sorted(sources) for name, sources in held.sources.items()},
         typed={name: sorted(sources) for name, sources in held.typed.items()},
@@ -1158,7 +1156,6 @@ def stored(held: Evidence):
 
 
 def loaded(value) -> Evidence | None:
-    """None for a file of another format."""
     if value.pop("format", None) != EVIDENCE_FORMAT:
         return None
     return Evidence(**value | {"sources": {name: set(sources) for name, sources in value["sources"].items()},
