@@ -46,7 +46,6 @@ def points(n):
 
 
 def dsn(database):
-    """The POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER and POSTGRES_PASSWORD that LightRAG reads, for a throwaway server."""
     env = os.environ
     user, password = (quote(env[key], safe="") for key in ("POSTGRES_USER", "POSTGRES_PASSWORD"))
     return f"postgresql://{user}:{password}@{env['POSTGRES_HOST']}:{env['POSTGRES_PORT']}/{database}"
@@ -107,7 +106,6 @@ async def main():
     if len(sys.argv) > 3:
         print(json.dumps(out, indent=1))
         return
-    # Incremental inserts into the indexed table: one batch's new vectors.
     extra = points(10_000)
     out["insert_10k_s"] = await load(db, "a", N, extra)
     t = time.perf_counter()
@@ -116,7 +114,6 @@ async def main():
     t = time.perf_counter()
     await db.execute("VACUUM v")
     out["vacuum_after_delete_s"] = time.perf_counter() - t
-    # A second graph or generation of the same size in the same table and index.
     out["load_b_s"] = await load(db, "b", 10 * N, points(N))
     out["filtered"] = {}
     for iterative in ("off", "strict_order", "relaxed_order"):

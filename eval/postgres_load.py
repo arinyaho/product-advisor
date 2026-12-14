@@ -14,7 +14,6 @@ from lightrag.kg.postgres_impl import _PendingPGVectorDoc
 from lightrag.utils import EmbeddingFunc
 
 def dsn(database):
-    """The POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER and POSTGRES_PASSWORD that LightRAG reads, for a throwaway server."""
     env = os.environ
     user, password = (quote(env[key], safe="") for key in ("POSTGRES_USER", "POSTGRES_PASSWORD"))
     return f"postgresql://{user}:{password}@{env['POSTGRES_HOST']}:{env['POSTGRES_PORT']}/{database}"
@@ -60,7 +59,6 @@ async def answers(rag, queries):
     for q in queries:
         data = (await rag.aquery_data(q, param=QueryParam(mode="mix", top_k=10, chunk_top_k=5, enable_rerank=False,
                                                           ll_keywords=[q], hl_keywords=[q])))["data"]
-        # In rank order: the same records in another order would rank passages differently.
         out.append({"entities": [r["entity_name"] for r in data.get("entities", [])],
                     "relations": [(r["src_id"], r["tgt_id"]) for r in data.get("relationships", [])],
                     "chunks": [r["content"] for r in data.get("chunks", [])]})

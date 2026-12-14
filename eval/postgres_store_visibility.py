@@ -13,7 +13,6 @@ from lightrag import LightRAG
 from lightrag.utils import EmbeddingFunc
 
 def dsn(database):
-    """The POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER and POSTGRES_PASSWORD that LightRAG reads, for a throwaway server."""
     env = os.environ
     user, password = (quote(env[key], safe="") for key in ("POSTGRES_USER", "POSTGRES_PASSWORD"))
     return f"postgresql://{user}:{password}@{env['POSTGRES_HOST']}:{env['POSTGRES_PORT']}/{database}"
