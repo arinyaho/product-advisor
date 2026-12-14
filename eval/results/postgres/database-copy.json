@@ -1,0 +1,10 @@
+{
+  "postgres": "17 (official image, pinned by digest), max_wal_size=8GB, checkpoint_timeout=30min, data on the container's overlay filesystem",
+  "source": "database src: one table t (id int primary key, b text with STORAGE EXTERNAL), 350,000 rows of repeat(md5(i::text), 190), checkpointed",
+  "source_size_mb": 2798,
+  "create_database_template_wal_log_s": 6.31,
+  "create_database_template_file_copy_s": 3.36,
+  "create_table_as_into_another_schema_s": 13.43,
+  "template_with_another_session_connected": "ERROR: source database \"src\" is being accessed by other users",
+  "postgres_18_file_copy_method": "copy, clone (if supported by OS), from postgresql.conf.sample of the official postgres:18 image"
+}
