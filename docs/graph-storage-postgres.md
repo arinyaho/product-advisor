@@ -13,6 +13,7 @@ Bizmap graphs (each workspace's unified graph and each audience's knowledge base
 | Moving production | Decided: load each published generation's stores into Postgres with their stored vectors, calling no model. About 2 hours of downtime and a disk peak of about 60 GB for the unified graph. |
 | HNSW | `m = 16`, `ef_construction = 64`, `hnsw.ef_search = 200`, `hnsw.iterative_scan = strict_order`: recall@40 0.98 against exact search on public text embeddings, confirmed at production scale by passage comparison before the move. Keep 2,560-dimension `halfvec`. |
 | Read latency | Engine time of a search, model round trip excluded, under 1 s in a warm process and under 2.5 s in a new one, flat in graph size. |
+| Alternative | A database per generation, #50's own model, compared under [A database per generation](#a-database-per-generation) and recommended there; the owner decides before step 1. |
 | Operations | A `postgres` service on Bizmap's internal network that only the engine connects to, separate administrator, writer and reader roles, transaction timeouts, a nightly dump per graph database whose snapshot is taken under a brief publication lock. |
 
 Measurements ran on a shared multi-core Linux server, Postgres 17.11 with pgvector 1.0.0 from the PGDG packages on the official `postgres:17` image, asyncpg 0.32 and Python 3.12. Scripts and raw outputs are listed under [Evidence](#evidence).
@@ -179,6 +180,27 @@ A read runs every query on its one held connection, so the queries LightRAG issu
 2. **Bizmap.** The issue to file once this design settles, "Run graph storage on Postgres": the `postgres` service and pinned image reachable only from the engine, the three roles and their password files in the engine's settings root, the `vector` extension in `template1`, `graph-database create` with the graph, `drop` before every withdrawal of a publication, every build from scratch (including `run_graph_batches`' own decision) and every removal of a graph root, `sweep` at startup, the `commit` line under the publication lock after `check_publication`, `state.json` moved forward to the row `generation` prints in `read_published`, in `run_graph_job` before `self.load()`, and in `publish_batch`'s failure path after the backend has exited, `waiting_sources` reading the candidate's projects file, the load in `upgrade_data.py` with the recall check before the move is accepted, and the nightly `backup` with its backup lock.
 3. **After the move.** Remove the load command and the rename commands; decide whether the `serve` pool still earns its place once a new process answers within the target.
 
+## A database per generation
+
+#50's own model gives each generation an immutable database: a batch writes a copy of the published one, publication switches `state.json` to it, and readers open only committed generations. The database is named `gen_` and the generation folder's name, so the folder is its only record, and Bizmap's `serve` already runs one process per generation, which matches LightRAG's one client per process. The copy is `CREATE DATABASE … TEMPLATE … STRATEGY FILE_COPY`: a 2.8 GB database copied in 3.4 s, 6.3 s with the default `WAL_LOG`, which also writes its size in WAL; a copy into another schema took 13.4 s for the rows alone, rebuilds every HNSW index (about 1 hour for the unified graph) and meets LightRAG's schema-blind index lookup, so it is out (measured, scaled by size, warm cache).
+
+| | One live workspace, one transaction per batch (above) | A database per generation |
+|---|---|---|
+| Copy per batch at the unified graph (about 20 GB) | None | About 25 s and 20 GB of writes (`FILE_COPY`); about 37 minutes over a full build's 187 batches as the graph grows; about 75 s per batch at 58,000 records (inferred) |
+| Reads during the copy | Unaffected | A template must have no other session, so the copy runs from the accepted candidate before it is published and becomes the next batch's base; only after a discarded batch does the next copy come from the published database and pause its reads for the copy |
+| Disk peak | One graph, about 20 GB | Three copies during the copy at a batch's end (published, candidate, next base): about 60 GB today, about 180 GB at 58,000 records (inferred) |
+| Long transaction | One per batch, with idle and transaction timeouts | None: LightRAG commits as written into a database nobody reads |
+| LightRAG patch points | Three: the pool of one with one connection attempt, the `initialize` override and the `finalize` override | One: the read path's `initialize` override for the read-only role; retries, pool resets and `finalize` run as written, and the build reopens its stores per batch through LightRAG's own `finalize` and `initialize` |
+| Publication record | The `generation` row, with `state.json` corrected in three Bizmap paths and every withdrawal routed through `graph-database drop` | `state.json` alone; a crash leaves a candidate database that the folder sweep drops with its folder |
+| Reads | `REPEATABLE READ` snapshot, superseded check, one pinned connection per request | Plain reads of an immutable database |
+| Backups | Exported snapshot taken under the publication lock | `pg_dump` of the published database, held against retirement like its folder |
+| #50 criteria 4 and 5 | Departed from (see [Open questions](#open-questions)) | Met: retiring a generation drops its database; the published database can drop its LLM response cache after the copy is taken |
+| Moving production | About 2 hours | Unchanged: the load writes the published generation's database |
+
+Postgres 18's `file_copy_method = clone` turns `FILE_COPY` into a reflink copy on a filesystem that supports it (XFS or Btrfs; the measurement host's is ext4), which makes the copy take seconds at any size and the copies share unchanged blocks, removing both the copy time and most of the disk peak.
+
+**Recommendation: a database per generation.** Every review of the live workspace found a new blocker at the same seam, a transaction held across LightRAG internals that were not written for it, and each fix added a patch point or a reconciliation path; the per-generation model removes that seam, and what it costs instead, copy time and disk, is measured, grows only with the graph, and falls to near zero with Postgres 18 on a reflink filesystem. The owner decides before step 1; the sections above describe the live workspace and change with that decision.
+
 ## Open questions
 
 This design departs from #50 in three places, which the owner confirms or rejects before step 1:
@@ -199,3 +221,4 @@ Two further points need the owner:
 | [`eval/postgres_hnsw.py`](../eval/postgres_hnsw.py) | [public, `m` 16](../eval/results/postgres/hnsw-public-m16.json), [public, `m` 32](../eval/results/postgres/hnsw-public-m32.json), [synthetic clustered](../eval/results/postgres/hnsw-synthetic-clustered.json), [synthetic nearly unclustered](../eval/results/postgres/hnsw-synthetic-spread.json); the two synthetic outputs come from an earlier revision of the script that fixed `m` 16 and `ef_construction` 64 and wrote no `data`, `m` or `ef_construction` keys (the clustered one no `spread`, which was 0.6) |
 | [`eval/postgres_batch_transaction.py`](../eval/postgres_batch_transaction.py) | [states a reader saw, and the killed connection with one and with ten attempts](../eval/results/postgres/batch-transaction.jsonl) |
 | [`eval/postgres_load.py`](../eval/postgres_load.py) | [load without model calls](../eval/results/postgres/load.json) |
+| `CREATE DATABASE … TEMPLATE` and a schema copy of a 2.8 GB database, run by hand on a throwaway Postgres 17 | [database copy](../eval/results/postgres/database-copy.json) |
