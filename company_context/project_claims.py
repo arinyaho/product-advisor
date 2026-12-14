@@ -4,6 +4,7 @@ import calendar
 from contextlib import contextmanager, suppress
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from enum import IntEnum
 import fcntl
 import inspect
 from itertools import combinations
@@ -109,8 +110,18 @@ LOOSE_DOT = re.compile("(?<![0-9])\u00b7|\u00b7(?![0-9])")  # A dot between two 
 # 출원번호 10-2024-0123456.
 IDENTIFIER = re.compile(r"제?([0-9a-z_./#:-]+)호?")
 NUMBER_WORDS = re.compile("(?:특허|출원|등록|과제|고유|관리|번호|료)+:?")
-PAPERWORK = re.compile(r"(?:출원|등록료납부|대리인수수료|oa답변서)건?$|^공고(?:번호)?:?제?[0-9][0-9-]*호?$")
+PATENT_NUMBER = re.compile(r"(?<![0-9])(?:[1-4]0-(?:19|20)[0-9]{2}-[0-9]{7}|[0-9]{2}/[0-9]{3},?[0-9]{3}"
+                           r"|[0-9]{2} ?[0-9]{3} ?[0-9]{3}\.[0-9](?: ?- ?[0-9]{4})?)(?![0-9])")
+FILING = (r"(?:^|(?<=[\s/\])가-])|(?<=특허|국제|해외|국내|미국|일본|유럽|중국|분할|계속|상표)|(?<=pct|디자인)|(?<=실용신안)"
+          r"|(?<=우선권주장))출원")
+SPELLED = re.compile(r"(?:등록료납부|대리인수수료)건?$|^공고(?:번호)?:?제?[0-9][0-9-]*호?$")
+PAPERWORK = re.compile(rf"(?:{FILING}|(?<![a-z])oa ?-? ?답변서(?:[ -]?제출)?|청구항 ?번역문 ?제출)(?: ?건)?$"
+                       rf"|{FILING}(?: ?번호)?:? ?제? ?{PATENT_NUMBER.pattern} ?호?$")
+QUOTE, COST = re.compile(rf"{FILING} ?견적(?: ?건)?$"), re.compile(r"특허 ?비용(?: ?건)?$")
+MONTH = re.compile(r"^(?:1[0-2]|0?[1-9]) ?월(?![가-힣])")
 ONE_CODE, WORK_PACKAGE = re.compile(r"[a-z][a-z0-9]+-[0-9]+(?:-[0-9]+)*"), re.compile(r"wp-?[0-9]+(?:-[0-9]+)*")
+CODE_WORD, LABEL = re.compile(r"[a-z][a-z0-9]*-[0-9]+(?:-[0-9]+)*"), re.compile(r"^(?:(?:연구개발)?과제(?:고유)? ?번호|협약 ?번호|사업 ?번호|계약 ?번호|(?:project )?no\.?(?![a-z]))\s*:?\s*")
+BRACKETED = re.compile(r"^[(\[]\s*(.*?)\s*[)\]]$")
 TAIL = re.compile(r"(?:\([^()]*\)|\[[^\[\]]*\])+$")
 SHORT_NAME = 3
 # A generic name names no one 사업, so it is not listed and joins nothing: a name empty once compared, a bare generic word,
@@ -263,13 +274,37 @@ def numbered_only(name):
     return any(map(identifier, words)) and all(identifier(word) or NUMBER_WORDS.fullmatch(word) for word in words)
 
 
-def names_no_project(name, documented):
-    """`documented` tells whether a document names the group, whose short name is then a 사업's own."""
+def shaped_no_project(name):
     words = re.sub(DASH, "-", unicodedata.normalize("NFKC", name)).casefold().split()
-    return (numbered_only(name) or not documented and len(spelling(name)) <= SHORT_NAME
-            or PAPERWORK.search(spelling(name)) is not None or len(words) == 1 and ONE_CODE.fullmatch(words[0]) is not None
+    spaced = " ".join(re.sub(DASH, "-", MARKS.sub("", unicodedata.normalize("NFKC", name))).casefold().split())
+    quote, cost = QUOTE.search(spaced) is not None, COST.search(spaced) is not None
+    return (numbered_only(name) or SPELLED.search(spelling(name)) is not None or PAPERWORK.search(spaced) is not None
+            or (quote or cost) and PATENT_NUMBER.search(spaced) is not None or cost and MONTH.search(spaced) is not None
+            or len(words) == 1 and ONE_CODE.fullmatch(words[0]) is not None
             or bool(words) and WORK_PACKAGE.fullmatch(words[0]) is not None
             and not TAIL.sub("", spelling(name)).endswith(SUFFIXES))
+
+
+def short(name, documented):
+    return not documented and len(spelling(name)) <= SHORT_NAME
+
+
+def names_no_project(name, documented):
+    return shaped_no_project(name) or short(name, documented)
+
+
+class Title(IntEnum):
+    """Where a name stands in its row, since Bizmap titles a row by its first name; NUMBER holds paperwork too."""
+    FORMAL, NAME, CODE, NUMBER = range(4)
+
+
+def title(name, shaped, formal):
+    bare = BRACKETED.sub(r"\1", LABEL.sub("", " ".join(re.sub(DASH, "-", unicodedata.normalize("NFKC", name)).casefold().split())))
+    if numbered_only(bare):
+        return Title.NUMBER
+    if " " not in bare and CODE_WORD.fullmatch(bare) is not None:
+        return Title.CODE
+    return Title.NUMBER if shaped else Title.FORMAL if name_key(name) in formal else Title.NAME
 
 
 def placeholder(name):
@@ -1258,9 +1293,12 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
         stated = [without_own_org(claim, own) for claim in stated if not names_itself(claim, own)]
         documented = any(records[source]["source_type"] in DOCUMENT_TYPES and approved(records[source])
                          for name in names for source in held[name])
+        shaped = {name: shaped_no_project(name) for name in (*names, *titles)}
         if not any(claim.attribute in EVIDENCE for claim in stated) or all(
-                names_no_project(name, documented) for name in (*names, *titles)):
+                shaped[name] or short(name, documented) for name in (*names, *titles)):
             continue
+        formal = {claim.alike for claim in stated if claim.attribute == "formal_name"}
+        names = sorted(names, key=lambda name: title(name, shaped[name], formal))
         within = sorted(set().union(*(held[name] for name in names)), key=order.__getitem__)
         if not typed.intersection(names):  # Only OCR read every name, which may be garbled readings of a real one.
             ocr_only.append({"names": names, "sources": [{"url": records[source]["url"], "title": records[source]["title"]}
