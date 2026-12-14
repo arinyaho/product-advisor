@@ -408,15 +408,11 @@ def publishing(profile):
     return build
 
 
-def test_a_record_an_earlier_batch_withdrew_stays_a_record_to_rebuild_in_the_next_batch(tmp_path, profile, monkeypatch):
-    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
-    old = [message(n, f"2020-01-0{n}T00:00:00+00:00") for n in (1, 2, 3)]
-    previous = published_generation(tmp_path / "previous", old, profile)
-    edited = [{**row, "text": "Changed body"} for row in old]
-    added = [message(8, "2026-11-01T00:00:00+00:00"), message(9, "2026-12-01T00:00:00+00:00")]
-    request = {"revision": "a" * 64, "build": "build-1", "records": [*edited, *added]}
+def consecutive_batches(tmp_path, profile, previous, request, names):
+    """Runs build_batch once per name, each over the candidate the one before it built, and returns the replies and the
+    records each batch's generation holds."""
     replies, built = [], []
-    for name in ("first", "second"):
+    for name in names:
         candidate = tmp_path / name
         candidate.mkdir(mode=0o700)
         effect = publishing(profile)
@@ -431,9 +427,31 @@ def test_a_record_an_earlier_batch_withdrew_stays_a_record_to_rebuild_in_the_nex
                 patch.object(graph.context, "save_responses"):
             replies.append(asyncio.run(graph.build_batch(candidate, {**request, "previous": str(previous)}, profile=profile)))
         previous = candidate
+    return replies, built
+
+
+def test_a_record_an_earlier_batch_withdrew_stays_a_record_to_rebuild_in_the_next_batch(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    old = [message(n, f"2020-01-0{n}T00:00:00+00:00") for n in (1, 2, 3)]
+    previous = published_generation(tmp_path / "previous", old, profile)
+    edited = [{**row, "text": "Changed body"} for row in old]
+    added = [message(8, "2026-11-01T00:00:00+00:00"), message(9, "2026-12-01T00:00:00+00:00")]
+    request = {"revision": "a" * 64, "build": "build-1", "records": [*edited, *added]}
+    replies, built = consecutive_batches(tmp_path, profile, previous, request, ("first", "second"))
     assert [(reply["indexed"], reply["remaining"], reply["remaining_redo"]) for reply in replies] == [
-        (["slack:3"], 4, 2), (["slack:3", "slack:2"], 3, 1)]
-    assert built[1] == [edited[2], edited[1]]
+        (["slack:3"], 4, 2), (["slack:3", "slack:9"], 3, 2)]
+    assert built[1] == [edited[2], added[1]]
+
+
+def test_batches_of_one_record_take_withdrawn_and_new_records_in_turn(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    old = [message(n, f"2020-01-0{n}T00:00:00+00:00") for n in (1, 2)]
+    previous = published_generation(tmp_path / "previous", old, profile)
+    edited = [{**row, "text": "Changed body"} for row in old]
+    added = [message(8, "2026-11-01T00:00:00+00:00"), message(9, "2026-12-01T00:00:00+00:00")]
+    request = {"revision": "a" * 64, "build": "build-1", "records": [*edited, *added]}
+    replies, _ = consecutive_batches(tmp_path, profile, previous, request, ("first", "second", "third", "fourth"))
+    assert [reply["indexed"][-1] for reply in replies] == ["slack:2", "slack:9", "slack:1", "slack:8"]
 
 
 SCANNED = [{"start": 0, "end": 11}]

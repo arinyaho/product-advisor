@@ -44,8 +44,9 @@ RESPONSE_STORE = "extraction-responses.json"
 FAILURE_LOG = "graph-failures.log"
 CLAIMS = "claims.json"
 PROJECT_EVIDENCE = "project-evidence.json"
-# Source IDs an earlier generation of this lineage published and this one withdrew until their own batch.
-WITHDRAWN = "withdrawn.json"
+# A batch's plan for the next: the source IDs it withdrew until their own batch, and whether withdrawn or new records come first.
+BATCH_PLAN = "batch-plan.json"
+TURNS = ("withdrawn", "new")
 CLAIM_STORE = "claim-responses.json"
 NO_CLAIMS = {"stage": None, "sources": {}, "failures": {}}
 # LightRAG caps a name at 256.
@@ -505,7 +506,7 @@ def batch_length(pending):
     return min(len(pending), BATCH_SIZE)
 
 
-def plan_batch(records, old_records, withdrawn, people, old_people):
+def plan_batch(records, old_records, withdrawn, people, old_people, turn="withdrawn"):
     unchanged, out, new, kept = [], [], [], []
     for row in records:
         old = old_records.get(row["source_id"])
@@ -520,15 +521,18 @@ def plan_batch(records, old_records, withdrawn, people, old_people):
             out.append(row)
         else:
             new.append(row)
-    # Withdrawn and new records take turns, so neither waits for the other; a kept record stays searchable, so it comes last.
-    turns = zip_longest(interleave_sources_newest_first(out), interleave_sources_newest_first(new))
+    # Withdrawn and new records take turns, also across batches, so neither waits for the other; a kept record stays
+    # searchable, so it comes last.
+    groups = interleave_sources_newest_first(out), interleave_sources_newest_first(new)
+    turns = zip_longest(*(groups if turn == "withdrawn" else reversed(groups)))
     pending = [row for turn in turns for row in turn if row is not None] + interleave_sources_newest_first(kept)
     size = batch_length(pending)
     batch, later = pending[:size], pending[size:]
     staying, leaving = {row["source_id"] for row in kept}, {row["source_id"] for row in out}
     retained = [old_records[row["source_id"]] for row in later if row["source_id"] in staying]
     still_out = [row["source_id"] for row in later if row["source_id"] in leaving]
-    return unchanged, batch, retained, len(later), len(retained) + len(still_out), still_out
+    following = "withdrawn" if later and later[0]["source_id"] in leaving else "new"
+    return unchanged, batch, retained, len(later), len(retained) + len(still_out), {"withdrawn": still_out, "next": following}
 
 
 async def build_batch(root, request, *, profile=None, parallelism=1, workspace_sources=False, kept=None):
@@ -548,12 +552,13 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             stream.close()
     source = snapshot(request, workspace_sources=workspace_sources)
     previous = prior = None
-    withdrawn = []
+    earlier = {"withdrawn": [], "next": "withdrawn"}
     if "previous" in request:
         previous, prior = previous_index(root, request["previous"], source["principal"])
-        earlier = previous.parent / WITHDRAWN
-        withdrawn = json.loads(earlier.read_text()) if earlier.is_file() and not earlier.is_symlink() else []
-        if not isinstance(withdrawn, list) or not all(isinstance(value, str) for value in withdrawn):
+        stored = previous.parent / BATCH_PLAN
+        earlier = json.loads(stored.read_text()) if stored.is_file() and not stored.is_symlink() else earlier
+        if (not isinstance(earlier, dict) or earlier.get("next") not in TURNS or not isinstance(earlier.get("withdrawn"), list)
+                or not all(isinstance(value, str) for value in earlier["withdrawn"])):
             raise ValueError("Previous Slack graph is incomplete")
         previous_profile = json.loads((previous.parent / "ready.json").read_text()).get("profile_id")
         if previous_profile is None:
@@ -570,11 +575,11 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         if kept and kept.rag and not reuse:
             raise BuildProcessRestart("previous_not_reusable")
         old_records = {row["source_id"]: row for row in prior["records"]} if reuse else {}
-        unchanged, batch, retained, remaining, redo, still_out = plan_batch(
-            source["records"], old_records, set(withdrawn) if reuse else set(), context.directory(source["people"]),
-            context.directory(prior.get("people", {}) if reuse else {}))
+        unchanged, batch, retained, remaining, redo, following = plan_batch(
+            source["records"], old_records, set(earlier["withdrawn"]) if reuse else set(), context.directory(source["people"]),
+            context.directory(prior.get("people", {}) if reuse else {}), earlier["next"] if reuse else "withdrawn")
         plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining, redo=redo)
-        private_textbooks.write(root / WITHDRAWN, still_out)
+        private_textbooks.write(root / BATCH_PLAN, following)
         progress.write_text(json.dumps({
             "processed_count": len(unchanged), "batch_total": len(unchanged) + len(batch),
             "retained_count": len(retained), "total_count": len(source["records"])}))
