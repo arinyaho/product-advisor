@@ -1546,7 +1546,9 @@ def test_a_participant_named_as_the_project_before_a_suffix_other_than_사업_or
                                   "N7 해상 관측 고도화 사업", "5G 특화망 실증", "B2B 정산 플랫폼 구축", "COVID-19 Response Platform",
                                   "[2차] GAON-2 해양 관측 과제", "IP 출원 지원 사업", "2024년도 가온 실증 공고 대응 용역", "가온 실증",
                                   "v2.0 플랫폼 고도화", "v3-1 정산 개편", "Q7.2 하천 관측", "Q7-2 해양 관측 과제", "x86-64 포팅 용역",
-                                  "R2-1 수소 충전 실증 사업", "[GAONLAB] NARAE-7 Harbor Data Platform"))
+                                  "R2-1 수소 충전 실증 사업", "[GAONLAB] NARAE-7 Harbor Data Platform", "R2-1 수소 충전 실증 계약",
+                                  "R2-1 수소 충전 실증 용역 계약의 건", "R2-1 수소 충전 실증 사업(2차)", "R2–1 수소 충전 실증 사업",
+                                  "NOVA-21 [Phase 2] Harbor Response Platform"))
 def test_a_name_with_a_word_that_is_not_a_number_is_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == [[name]]
 
@@ -1566,7 +1568,8 @@ def test_a_name_that_is_only_a_patent_reference_jira_or_registry_number_is_not_l
 
 @pytest.mark.parametrize("name", ("가온 화분 급수 장치 특허 출원", "10-2024-0123456 등록료 납부", "P24-0123KR 대리인수수료",
                                   "OA 답변서 10-2024-0123456", "누리부 공고 제2024-0123호", "공고 제2024-0124호", "공고번호 2024-0125",
-                                  "WP3 가온 모듈 시제품 개발", "B3-2 열지도 정합 검증", "GAON-412 [FE] Fix heatmap legend overflow"))
+                                  "WP3 가온 모듈 시제품 개발", "B3-2 열지도 정합 검증", "B3–2 열지도 정합 검증",
+                                  "GAON-412 [FE] Fix heatmap legend overflow"))
 def test_a_name_of_patent_paperwork_an_announcement_number_a_work_package_or_a_ticket_is_not_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == []
 
@@ -1576,6 +1579,15 @@ def test_a_name_of_three_characters_or_fewer_is_listed_only_when_a_document_name
     assert listed_names(tmp_path, profile, [name], record=THREAD) == []
     (tmp_path / "document").mkdir()
     assert listed_names(tmp_path / "document", profile, [name]) == [[name]]
+
+
+def test_a_short_name_is_listed_for_a_document_only_when_the_caller_may_read_that_document(tmp_path, profile):
+    name, ordered = "누리샘", "누리샘 발주처: 미래기술진흥원"
+    models, _ = chat(stating((name, "client", "미래기술진흥원", ordered)), entities=((name, name, "Project"),))
+    root, _ = build(tmp_path, "generation", [THREAD | {"text": ordered}, DOCUMENT | {"text": f"{name} 착수 보고"}], models, profile)
+    assert [project["names"] for project in listed(root, models, profile)["projects"]] == [[name]]
+    with patch.object(graph, "source_is_approved", lambda row, workspace_sources: row["source_type"] == "slack"):
+        assert listed(root, models, profile)["projects"] == []
 
 
 @pytest.mark.parametrize("name", ("누리샘", "B3-2 열지도 정합 검증", "누리부 공고 제2024-0123호"))
@@ -1633,7 +1645,7 @@ def test_names_sharing_a_date_a_period_or_a_phone_number_or_differing_by_a_dash_
 
 @pytest.mark.parametrize("names", (
     ("3-1공구 건설 감리 용역", "3\u20131공구 건설 감리 용역"),
-    ("B1-2 실증", "B1\u20102 실증"),
+    ("가온 1-2 실증", "가온 1\u20102 실증"),
     ("1-2차 사업", "1\u22122차 사업"),
 ), ids=("en dash", "hyphen U+2010", "minus sign"))
 def test_names_differing_only_in_the_dash_written_between_two_digits_are_one_project(tmp_path, profile, names):

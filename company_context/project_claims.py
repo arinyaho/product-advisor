@@ -111,12 +111,13 @@ IDENTIFIER = re.compile(r"제?([0-9a-z_./#:-]+)호?")
 NUMBER_WORDS = re.compile("(?:특허|출원|등록|과제|고유|관리|번호|료)+:?")
 # Other names of no 사업: patent paperwork (an application, a registration fee, a patent firm's fee, an office action reply)
 # or an announcement number, as `name_key` writes the name; a first word that codes a work package or sub-task (WP3, B3-2) in
-# a name that does not end in 사업, 과제 or 용역; an issue-tracker ticket, a key that starts a title without Hangul and holds a
-# bracketed tag; and, in a group no document names, a name of SHORT_NAME characters or fewer, a nickname or a vendor's name.
+# a name that does not end, before a bracketed tail, in one of SUFFIXES; an issue-tracker ticket, a key that starts a title
+# without Hangul and a tag of one word in brackets; and, in a group no document the caller may read names, a name of
+# SHORT_NAME characters or fewer, a nickname or a vendor's name.
 PAPERWORK = re.compile(r"출원$|등록료납부|대리인수수료|oa답변서|공고(?:번호)?:?제?[0-9][0-9-]*호?$")
 WORK_PACKAGE = re.compile(r"(?:wp-?[0-9]+|[a-uw-z][0-9]+-[0-9]+)(?:-[0-9]+)*")
 TICKET_KEY = re.compile(r"[A-Z][A-Z0-9]+-[0-9]+(?![A-Za-z0-9-])")
-TAG, HANGUL = re.compile(r"\[[^\]]+\]"), re.compile("[가-힣]")
+TAG, HANGUL = re.compile(r"\[[^\]\s]+\]"), re.compile("[가-힣]")
 SHORT_NAME = 3
 # A generic name names no one 사업, so it is not listed and joins nothing: a name empty once compared, a bare generic word,
 # or a word a document uses for a 사업 it has already named (본 사업, 해당 과제, 이번 용역), which every document uses for its own.
@@ -273,7 +274,8 @@ def names_no_project(name, documented):
     stated = unicodedata.normalize("NFKC", name)
     return (numbered_only(name) or not documented and len(spelling(name)) <= SHORT_NAME
             or PAPERWORK.search(name_key(name)) is not None
-            or WORK_PACKAGE.fullmatch(stated.casefold().split()[0]) is not None and not spelling(name).endswith(OWN_SUFFIXES + ("용역",))
+            or WORK_PACKAGE.fullmatch(re.sub(DASH, "-", stated).casefold().split()[0]) is not None
+            and not re.sub(r"\([^()]*\)$", "", spelling(name)).endswith(SUFFIXES)
             or TICKET_KEY.match(stated) is not None and TAG.search(stated) is not None and not HANGUL.search(stated))
 
 
@@ -1246,7 +1248,8 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
         titles = [claim.value for claim in stated if claim.attribute in ("formal_name", "alias") and not generic(claim.value)]
         own = {own_key(name) for name in (*names, *titles)}
         stated = [without_own_org(claim, own) for claim in stated if not names_itself(claim, own)]
-        documented = any(records[source]["source_type"] in DOCUMENT_TYPES for name in names for source in held[name])
+        documented = any(records[source]["source_type"] in DOCUMENT_TYPES and approved(records[source])
+                         for name in names for source in held[name])
         if not any(claim.attribute in EVIDENCE for claim in stated) or all(
                 names_no_project(name, documented) for name in (*names, *titles)):
             continue
