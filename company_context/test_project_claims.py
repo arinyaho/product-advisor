@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import gc
 import importlib.util
 import inspect
 import itertools
@@ -159,6 +160,32 @@ def test_projects_of_a_generation_built_before_the_build_wrote_its_list_fails_wi
             pytest.raises(SystemExit):
         run("projects", "generation-1", {})
     assert json.loads(capsys.readouterr().out) == {"error": "project_evidence_missing"}
+
+
+def test_a_build_whose_projects_list_fails_publishes_its_graph_and_its_list_answers_with_a_code(tmp_path, monkeypatch, capsys):
+    run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(JOINED(prompt, system)))
+    with patch.object(graph.project_claims, "evidence", AsyncMock(side_effect=RuntimeError("synthetic"))):
+        try:
+            built = run("build-batch", "generation-1", {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]})
+        except SystemExit:
+            built = None
+    assert built is not None and json.loads(built)["source_count"] == 2
+    assert "project_evidence\nRuntimeError" in (tmp_path / "generations" / graph.FAILURE_LOG).read_text()
+    with pytest.raises(SystemExit):
+        run("projects", "generation-1", {})
+    assert json.loads(capsys.readouterr().out) == {"error": "project_evidence_missing"}
+
+
+@pytest.mark.parametrize("enabled", (True, False))
+def test_projects_leaves_the_garbage_collector_as_it_found_it(tmp_path, profile, enabled):
+    models, _ = chat(JOINED)
+    root, _ = build(tmp_path, "generation", [DOCUMENT, THREAD], models, profile)
+    (gc.enable if enabled else gc.disable)()
+    try:
+        listed(root, models, profile)
+        assert gc.isenabled() == enabled
+    finally:
+        gc.enable()
 
 
 def test_write_project_evidence_gives_a_generation_built_without_it_the_list_a_build_writes_and_skips_one_that_has_it(
@@ -1480,7 +1507,7 @@ def test_a_name_whose_sources_state_two_clients_joins_neither_name_stating_one_o
 
 
 def stated(project, attribute, value):
-    return claims.Claim("s1", "c1", project, attribute, value, value)
+    return claims.filing(claims.Claim("s1", "c1", project, attribute, value, value))
 
 
 @pytest.mark.parametrize(("names", "found", "expected"), (

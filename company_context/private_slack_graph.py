@@ -641,8 +641,14 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
                 if claim is not None:
                     with context.stage("claims"):
                         counts.update(await claim(corpus, rag, models, nodes))
-                with context.stage("project_evidence"):
-                    await write_project_evidence(root, corpus, rag)
+                # The Projects list fails alone, so search still gets the new generation; its list answers
+                # project_evidence_missing and the failure log beside the generation says why.
+                try:
+                    with context.stage("project_evidence"):
+                        await write_project_evidence(root, corpus, rag)
+                except Exception as error:
+                    (root / PROJECT_EVIDENCE).unlink(missing_ok=True)
+                    record_failure(root, "project_evidence", failure_frames(error))
                 counts["cut_off_replies"] = models.cut_off_replies
                 counts["summary_fallbacks"] = models.summary_fallbacks
         private_textbooks.write(config_file, approved_model_fields(config))
@@ -772,6 +778,7 @@ def projects(root, request, *, profile=None, workspace_sources=False):
         raise context.InvalidQuery(f"joined must be a list of at most {MAX_JOINED} lists of at most {MAX_JOINED_NAMES} "
                                    f"Project names of at most {MAX_NAME_CHARACTERS} characters")
     models, exclude = requested(root, request, profile)
+    collecting = gc.isenabled()
     gc.disable()  # Loading makes millions of objects and no cycle, which each collection would scan again.
     try:
         try:
@@ -782,7 +789,8 @@ def projects(root, request, *, profile=None, workspace_sources=False):
         approved = {source for source, row in evidence.records.items() if source_is_approved(row, workspace_sources)}
         return project_claims.projects(models.config, evidence, exclude, joined, lambda row: row["source_id"] in approved)
     finally:
-        gc.enable()
+        if collecting:
+            gc.enable()
 
 
 def reads():

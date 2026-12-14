@@ -220,8 +220,8 @@ A caller can refuse to start a process the host cannot hold by bounding its memo
 
 | records | chunks | open | RSS after open | peak during open | `projects` in a new process |
 |---|---|---|---|---|---|
-| 800 | 4,004 | 3.8 s | 475 MiB | 617 MiB | 1.3 s |
-| 3,200 | 16,004 | 10.0 s | 1,048 MiB | 1,641 MiB | 2.1 s |
+| 800 | 4,004 | 3.8 s | 475 MiB | 617 MiB | 1.2 s |
+| 3,200 | 16,004 | 10.0 s | 1,048 MiB | 1,641 MiB | 1.4 s |
 
 Production generations can hold more relations and stored text per chunk than these, so size from a generation's own `chunk_count`, `relation_count` and store sizes.
 

@@ -924,7 +924,7 @@ def groups(names, claims, named, declared, typed):
     clients = {name: set() for name in names}
     for claim in claims:
         if claim.attribute == "client" and claim.project in clients:
-            clients[claim.project].add(spelling(claim.value))
+            clients[claim.project].add(claim.spelled)
 
     def find(name):
         while parent[name] != name:
@@ -939,9 +939,10 @@ def groups(names, claims, named, declared, typed):
             clients[second] |= clients.pop(first)
 
     spelled, numbered, alike = {}, {}, {}
+    spellings, keys = {name: spelling(name) for name in names}, {name: name_key(name) for name in names}
     for name in names:
-        join(spelled.setdefault(spelling(name), name), name)
-        alike.setdefault(name_key(name), []).append(name)
+        join(spelled.setdefault(spellings[name], name), name)
+        alike.setdefault(keys[name], []).append(name)
         if len(numbers := grant_numbers(name)) == 1:
             join(numbered.setdefault(*numbers, name), name)
     formal = {}
@@ -950,14 +951,15 @@ def groups(names, claims, named, declared, typed):
             continue
         if len(numbers := grant_numbers(claim.value)) == 1:
             join(numbered.setdefault(*numbers, claim.project), claim.project)
+        given = name_key(claim.value)
         if claim.attribute == "formal_name":
-            join(formal.setdefault(spelling(claim.value), claim.project), claim.project)
-            alike.setdefault(("formal_name", name_key(claim.value)), []).append(claim.project)
+            join(formal.setdefault(claim.spelled, claim.project), claim.project)
+            alike.setdefault(("formal_name", given), []).append(claim.project)
         for name in named[claim.source_id]:  # A claim joins an entity only through a name its own source gives.
-            if name in parent and spelling(name) == spelling(claim.value):
+            if name in parent and spellings[name] == claim.spelled:
                 join(claim.project, name)
-            elif name in parent and name_key(name) == name_key(claim.value):
-                alike[name_key(name)].append(claim.project)
+            elif name in parent and keys[name] == given:
+                alike[keys[name]].append(claim.project)
     for one in declared:
         present = [name for name in one if name in parent]
         for name in present[1:]:
@@ -990,12 +992,12 @@ def groups(names, claims, named, declared, typed):
 
 
 def names_itself(claim, own):
-    return claim.attribute in ("participant_org", "org_budget") and own_key(claim.value["name"]) in own
+    return claim.attribute in ("participant_org", "org_budget") and claim.own in own
 
 
 def without_own_org(claim, own):
-    if claim.attribute == "researcher" and claim.value["org"] and own_key(claim.value["org"]) in own:
-        return claim._replace(value=claim.value | {"org": None})
+    if claim.attribute == "researcher" and claim.own in own:
+        return revalued(claim, claim.value | {"org": None})
     return claim
 
 
@@ -1038,7 +1040,7 @@ def joined(claims):
 
     def fill(row, claim):
         filled = {field: claim.value[field] if stated is None else stated for field, stated in row.value.items()}
-        return row if filled == row.value else row._replace(value=filled, quote=f"{row.quote}\n{claim.quote}")
+        return row if filled == row.value else revalued(row, filled, quote=f"{row.quote}\n{claim.quote}")
 
     for claim in claims:
         name = key(claim.value["name"])
@@ -1070,6 +1072,33 @@ def joined(claims):
 RECORD_FIELDS = ("source_id", "source_type", "record_kind", "url", "title", "updated_at", "provider_scope")
 
 
+class Filed(NamedTuple):
+    """A claim as a Projects list reads it, with what every list would otherwise derive again from its value."""
+    source_id: str
+    chunk_id: str
+    project: str
+    attribute: str
+    value: str | int | dict
+    quote: str
+    unit_quote: str | None
+    key: str  # value_key(value)
+    own: str | None  # own_key of the organisation it names: a participant's, a budget's holder or a researcher's
+    spelled: str | None  # spelling(value) of a client, formal name or alias
+
+
+def filing(claim: Claim) -> Filed:
+    attribute, value = claim.attribute, claim.value
+    if attribute in ("participant_org", "org_budget"):
+        own = own_key(value["name"])
+    else:
+        own = own_key(value["org"]) if attribute == "researcher" and value["org"] else None
+    return Filed(*claim, value_key(value), own, spelling(value) if attribute in ("client", "formal_name", "alias") else None)
+
+
+def revalued(claim: Filed, value, **fields) -> Filed:
+    return filing(Claim(*claim[:len(Claim._fields)])._replace(value=value, **fields))
+
+
 class Evidence(NamedTuple):
     """What every Projects list of one generation reads. A published generation never changes, so its build derives this
     once and writes it beside the generation, and a list reads it without opening the graph."""
@@ -1081,7 +1110,7 @@ class Evidence(NamedTuple):
     sources: dict[str, set[str]]  # The sources of each Project entity whose name is not generic.
     typed: dict[str, set[str]]  # The sources of each where a chunk it came from holds text OCR did not read or names it in its title.
     named: dict[str, list[str]]  # The Project names each source gives.
-    filed: dict[str, list[Claim]]  # The claims of each source, filed under the names it gives.
+    filed: dict[str, list[Filed]]  # The claims of each source, filed under the names it gives.
     # Where each manager claim stands in its source, by source, chunk and quote: the latest time its quote was written, the
     # chunk's place in the source and the quote's place in the chunk.
     placed: dict[str, dict[str, dict[str, tuple[str | None, int, int]]]]
@@ -1098,7 +1127,8 @@ async def evidence(corpus, rag, claimed: Claims) -> Evidence:
     named = await project_names(corpus, rag, nodes)
     chunks = {name: held for name, held in (await entity_chunks(corpus, rag, nodes)).items() if not generic(name)}
     held = {source: entry for source, entry in claimed["sources"].items() if source in corpus.records}
-    filed = {source: resolved([Claim(**row) for row in entry["claims"]], named.get(source, ())) for source, entry in held.items()}
+    filed = {source: list(map(filing, resolved([Claim(**row) for row in entry["claims"]], named.get(source, ()))))
+             for source, entry in held.items()}
     placed = {}
     for claim in (claim for claims in filed.values() for claim in claims if claim.attribute == "manager"):
         placed.setdefault(claim.source_id, {}).setdefault(claim.chunk_id, {})[claim.quote] = place(corpus, claim)
@@ -1116,16 +1146,17 @@ async def evidence(corpus, rag, claimed: Claims) -> Evidence:
 
 
 def stored(held: Evidence):
-    """`held` as JSON values, which `loaded` reads back."""
+    """`held` as JSON values, which `loaded` reads back. A claim is the list of its fields after the source it is filed under,
+    which reads faster than an object."""
     return held._replace(sources={name: sorted(sources) for name, sources in held.sources.items()},
                          typed={name: sorted(sources) for name, sources in held.typed.items()},
-                         filed={source: [claim._asdict() for claim in claims] for source, claims in held.filed.items()})._asdict()
+                         filed={source: [claim[1:] for claim in claims] for source, claims in held.filed.items()})._asdict()
 
 
 def loaded(value) -> Evidence:
     return Evidence(**value | {"sources": {name: set(sources) for name, sources in value["sources"].items()},
                                "typed": {name: set(sources) for name, sources in value["typed"].items()},
-                               "filed": {source: [Claim(**row) for row in rows] for source, rows in value["filed"].items()}})
+                               "filed": {source: [Filed(source, *row) for row in rows] for source, rows in value["filed"].items()}})
 
 
 def projects(config, evidence: Evidence, exclude, declared, approved):
@@ -1134,30 +1165,31 @@ def projects(config, evidence: Evidence, exclude, declared, approved):
     held = {name: sources - excluded for name, sources in evidence.sources.items() if sources - excluded}
     entries = {source: entry for source, entry in evidence.entries.items() if source not in excluded}
 
-    def updated(claim):
-        value = records[claim.source_id]["updated_at"]
+    def updated(source):
+        value = records[source]["updated_at"]
         return context.timestamp(value) if value else datetime.min.replace(tzinfo=timezone.utc)
 
     named = evidence.named
-    found = sorted((claim for source in entries for claim in evidence.filed[source]
-                    if claim.project in held and approved(records[source])), key=updated, reverse=True)
-    stating = {}
-    for claim in found:
-        if claim.attribute == "document" and records[claim.source_id]["source_type"] in DOCUMENT_TYPES:
-            stating.setdefault(claim.source_id, []).append(claim)
+    # Every key the claims are ordered by is their source's, so the sources are ordered and keep their claims in order.
+    ordered = [source for source in entries if approved(records[source])]
+    filed = {source: [claim for claim in evidence.filed[source] if claim.project in held] for source in ordered}
     documents = {}
-    for source, stated in stating.items():
-        kind = next((claim for claim in stated if claim.value["kind"] != "other"), stated[0])
-        dated = kind if kind.value["date"] else next((claim for claim in stated if claim.value["date"]), kind)
-        documents[source] = kind if dated is kind else kind._replace(
-            value=kind.value | {"date": dated.value["date"]}, quote=f"{kind.quote}\n{dated.quote}")
+    for source in ordered:
+        if records[source]["source_type"] in DOCUMENT_TYPES and (
+                stated := [claim for claim in filed[source] if claim.attribute == "document"]):
+            kind = next((claim for claim in stated if claim.value["kind"] != "other"), stated[0])
+            dated = kind if kind.value["date"] else next((claim for claim in stated if claim.value["date"]), kind)
+            documents[source] = kind if dated is kind else revalued(
+                kind, kind.value | {"date": dated.value["date"]}, quote=f"{kind.quote}\n{dated.quote}")
 
     def document(claim, field):
         return documents[claim.source_id].value[field] if claim.source_id in documents else None
 
-    found.sort(key=lambda claim: FORMALITY.get(records[claim.source_id]["source_type"], len(FORMALITY)))
-    found.sort(key=lambda claim: document(claim, "date") or "", reverse=True)
-    found.sort(key=lambda claim: DOCUMENTS.index(document(claim, "kind") or "other"))
+    ordered.sort(key=updated, reverse=True)
+    ordered.sort(key=lambda source: FORMALITY.get(records[source]["source_type"], len(FORMALITY)))
+    ordered.sort(key=lambda source: (documents[source].value["date"] or "") if source in documents else "", reverse=True)
+    ordered.sort(key=lambda source: DOCUMENTS.index(documents[source].value["kind"] if source in documents else "other"))
+    found = [claim for source in ordered for claim in filed[source]]
 
     def stated_at(claim, sources):
         """A tie goes to the source listed first, then to the statement later in that source."""
@@ -1170,7 +1202,7 @@ def projects(config, evidence: Evidence, exclude, declared, approved):
 
     def shown(claim, by_key, **label):
         """`by_key` holds, for each key, the urls of the sources stating a value of it, first-ranked first."""
-        row, stated = records[claim.source_id], value_key(claim.value)
+        row, stated = records[claim.source_id], claim.key
         return {**label, **(claim.value if isinstance(claim.value, dict) else {"value": claim.value}), "quote": claim.quote,
                 **({"unit_quote": claim.unit_quote} if claim.attribute in AMOUNTS else {}), "key": stated,
                 "urls": list(by_key[stated]), "url": row["url"], "title": row["title"]}
@@ -1190,9 +1222,11 @@ def projects(config, evidence: Evidence, exclude, declared, approved):
         stated = [without_own_org(claim, own) for claim in stated if not names_itself(claim, own)]
         if not any(claim.attribute in EVIDENCE for claim in stated) or all(map(numbered_only, (*names, *titles))):
             continue
-        project, conflicts = {"names": names}, []
+        project, conflicts, by_attribute = {"names": names}, [], {}
+        for claim in stated:
+            by_attribute.setdefault(claim.attribute, []).append(claim)
         for attribute, (field, identity) in SHOWN.items():
-            given = [claim for claim in stated if claim.attribute == attribute]
+            given = by_attribute.get(attribute, [])
             if attribute == "manager":  # A handover is stated later, in whatever kind of source.
                 sources = list(dict.fromkeys(claim.source_id for claim in given))
                 given.sort(key=lambda claim: stated_at(claim, sources), reverse=True)
@@ -1208,7 +1242,7 @@ def projects(config, evidence: Evidence, exclude, declared, approved):
                 given = [claim for rows, conflicting in split for claim in (*rows, *conflicting)]
             rows, keys = [], set()
             for claim in first:
-                if any(same(claim.value) == same(row.value) for row in rows):
+                if any(claim.key == row.key for row in rows):
                     continue
                 row_key = identity(claim.value) if identity else None
                 if row_key in keys:
@@ -1216,15 +1250,14 @@ def projects(config, evidence: Evidence, exclude, declared, approved):
                 else:
                     keys.add(row_key)
                     rows.append(claim)
-            kept = [same(row.value) for row in rows]
-            disagreeing += [claim for claim in given if claim.source_id != lead
-                            and all(same(claim.value) != value for value in kept)]
+            kept = {row.key for row in rows}
+            disagreeing += [claim for claim in given if claim.source_id != lead and claim.key not in kept]
             by_key = {}
             for claim in given:  # Records split from one body share its url, and a review is stored by url.
-                by_key.setdefault(value_key(claim.value), {})[records[claim.source_id]["url"]] = None
+                by_key.setdefault(claim.key, {})[records[claim.source_id]["url"]] = None
             once = {}
             for claim in disagreeing:
-                once.setdefault(value_key(claim.value), claim)
+                once.setdefault(claim.key, claim)
             conflicts += [shown(claim, by_key, attribute=attribute) for claim in once.values()]
             values = [shown(claim, by_key) for claim in rows]
             project[field] = values if identity else next(iter(values), None)
@@ -1232,7 +1265,7 @@ def projects(config, evidence: Evidence, exclude, declared, approved):
         listed.append(project | {"conflicts": conflicts, "sources": [
             {"url": records[source]["url"], "title": records[source]["title"],
              "document": {**documents[source].value, "quote": documents[source].quote,
-                          "key": value_key(documents[source].value)} if source in documents else None}
+                          "key": documents[source].key} if source in documents else None}
             for source in within if approved(records[source])]})
     current = stage(config)
     failing = {source: failure for source, failure in (evidence.failures if evidence.claim_stage == current else {}).items()
