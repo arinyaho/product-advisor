@@ -1829,7 +1829,6 @@ GRID_JOINED = (GRID, "participant_org", {"name": "가온소프트", "role": "참
 
 
 def carrying(identity="Carrying-1", note=""):
-    """A document naming GRID and RIVER as Projects and WATER, which the first build types as no Project."""
     return other_document(f"{GRID_ORDERED[3]}. {GRID_JOINED[3]}. {RIVER_ORDERED[3]}. {WATER} 협의 중.{note}", identity=identity)
 
 
@@ -1854,7 +1853,6 @@ def test_a_source_given_one_more_name_keeps_its_claims_and_is_read_first_until_i
     monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)
     models, sent = typing("Project", unreachable)
     second, built = build(tmp_path, "generation-2", [water, document], models, profile, previous=first)
-    # The source now names WATER too, and is asked before the never-read one.
     assert [WATER in prompt and GRID in prompt for prompt in sent["claims"]] == [True]
     reply = listed(second, models, profile)
     assert clients(reply) == [([GRID], "누리청"), ([RIVER], "다온시청")]
@@ -1886,7 +1884,7 @@ def test_a_code_only_stage_change_checks_a_kept_entry_again_while_its_source_sti
     first, _ = build(tmp_path, "generation-1", [document], models, profile)
     models, _ = typing("Project", unreachable)
     second, _ = build(tmp_path, "generation-2", [water, document], models, profile, previous=first)
-    monkeypatch.setattr(claims, "CODE", "0" * 64)  # What an edit to a check gives.
+    monkeypatch.setattr(claims, "CODE", "0" * 64)
     third, built = build(tmp_path, "generation-3", [water, document], models, profile, previous=second)
     reply = listed(third, models, profile)
     assert (reply["stage_current"], reply["pending_sources"], built["claims_remaining"]) == (True, 2, 2)
@@ -1917,7 +1915,7 @@ def test_a_source_read_again_after_its_names_changed_leaves_the_failed_sources(t
     models, _ = typing("Project", unreachable)
     second, _ = build(tmp_path, "generation-2", [water, document], models, profile, previous=first)
     store = tmp_path / graph.CLAIM_STORE
-    held = json.loads(store.read_text())  # The failure a read under the new names left in two earlier builds.
+    held = json.loads(store.read_text())
     held["failures"][document["source_id"]] |= {"error": "claim_reply_cut_off", "failed_reads": 2, "build": "older"}
     store.write_text(json.dumps(held, ensure_ascii=False))
     models, _ = typing("Project", stating(GRID_JOINED, ordered(WATER, "나래시청")))

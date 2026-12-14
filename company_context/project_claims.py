@@ -183,7 +183,7 @@ class Checked(TypedDict):
 class Entry(Checked, total=False):
     """A source's replies, stored under the read digest, and the claims the checks of `stage` kept from them."""
     replies: list[Reply]
-    names_changed_at: str  # When a batch first found the source's names other than `names`.
+    names_changed_at: str
 
 
 class Failure(TypedDict):
@@ -278,8 +278,6 @@ def numbered_only(name):
 
 
 def patent_paperwork(name):
-    """A formal name claim lists no such name unless it ends in 사업 or 과제, since the model reads a patent's invention title
-    as its formal name."""
     spaced = " ".join(re.sub(DASH, "-", MARKS.sub("", unicodedata.normalize("NFKC", name))).casefold().split())
     quote, cost = QUOTE.search(spaced) is not None, COST.search(spaced) is not None
     return (PAID.search(spelling(name)) is not None or PAPERWORK.search(spaced) is not None
@@ -423,9 +421,6 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         return source in basis and all(record.get(field) == value for field, value in basis[source].items())
 
     def renamed(entry, source):
-        """An entry for the source's document but for other names keeps the claims of the names the source still gives until
-        the source is read again, under any read digest, as an entry for its names does; mixing replies made for two name
-        lists is not wanted."""
         return source in basis and entry.get("documents") == basis[source]["documents"] and entry.get("names") != basis[source]["names"]
 
     held = load(store)
@@ -455,9 +450,8 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
 
     # Each entry checked again is journaled and counted as a finished read is, so a stopped batch keeps it and a caller sees
     # the stage move while it sends no call.
-    # An entry kept for changed names takes the time the stage first found the change, which orders the reads, and loses it
-    # once its names are the source's again. Either way it keeps its source's failure until the source is read, since the
-    # journal and the last save end the failures of every source whose entry they take.
+    # An entry written here for names that changed, or changed back, keeps its source's failure until the source is read,
+    # since the journal and the last save end the failures of every source whose entry they take.
     read, kept = {}, {}
     for source, entry in entries.items():
         marked = changed(source) != ("names_changed_at" in entry)
@@ -1196,8 +1190,6 @@ class Evidence(NamedTuple):
     principal: str
     records: dict[str, dict]  # RECORD_FIELDS of each source, in snapshot order.
     claim_stage: str | None
-    # The stage and status of each source's claims, whether its checks kept any, and whether it waits to be read again for
-    # names it gives now.
     entries: dict[str, dict]
     failures: dict[str, Failure]
     sources: dict[str, set[str]]  # The sources of each Project entity whose name is not generic.
