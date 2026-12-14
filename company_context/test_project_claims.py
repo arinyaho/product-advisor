@@ -1590,7 +1590,8 @@ def test_a_participant_named_as_the_project_before_a_suffix_other_than_사업_or
                                   "가온 실증 지원사업 공고 2026-12", "가온 플랫폼 구축 공고 제2026-15호", "누리부 공고 제2024-0123호",
                                   "가온 OA답변서 자동화 솔루션 구축", "가온 대리인수수료 지원사업", "가온 OA 답변서 작성 지원 용역",
                                   "등록료 납부 대행 용역", "NOVA-21 [Phase2] Harbor Response Platform", "ARGO-3 [KR] Harbor Data Platform",
-                                  "HORIZON-2025 [EU] Data Space Pilot"))
+                                  "HORIZON-2025 [EU] Data Space Pilot", "가온 특허 동향·분석 사업", "누리청 가온 센서 시범구매",
+                                  "가온 OA 답변서 제출 지원 용역", "해외 특허 비용 지원사업", "IP 출원 2026 지원사업", "B-1 하천 관측 사업"))
 def test_a_name_with_a_word_that_is_not_a_number_is_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == [[name]]
 
@@ -1603,19 +1604,22 @@ def test_a_numbered_name_with_a_formal_name_that_is_not_a_number_is_listed(tmp_p
 @pytest.mark.parametrize("name", ("10-2024-0123456", "10-2024-0123456 출원", "출원번호 10-2024-0123456", "10-2024-0123456 특허 출원료",
                                   "P24-0123KR", "ABC-1234", "KCT0009876", "NCT01234567", "1711234567", "과제고유번호 1711234567",
                                   "RS-2024-00123456", "RS-2024-00123456 과제", "출원번호: 10-2024-0123456",
-                                  "특허 제10-1234567호"))
+                                  "특허 제10-1234567호", "RS-2024-00123456\u200b", "\ufeffRS-2024-00123456"))
 def test_a_name_that_is_only_a_patent_reference_jira_or_registry_number_is_not_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == []
 
 
 @pytest.mark.parametrize("name", ("가온 화분 급수 장치 특허 출원", "가온 화분 특허 출원 건", "10-2024-0123456 등록료 납부",
                                   "P24-0123KR 대리인수수료", "10-2024-0123456 OA 답변서", "공고 제2024-0124호", "공고번호 2024-0125",
-                                  "WP3 가온 모듈 시제품 개발", "WP-2 가온 모듈 검증", "B3-2", "B3–2", "GAON-412"))
+                                  "WP3 가온 모듈 시제품 개발", "WP-2 가온 모듈 검증", "B3-2", "B3–2", "GAON-412", "B-1", "C-12",
+                                  "미국특허출원 제17/123456호", "미국특허출원 17/123456호", "유럽 특허 출원 22 123 456.1 - 1234",
+                                  "미국 출원 17/123456 등록료 납부 및 청구항 번역문 제출", "미국 출원 17/123456 RCE후 Final OA 답변서 제출",
+                                  "특허 제10-2024-0123456호 출원 견적", "3월 국내, 해외 특허 비용"))
 def test_a_name_of_patent_paperwork_an_announcement_number_a_work_package_or_a_ticket_key_is_not_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == []
 
 
-@pytest.mark.parametrize("name", ("누리샘", "가온", "NRX", "B-1"))
+@pytest.mark.parametrize("name", ("누리샘", "가온", "NRX"))
 def test_a_name_of_three_characters_or_fewer_is_listed_only_when_a_document_names_it(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name], record=THREAD) == []
     (tmp_path / "document").mkdir()

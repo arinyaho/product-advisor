@@ -109,8 +109,9 @@ LOOSE_DOT = re.compile("(?<![0-9])\u00b7|\u00b7(?![0-9])")  # A dot between two 
 # 출원번호 10-2024-0123456.
 IDENTIFIER = re.compile(r"제?([0-9a-z_./#:-]+)호?")
 NUMBER_WORDS = re.compile("(?:특허|출원|등록|과제|고유|관리|번호|료)+:?")
-PAPERWORK = re.compile(r"(?:출원|등록료납부|대리인수수료|oa답변서)건?$|^공고(?:번호)?:?제?[0-9][0-9-]*호?$")
-ONE_CODE, WORK_PACKAGE = re.compile(r"[a-z][a-z0-9]+-[0-9]+(?:-[0-9]+)*"), re.compile(r"wp-?[0-9]+(?:-[0-9]+)*")
+PAPERWORK = re.compile(r"(?:출원(?:견적)?|등록료납부|대리인수수료|oa답변서(?:제출)?|번역문제출|특허비용)건?$"
+                       r"|출원(?:번호)?:?제?(?:[0-9][./,-]?){8,}호?$|^공고(?:번호)?:?제?[0-9][0-9-]*호?$")
+ONE_CODE, WORK_PACKAGE = re.compile(r"[a-z][a-z0-9]*-[0-9]+(?:-[0-9]+)*"), re.compile(r"wp-?[0-9]+(?:-[0-9]+)*")
 TAIL = re.compile(r"(?:\([^()]*\)|\[[^\[\]]*\])+$")
 SHORT_NAME = 3
 # A generic name names no one 사업, so it is not listed and joins nothing: a name empty once compared, a bare generic word,
@@ -265,6 +266,7 @@ def numbered_only(name):
 
 def names_no_project(name, documented):
     """`documented` tells whether a document names the group, whose short name is then a 사업's own."""
+    name = "".join(character for character in name if unicodedata.category(character) != "Cf")  # As U+200B or U+FEFF.
     words = re.sub(DASH, "-", unicodedata.normalize("NFKC", name)).casefold().split()
     return (numbered_only(name) or not documented and len(spelling(name)) <= SHORT_NAME
             or PAPERWORK.search(spelling(name)) is not None or len(words) == 1 and ONE_CODE.fullmatch(words[0]) is not None
