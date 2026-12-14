@@ -397,7 +397,6 @@ def test_a_batch_alternates_withdrawn_and_new_records_and_takes_records_whose_pu
 
 
 def publishing(profile):
-    """A building stand-in that leaves the candidate a generation a later batch can build over."""
     async def build(source, index, models, **_):
         prior = {key: source[key] for key in ("principal", "records", "extraction_profile", "people") if key in source}
         index.mkdir(mode=0o700)
@@ -409,8 +408,6 @@ def publishing(profile):
 
 
 def consecutive_batches(tmp_path, profile, previous, request, names):
-    """Runs build_batch once per name, each over the candidate the one before it built, and returns the replies and the
-    records each batch's generation holds."""
     replies, built = [], []
     for name in names:
         candidate = tmp_path / name

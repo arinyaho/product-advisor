@@ -44,7 +44,6 @@ RESPONSE_STORE = "extraction-responses.json"
 FAILURE_LOG = "graph-failures.log"
 CLAIMS = "claims.json"
 PROJECT_EVIDENCE = "project-evidence.json"
-# A batch's plan for the next: the source IDs it withdrew until their own batch, and whether withdrawn or new records come first.
 BATCH_PLAN = "batch-plan.json"
 TURNS = ("withdrawn", "new")
 CLAIM_STORE = "claim-responses.json"
@@ -536,7 +535,6 @@ def plan_batch(records, old_records, withdrawn, people, old_people, turn="withdr
 
 
 def batch_plan(generation):
-    """The plan a generation's batch left for the next one; a generation that left none is planned as a first batch."""
     path = generation / BATCH_PLAN
     try:
         mode = path.lstat().st_mode
