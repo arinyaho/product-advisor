@@ -10,6 +10,7 @@ from pathlib import Path
 import random
 import re
 import sys
+import time
 from types import SimpleNamespace
 import unicodedata
 from unittest.mock import AsyncMock, patch
@@ -1598,7 +1599,10 @@ def test_a_participant_named_as_the_project_before_a_suffix_other_than_사업_or
                                   "누리시 대기오염 배출원 20260315", "누리 산단 미세먼지 배출원 1711234567", "누리 산단 미세먼지 배출원",
                                   "누리청 중소기업 해외 특허 비용", "중소기업 해외 특허비용", "가온 표준특허 비용", "누리청 표준특허비용 건",
                                   "가온 해외 출원 견적", "누리 배출원 견적", "가온 다국어 번역문 제출", "가온 기술문서 번역문 제출",
-                                  "누리청 KOA 답변서 제출", "K-9-2", "PCT 출원 PCT/KR2024/012345"))
+                                  "누리청 KOA 답변서 제출", "K-9-2", "PCT 출원 PCT/KR2024/012345",
+                                  "누리 2026 월드클래스 기업 해외 특허 비용", "누리청 2026년 3월 공고 중소기업 해외 특허 비용",
+                                  "가온 제3 월성 단지 표준특허 비용", "가온 공동출원", "누리 방출원 2026-2027", "가온 검출원 견적",
+                                  "유럽 특허 출원 EP22123456.1", "미국 특허 출원 No. 17/123456", "미국 특허 출원 (17/123456)"))
 def test_a_name_with_a_word_that_is_not_a_number_is_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == [[name]]
 
@@ -1621,7 +1625,12 @@ def test_a_name_that_is_only_a_patent_reference_jira_or_registry_number_is_not_l
                                   "WP3 가온 모듈 시제품 개발", "WP-2 가온 모듈 검증", "B3-2", "B3–2", "GAON-412",
                                   "미국특허출원 제17/123456호", "미국특허출원 17/123456호", "유럽 특허 출원 22 123 456.1 - 1234",
                                   "미국 출원 17/123456 등록료 납부 및 청구항 번역문 제출", "미국 출원 17/123456 RCE후 Final OA 답변서 제출",
-                                  "특허 제10-2024-0123456호 출원 견적", "3월 국내, 해외 특허 비용"))
+                                  "특허 제10-2024-0123456호 출원 견적", "3월 국내, 해외 특허 비용", "미국출원 건", "가온 상표출원",
+                                  "일본 분할출원", "미국출원", "국내출원", "미국 가출원", "가온 디자인출원 건", "누리 실용신안출원",
+                                  "미국 계속출원 건", "우선권주장출원", "미국 특허-출원", "PCT-출원", "[특허]출원", "(미국)출원", "미국/출원",
+                                  "공고 제2024-0124 호", "공고번호 : 2024-0125", "10-2024-0123456 OA-답변서", "공고 2024 - 0124",
+                                  "공고 번호 : 제2024-0124호", "공고번호: 제 2024-0124 호", "10-2024-0123456 등록료-납부",
+                                  "P24-0123KR 대리인-수수료"))
 def test_a_name_of_patent_paperwork_an_announcement_number_a_work_package_or_a_ticket_key_is_not_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == []
 
@@ -1646,6 +1655,30 @@ def test_a_short_name_is_listed_for_a_document_only_when_the_caller_may_read_tha
 def test_a_name_that_names_no_사업_with_a_formal_name_that_does_is_listed(tmp_path, profile, name):
     formal = (name, "formal_name", "가온 열지도 구축 사업", f"{name} 사업명: 가온 열지도 구축 사업")
     assert listed_names(tmp_path, profile, [name], formal, record=THREAD) == [[name]]
+
+
+@pytest.mark.parametrize("numbered, name", (
+    ("RS-2024-00123456", "누리샘"), ("1711234567", "누리샘"), ("K-9-2", "하천 관측 고도화"),
+    ("계약번호 20261234567", "누리 하천 관측 고도화"), ("과제번호 : RS-2024-00123456", "누리샘"), ("(RS-2024-00123456)", "누리샘"),
+    ("No. RS-2024-00123456", "누리샘"), ("연구개발과제번호 RS-2024-00123456", "하천 관측 고도화"),
+    ("미국출원 제17/123456호", "하천 관측 고도화")))
+def test_a_row_names_a_name_of_any_length_before_a_number_a_code_or_paperwork(tmp_path, profile, numbered, name):
+    alias = (numbered, "alias", name, f"{numbered}({name})")
+    assert listed_names(tmp_path, profile, (numbered, name), alias) == [[name, numbered]]
+
+
+def test_a_formal_name_that_is_a_number_does_not_title_the_row(tmp_path, profile):
+    numbered, name = "RS-2024-00123456", "하천 관측 고도화"
+    formal = (name, "formal_name", numbered, f"{name} 과제번호: {numbered}")
+    assert listed_names(tmp_path, profile, (numbered, name), formal) == [[name, numbered]]
+
+
+def test_a_long_name_is_judged_in_linear_time():
+    for length in (24_000, 100_000):
+        name = ("3월 특허 출원 견적 특허 비용 " * length)[:length]
+        started = time.perf_counter()
+        claims.names_no_project(name, True)
+        assert time.perf_counter() - started < 1
 
 
 def test_a_row_names_its_formal_name_first_then_names_and_numbers_or_codes_last(tmp_path, profile):
