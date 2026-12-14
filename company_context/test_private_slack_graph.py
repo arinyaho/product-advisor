@@ -1213,7 +1213,7 @@ def test_a_batch_whose_model_refuses_or_garbles_its_answer_fails_as_that_answer(
     assert (reply["error"], len(sent)) == (code, 1)
 
 
-def build_refusing_the_vendor_summary(root, profile, answer):
+def build_refusing_the_vendor_summary(root, profile, answer, refusals=None):
     summaries = []
 
     async def post(url, json, headers):
@@ -1224,7 +1224,8 @@ def build_refusing_the_vendor_summary(root, profile, answer):
         prompt = json["messages"][-1]["content"]
         if '{"Description"' in prompt:
             summaries.append(prompt)
-            if "Entity Name: Shared Vendor" in prompt:
+            refused = len([sent for sent in summaries if "Entity Name: Shared Vendor" in sent])
+            if "Entity Name: Shared Vendor" in prompt and (refusals is None or refused <= refusals):
                 if isinstance(answer, type):
                     raise answer("synthetic", request=request)
                 if isinstance(answer, int):
@@ -1255,8 +1256,19 @@ def test_a_batch_whose_model_refuses_a_description_summary_publishes_the_descrip
     assert {data["description"] for _, _, data in stored.edges(data=True) if "Pilot Program" in data["description"]
             or "Summary of" in data["description"]} == {"Summary of FIRSTMARK SECONDMARK"}
     assert len([prompt for prompt in summaries if "Entity Name: Shared Vendor" in prompt]) == (
-        2 if answer["choices"][0]["message"]["content"] == "" else 1)
+        4 if answer["choices"][0]["message"]["content"] == "" else 2)
     assert "Withheld" not in json.dumps(reply) and "Withheld" not in stored_text(root)
+
+
+def test_a_description_summary_the_model_refuses_once_is_asked_again_and_keeps_its_summary(tmp_path, monkeypatch, profile):
+    monkeypatch.setattr(graph, "uniform", lambda low, high: 0)
+    root = tmp_path / "generation"
+    reply, summaries = build_refusing_the_vendor_summary(
+        root, profile, {"choices": [{"finish_reason": "content_filter", "message": {"content": "Withheld"}}]}, refusals=1)
+    assert "error" not in reply and reply["summary_fallbacks"] == 0
+    assert len([prompt for prompt in summaries if "Entity Name: Shared Vendor" in prompt]) == 2
+    stored = networkx.read_graphml(next((root / "index").rglob("*.graphml")))
+    assert stored.nodes["Shared Vendor"]["description"].startswith("Summary of")
 
 
 @pytest.mark.parametrize("answer, code", ((503, "local_model_http_error"), (429, "local_model_rate_limit"),
@@ -2837,4 +2849,4 @@ def test_a_batch_reports_the_endpoint_failure_that_follows_a_refused_summary(mon
             asyncio.run(summarized(models, "summarize"))
         with pytest.raises(RuntimeError):
             asyncio.run(models.extract("next"))
-    assert (models.summary_fallbacks, models.failure_code) == (1, "local_model_http_error")
+    assert models.failure_code == "local_model_http_error"

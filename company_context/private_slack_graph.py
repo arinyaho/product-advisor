@@ -61,7 +61,6 @@ class FailureDiagnostics:
     failure_code = None
     failure_detail = None
     cut_off_replies = 0
-    summary_fallbacks = 0
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -70,7 +69,6 @@ class FailureDiagnostics:
     def record_receipt(self, receipt):
         super().record_receipt(receipt)
         self.cut_off_replies += bool(receipt.get("cut_off_reply_used"))
-        self.summary_fallbacks += bool(receipt.get("summary_refused"))
         if receipt.get("source_failure"):
             self.source_failure_details.setdefault(receipt["source_failure"], failure_detail(receipt))
         # A source failure leaves the client taking calls, so the batch reports the endpoint failure that stopped it, if any.
