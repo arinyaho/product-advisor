@@ -531,8 +531,25 @@ def plan_batch(records, old_records, withdrawn, people, old_people, turn="withdr
     staying, leaving = {row["source_id"] for row in kept}, {row["source_id"] for row in out}
     retained = [old_records[row["source_id"]] for row in later if row["source_id"] in staying]
     still_out = [row["source_id"] for row in later if row["source_id"] in leaving]
-    following = "withdrawn" if later and later[0]["source_id"] in leaving else "new"
+    following = "new" if later and later[0]["source_id"] not in leaving else "withdrawn"
     return unchanged, batch, retained, len(later), len(retained) + len(still_out), {"withdrawn": still_out, "next": following}
+
+
+def batch_plan(generation):
+    """The plan a generation's batch left for the next one; a generation that left none is planned as a first batch."""
+    path = generation / BATCH_PLAN
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return {"withdrawn": [], "next": "withdrawn"}
+    try:
+        plan = json.loads(path.read_text()) if stat.S_ISREG(mode) else None
+    except (OSError, ValueError):
+        plan = None
+    if (not isinstance(plan, dict) or plan.get("next") not in TURNS or not isinstance(plan.get("withdrawn"), list)
+            or not all(isinstance(value, str) for value in plan["withdrawn"])):
+        raise ValueError("Previous Slack graph is incomplete")
+    return plan
 
 
 async def build_batch(root, request, *, profile=None, parallelism=1, workspace_sources=False, kept=None):
@@ -552,14 +569,8 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
             stream.close()
     source = snapshot(request, workspace_sources=workspace_sources)
     previous = prior = None
-    earlier = {"withdrawn": [], "next": "withdrawn"}
     if "previous" in request:
         previous, prior = previous_index(root, request["previous"], source["principal"])
-        stored = previous.parent / BATCH_PLAN
-        earlier = json.loads(stored.read_text()) if stored.is_file() and not stored.is_symlink() else earlier
-        if (not isinstance(earlier, dict) or earlier.get("next") not in TURNS or not isinstance(earlier.get("withdrawn"), list)
-                or not all(isinstance(value, str) for value in earlier["withdrawn"])):
-            raise ValueError("Previous Slack graph is incomplete")
         previous_profile = json.loads((previous.parent / "ready.json").read_text()).get("profile_id")
         if previous_profile is None:
             raise ModelSettingsFailure("graph_generation_model_invalid")
@@ -574,10 +585,14 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
                                                                    source["extraction_profile"])
         if kept and kept.rag and not reuse:
             raise BuildProcessRestart("previous_not_reusable")
-        old_records = {row["source_id"]: row for row in prior["records"]} if reuse else {}
+        if reuse:
+            old_records, earlier = {row["source_id"]: row for row in prior["records"]}, batch_plan(previous.parent)
+        else:
+            # A rebuild from scratch still withdraws what the previous generation published until it is built again.
+            old_records, earlier = {}, {"withdrawn": [row["source_id"] for row in prior["records"]] if prior else [], "next": "withdrawn"}
         unchanged, batch, retained, remaining, redo, following = plan_batch(
-            source["records"], old_records, set(earlier["withdrawn"]) if reuse else set(), context.directory(source["people"]),
-            context.directory(prior.get("people", {}) if reuse else {}), earlier["next"] if reuse else "withdrawn")
+            source["records"], old_records, set(earlier["withdrawn"]), context.directory(source["people"]),
+            context.directory(prior.get("people", {}) if reuse else {}), earlier["next"])
         plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining, redo=redo)
         private_textbooks.write(root / BATCH_PLAN, following)
         progress.write_text(json.dumps({

@@ -454,6 +454,46 @@ def test_batches_of_one_record_take_withdrawn_and_new_records_in_turn(tmp_path, 
     assert [reply["indexed"][-1] for reply in replies] == ["slack:2", "slack:9", "slack:1", "slack:8"]
 
 
+
+def test_a_build_that_leaves_nothing_starts_the_next_build_with_withdrawn_records(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 2)
+    old = message(1, "2020-01-01T00:00:00+00:00")
+    previous = published_generation(tmp_path / "previous", [old], profile)
+    planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
+                                           "records": [{**old, "text": "Changed body"}, message(2, "2026-01-01T00:00:00+00:00")]}, profile)
+    assert json.loads((tmp_path / "candidate" / graph.BATCH_PLAN).read_text()) == {"withdrawn": [], "next": "withdrawn"}
+
+
+def broken_plan(path, kind):
+    if kind == "symlink":
+        (path.parent / "elsewhere.json").write_text(json.dumps({"withdrawn": [], "next": "new"}))
+        path.symlink_to(path.parent / "elsewhere.json")
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:
+        path.write_text({"malformed": "{", "shape": json.dumps({"withdrawn": "slack:1", "next": "new"})}[kind])
+
+
+@pytest.mark.parametrize("kind", ("symlink", "directory", "fifo", "malformed", "shape"))
+def test_a_batch_refuses_a_previous_generation_whose_batch_plan_is_not_a_plan(tmp_path, profile, kind):
+    previous = published_generation(tmp_path / "previous", [message(1, "2020-01-01T00:00:00+00:00")], profile)
+    broken_plan(previous / graph.BATCH_PLAN, kind)
+    with pytest.raises(graph.BuildFailure) as failure:
+        planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
+                                               "records": [message(2, "2026-01-01T00:00:00+00:00")]}, profile)
+    assert failure.value.frames.splitlines()[0] == "ValueError" and "in batch_plan" in failure.value.frames
+
+
+def test_a_batch_that_cannot_reuse_the_previous_generation_ignores_its_batch_plan(tmp_path, profile):
+    old = message(1, "2020-01-01T00:00:00+00:00")
+    previous = published_generation(tmp_path / "previous", [old], profile, config={"engine": "an earlier release"})
+    broken_plan(previous / graph.BATCH_PLAN, "malformed")
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous), "records": [old]}, profile)
+    assert seen["records"] == [old] and result["remaining"] == 0
+
+
 SCANNED = [{"start": 0, "end": 11}]
 
 
@@ -555,12 +595,13 @@ def test_batches_over_records_with_and_without_slack_chunking_finish(tmp_path, p
 def test_a_previous_generation_built_with_another_index_configuration_is_rebuilt_in_batches(
         tmp_path, profile, monkeypatch):
     monkeypatch.setattr(graph, "BATCH_SIZE", 1)
-    kept, newer = message(1, "2024-01-01T00:00:00+00:00"), message(2, "2026-11-30T09:00:00+00:00")
-    previous = published_generation(tmp_path / "previous", [kept], profile, config={"engine": "an earlier release"})
+    kept, other, newer = (message(1, "2024-01-01T00:00:00+00:00"), message(3, "2023-01-01T00:00:00+00:00"),
+                          message(2, "2026-11-30T09:00:00+00:00"))
+    previous = published_generation(tmp_path / "previous", [kept, other], profile, config={"engine": "an earlier release"})
     seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
-                                                          "records": [kept, newer]}, profile)
-    assert seen["records"] == [newer] and seen["previous"] is None
-    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:2"], [], 1)
+                                                          "records": [kept, other, newer]}, profile)
+    assert seen["records"] == [kept] and seen["previous"] is None
+    assert (result["indexed"], result["retained"], result["remaining"], result["remaining_redo"]) == (["slack:1"], [], 2, 1)
 
 
 def test_a_batch_that_only_withdraws_records_builds_once(tmp_path, profile):
