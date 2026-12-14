@@ -2399,6 +2399,12 @@ def test_an_edit_to_a_check_function_changes_the_claim_stage(tmp_path):
     assert module.stage(SyntheticModels.config) != stage()
 
 
+def test_a_new_list_file_format_changes_the_claim_stage(monkeypatch):
+    before = stage()
+    monkeypatch.setattr(claims, "EVIDENCE_FORMAT", claims.EVIDENCE_FORMAT + 1)
+    assert stage() != before
+
+
 @pytest.mark.parametrize(("written", "edited"), (
     ('f"[chunk {number}]\\n', 'f"[part {number}]\\n'),
     ('"\\n\\n".join(f"[chunk', '"\\n".join(f"[chunk'),

@@ -237,7 +237,8 @@ def parsed(function):
 
 
 def stage(config):
-    return context.digest({"read": read_stage(config), "code": CODE})
+    """A new list file format is a new stage, so Bizmap builds again and the build writes the file the list reads."""
+    return context.digest({"read": read_stage(config), "code": CODE, "evidence": EVIDENCE_FORMAT})
 
 
 def normal(text):
