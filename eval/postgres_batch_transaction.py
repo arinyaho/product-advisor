@@ -3,8 +3,9 @@ transaction make it all-or-nothing? A reader in another connection polls row cou
 
     POSTGRES_HOST=… POSTGRES_PORT=… POSTGRES_USER=… POSTGRES_PASSWORD=… python eval/postgres_batch_transaction.py
 
-Needs asyncpg and pgvector beside the engine's requirements; drops and creates database `proto` of a throwaway server.
+Needs asyncpg and pgvector beside the engine's requirements; drops and creates database `proto`, so run it only against a throwaway server.
 """
+from urllib.parse import quote
 import asyncio, hashlib, json, os, sys, time
 os.environ.update(POSTGRES_DATABASE="proto", POSTGRES_VECTOR_INDEX_TYPE="HNSW_HALFVEC")
 import asyncpg, numpy as np
@@ -14,7 +15,8 @@ from lightrag.utils import EmbeddingFunc
 def dsn(database):
     """The POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER and POSTGRES_PASSWORD that LightRAG reads, for a throwaway server."""
     env = os.environ
-    return f"postgresql://{env['POSTGRES_USER']}:{env['POSTGRES_PASSWORD']}@{env['POSTGRES_HOST']}:{env['POSTGRES_PORT']}/{database}"
+    user, password = (quote(env[key], safe="") for key in ("POSTGRES_USER", "POSTGRES_PASSWORD"))
+    return f"postgresql://{user}:{password}@{env['POSTGRES_HOST']}:{env['POSTGRES_PORT']}/{database}"
 
 
 DIM = 2560

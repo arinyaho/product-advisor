@@ -23,7 +23,7 @@ Production holds 18,602 published records of 57,910 sources; its generation is 2
 
 ## Generation model
 
-A published generation must never change under a running read, and a batch must publish whole or not at all (#50 criterion 4). LightRAG's PG storages commit store by store: inserting four documents, a reader polling another connection saw 15 and 16 distinct states in two runs, among them the whole graph with its vectors before any document was marked processed (measured, `eval/postgres_batch_transaction.py`).
+A published generation must never change under a running read, and a batch must publish whole or not at all (#50 criterion 4). LightRAG's PG storages commit store by store: inserting four documents, a reader polling another connection saw 15 distinct states, among them the whole graph with its vectors before any document was marked processed (measured, `eval/postgres_batch_transaction.py`).
 
 | | Workspace per generation, copied | One workspace per graph, readers filter on a version | One live workspace, one transaction per batch |
 |---|---|---|---|
@@ -93,9 +93,9 @@ Each role's password is a separate owner-only file; a process receives only its 
 
 ## Moving production
 
-The owner decided to load each published generation into Postgres instead of rebuilding it, replacing #50's rebuild constraint: the load calls no model and keeps the published graph exactly, while a rebuild from `extraction-responses.json` would still embed about 1.2 million texts, call the chat model for every merged description summary, and run 187 batches. `eval/postgres_load.py` checked the mapping: a small file generation written through the PG stores with its stored vectors made no model call, and four mixed queries returned the same entities, relations and chunks from Postgres as from the files (measured).
+The owner decided to load each published generation into Postgres instead of rebuilding it, replacing #50's rebuild constraint: the load calls no model and keeps the published graph exactly, while a rebuild from `extraction-responses.json` would still embed about 1.2 million texts, call the chat model for every merged description summary, and run 187 batches. `eval/postgres_load.py` checked the mapping: a small file generation written through the PG stores with its stored vectors made no model call, both graphs held 43 nodes and 40 edges, and four mixed queries returned the same entities, relations and chunks from Postgres as from the files, in the same order apart from one query whose relations LightRAG ranks equal (same degree and weight): those came in each store's own order, insertion order in NetworkX and key order in Postgres (measured). The passage comparison under [HNSW](#hnsw) therefore compares the file generation with the loaded one in rank order and reports such ties.
 
-The load is a one-time engine command that Bizmap's `upgrade_data.py` runs per published graph while services are stopped, and that goes once production has run it. It opens one store at a time from the file generation, writes it with `COPY` in LightRAG's table layout (vectors as stored, chunk rows with the order and token counts from the text chunk store), skips the LLM response cache, builds each HNSW index after its rows under the name LightRAG looks for, writes the `generation` row naming the published folder, and checks row counts and a sample of rows against the files before the file stores are removed.
+The load is a one-time engine command that Bizmap's `upgrade_data.py` runs per published graph while services are stopped, and that goes once production has run it. It opens one store at a time from the file generation, writes it with `COPY` in LightRAG's table layout (vectors as stored, chunk rows with the order and token counts from the text chunk store), skips the LLM response cache, builds each HNSW index after its rows under the name LightRAG looks for, writes the `generation` row naming the published folder, and checks row counts and a sample of rows against the files before the generation's LightRAG store files are removed; its `snapshot.json`, keyword index and claims stay.
 
 | Unified graph at 18,602 records | Estimate (inferred) |
 |---|---|
@@ -104,7 +104,7 @@ The load is a one-time engine command that Bizmap's `upgrade_data.py` runs per p
 | Build the three HNSW indexes (about 0.1, 0.4 and 0.7 million rows) | About 1 hour with 8 parallel workers (100,000 public text embeddings took 236 s) |
 | Verify | About 10 minutes |
 | Downtime | About 2 hours: no build or read of any graph while `upgrade_data.py` runs; audience graphs add time in proportion to their size |
-| Disk peak | About 60 GB: the 29 GB file generation, about 20 GB of Postgres tables and indexes, and up to `max_wal_size` (8 GB) of WAL, until the file stores are removed; graphs load one after another, so the largest graph sets the peak |
+| Disk peak | About 60 GB: the 29 GB file generation, about 20 GB of Postgres tables and indexes, and up to `max_wal_size` (8 GB) of WAL, until the LightRAG store files are removed; graphs load one after another, so the largest graph sets the peak |
 
 ## HNSW
 
@@ -119,7 +119,7 @@ The load is a one-time engine command that Bizmap's `upgrade_data.py` runs per p
 
 The synthetic sets bound the range; the public embeddings are the evidence. `m = 16`, `ef_construction = 64` and `ef_search = 200` return 98% of the exact top 40 in 8 ms. `m = 32` reaches that at `ef_search` 100 but builds 2.7 times slower, a cost every batch and the move pay on each insert, while `ef_search` can rise at any time without a rebuild. `halfvec` loses no recall (an exact search over it finds all of the float32 top 40 on the public vectors), halves storage, and is the only pgvector type indexable above 2,000 dimensions; dropping dimensions would change the embedding model the ZDR requirement fixes.
 
-LightRAG never sets `hnsw.ef_search`, which stays at 40 while its vector query asks for 40 rows and `exclude` asks for more, so the engine sets it to 200 through the connection's server settings. pgvector 1.0.0 defaults `hnsw.iterative_scan` to `strict_order`, which keeps scanning while LightRAG's workspace and cosine threshold filters drop candidates. With a second graph of the same size in the same table, on the clustered set:
+LightRAG never sets `hnsw.ef_search`, which stays at 40 while its vector query asks for 40 rows and `exclude` asks for more, so the engine sets `POSTGRES_SERVER_SETTINGS` to `hnsw.ef_search=200&hnsw.iterative_scan=strict_order`, which LightRAG passes to every connection it opens (a connection given these settings reports both, measured). `strict_order` keeps scanning while LightRAG's workspace and cosine threshold filters drop candidates; it is set explicitly rather than taken from pgvector's default, which differs between versions. With a second graph of the same size in the same table, on the clustered set:
 
 | `hnsw.iterative_scan` | `ef_search` 40: recall@40, queries short of 40 rows | `ef_search` 200: recall@40 |
 |---|---|---|
@@ -127,9 +127,9 @@ LightRAG never sets `hnsw.ef_search`, which stays at 40 while its vector query a
 | `strict_order` | 0.990, 0 | 0.9998 |
 | `relaxed_order` | 0.995, 0 | 0.9998 |
 
-Deleting 10,000 of 100,000 rows took 0.05 s and the `VACUUM` after it 136 s; a pass grows with the index, so at 3.8 million vectors it runs for about an hour in the background without blocking reads or writes (inferred).
+Deleting 10,000 of 110,000 rows took 0.05 s and the `VACUUM` after it 136 s; a pass grows with the index, so at 3.8 million vectors it runs for about an hour in the background without blocking reads or writes (inferred).
 
-**Recall at production scale.** The benchmark script of step 1 runs on the production host after the load, before the move is accepted, and states #50 criterion 2 in two measurements. Vectors: 1,000 stored chunk, entity and relation vectors used as queries against each full table, HNSW top 40 against an exact search (`SET enable_indexscan = off`), recall@40 at least 0.97. Passages: a fixed set of 50 queries, embedded once and kept, run through `search` three ways: on the file generation, on the loaded database with exact vector search, and with HNSW. File and exact must return the same passages, which proves the load; HNSW must return at least 95% of the exact top 10 passages. A shortfall raises `ef_search` and runs again.
+**Recall at production scale.** The benchmark script of step 1 runs on the production host after the load, before the move is accepted, and states #50 criterion 2 in two measurements. Vectors: 1,000 stored chunk, entity and relation vectors used as queries against each full table, HNSW top 40 against an exact search (`SET enable_indexscan = off`), recall@40 at least 0.97. Passages: a fixed set of 50 queries, embedded once and kept, run through `search` three ways: on the file generation, on the loaded database with exact vector search, and with HNSW. File and exact must return the same passages in the same order apart from records LightRAG ranks equal, which the script lists, and that proves the load; HNSW must return at least 95% of the exact top 10 passages. A shortfall raises `ef_search` and runs again.
 
 ## Read path
 
@@ -138,12 +138,12 @@ Deleting 10,000 of 100,000 rows took 0.05 s and the `VACUUM` after it 136 s; a p
 | Python start and engine import | 1.1 s per new process (measured) | Paid once by a warm `serve` process |
 | Connection and snapshot | Milliseconds on the internal network (estimated) | 20 ms |
 | Query embedding | One OpenRouter round trip | Outside engine time |
-| Three vector queries | 8 ms each at 100,000 vectors (measured), growing with the logarithm of the rows | 100 ms together |
-| Graph expansion (nodes, degrees, edges, chunk tracking) | Indexed primary-key reads (estimated tens of ms) | 200 ms |
+| Three vector queries | 8 ms each at 100,000 vectors (measured), growing with the logarithm of the rows; one after another, see below | 100 ms together |
+| Graph expansion (nodes, degrees, edges, chunk tracking) | Indexed primary-key reads (estimated tens of ms), one after another | 200 ms |
 | `pick_by_vector_similarity` | The vectors of chunks the matched entities cite, about 1,500 at 3,200 synthetic records (measured), about 7.5 MB (inferred) | 200 ms |
 | Keyword search and corpus lookups | SQLite by key | 200 ms |
 
-Engine time, model round trip excluded, targets under 1 s warm and under 2.5 s in a new process, within #50's 5 s and flat as the graph grows. Building `Corpus` from `snapshot.json` would add 2.6 s per 3,200 records, about 47 s at 58,000 (inferred), which is why reads use the corpus lookups.
+A read runs every query on its one held connection, so the queries LightRAG issues together with `asyncio.gather` (the entity, relation and chunk searches, and the batched graph reads) run one after another; the targets above add them up. Engine time, model round trip excluded, targets under 1 s warm and under 2.5 s in a new process, within #50's 5 s and flat as the graph grows. Building `Corpus` from `snapshot.json` would add 2.6 s per 3,200 records, about 47 s at 58,000 (inferred), which is why reads use the corpus lookups.
 
 ## Operations
 
@@ -156,7 +156,7 @@ Engine time, model round trip excluded, targets under 1 s warm and under 2.5 s i
 
 ## Delivery
 
-1. **Engine on Postgres** (product-advisor #50). PG storages for Bizmap graphs with a database per graph from configuration; the batch transaction with `prepare`, `commit`, `discard` and `reconcile`; reads bound to `--root`; corpus lookups; the `verify_chunks` replacement; the paths above removed; the load command; the benchmark script; CI with a Postgres service and the batch transaction test.
+1. **Engine on Postgres** (product-advisor #50). PG storages for Bizmap graphs with a database per graph from configuration; the batch transaction with `prepare`, `commit`, `discard` and `reconcile`; reads bound to `--root`; corpus lookups; the `verify_chunks` replacement; the paths above removed; the load command; the benchmark script; CI with a Postgres service, the batch transaction test and a read as the reader role; README and `docs/company-ontology.md` describing the storage.
 2. **Bizmap.** The issue to file once this design settles, "Run graph storage on Postgres": the `postgres` service and pinned image, the three roles and their password files, a database per unified and audience graph created and dropped with the graph and dropped again at a take-down or a build from scratch, the publication steps under the publication lock with `reconcile` at startup and before each build, `read_published` starting over on `graph_generation_superseded`, `waiting_sources` reading the candidate's projects file, the load in `upgrade_data.py` with the recall check before the move is accepted, and the nightly backup.
 3. **After the move.** Remove the load command and the rename commands; decide whether the `serve` pool still earns its place once a new process answers within the target.
 
@@ -168,10 +168,15 @@ This design departs from #50 in three places, which the owner confirms or reject
 - **Criterion 4.** #50 asks that retiring a generation leave no rows of it. Here retiring removes the folder and `VACUUM` frees the replaced rows; rows that must leave go with the dropped database.
 - **Criterion 5.** #50 asks that the published generation hold no LLM response cache. Here the cache lives in the graph's database beside the live stores; reads never query it and dumps carry it.
 
+Two further points need the owner:
+
+- **`max_prepared_transactions`.** Publication needs one prepared transaction per graph that is publishing, so the server sets it to the number of graphs (one unified graph per workspace and one per audience) with headroom; Postgres reserves shared memory for each slot, and changing it restarts the server.
+- **A second LightRAG patch point.** Besides the pool of one, the read path skips LightRAG's schema setup (`check_tables` and the graph store's DDL), which a read-only role cannot run. Both rest on LightRAG 1.5.7 internals; the CI tests pin them by running the batch transaction checks and a read as the reader role against the Postgres service, so a LightRAG upgrade that moves either fails CI before it reaches production.
+
 ## Evidence
 
 | Script | Output |
 |---|---|
-| [`eval/postgres_hnsw.py`](../eval/postgres_hnsw.py) | [public, `m` 16](../eval/results/postgres/hnsw-public-m16.json), [public, `m` 32](../eval/results/postgres/hnsw-public-m32.json), [synthetic clustered](../eval/results/postgres/hnsw-synthetic-clustered.json), [synthetic nearly unclustered](../eval/results/postgres/hnsw-synthetic-spread.json) |
+| [`eval/postgres_hnsw.py`](../eval/postgres_hnsw.py) | [public, `m` 16](../eval/results/postgres/hnsw-public-m16.json), [public, `m` 32](../eval/results/postgres/hnsw-public-m32.json), [synthetic clustered](../eval/results/postgres/hnsw-synthetic-clustered.json), [synthetic nearly unclustered](../eval/results/postgres/hnsw-synthetic-spread.json); the two synthetic outputs come from an earlier revision of the script that fixed `m` 16 and `ef_construction` 64 and wrote no `data`, `m` or `ef_construction` keys (the clustered one no `spread`, which was 0.6) |
 | [`eval/postgres_batch_transaction.py`](../eval/postgres_batch_transaction.py) | [states a reader saw](../eval/results/postgres/batch-transaction.jsonl) |
 | [`eval/postgres_load.py`](../eval/postgres_load.py) | [load without model calls](../eval/results/postgres/load.json) |

@@ -3,8 +3,9 @@ vectors, so no model is called, and does the loaded graph answer queries as the 
 
     POSTGRES_HOST=… POSTGRES_PORT=… POSTGRES_USER=… POSTGRES_PASSWORD=… python eval/postgres_load.py
 
-Needs asyncpg and pgvector beside the engine's requirements; drops and creates database `loaded` of a throwaway server.
+Needs asyncpg and pgvector beside the engine's requirements; drops and creates database `loaded`, so run it only against a throwaway server.
 """
+from urllib.parse import quote
 import asyncio, datetime, hashlib, json, os, shutil, sys, time
 os.environ.update(POSTGRES_DATABASE="loaded", POSTGRES_VECTOR_INDEX_TYPE="HNSW_HALFVEC")
 import asyncpg, numpy as np
@@ -15,7 +16,8 @@ from lightrag.utils import EmbeddingFunc
 def dsn(database):
     """The POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER and POSTGRES_PASSWORD that LightRAG reads, for a throwaway server."""
     env = os.environ
-    return f"postgresql://{env['POSTGRES_USER']}:{env['POSTGRES_PASSWORD']}@{env['POSTGRES_HOST']}:{env['POSTGRES_PORT']}/{database}"
+    user, password = (quote(env[key], safe="") for key in ("POSTGRES_USER", "POSTGRES_PASSWORD"))
+    return f"postgresql://{user}:{password}@{env['POSTGRES_HOST']}:{env['POSTGRES_PORT']}/{database}"
 
 
 DIM, WORK = 2560, os.path.join(os.environ.get("TMPDIR", "/tmp"), "postgres-load-work")
@@ -58,9 +60,10 @@ async def answers(rag, queries):
     for q in queries:
         data = (await rag.aquery_data(q, param=QueryParam(mode="mix", top_k=10, chunk_top_k=5, enable_rerank=False,
                                                           ll_keywords=[q], hl_keywords=[q])))["data"]
-        out.append({"entities": sorted(r["entity_name"] for r in data.get("entities", [])),
-                    "relations": sorted((r["src_id"], r["tgt_id"]) for r in data.get("relationships", [])),
-                    "chunks": sorted(r["content"] for r in data.get("chunks", []))})
+        # In rank order: the same records in another order would rank passages differently.
+        out.append({"entities": [r["entity_name"] for r in data.get("entities", [])],
+                    "relations": [(r["src_id"], r["tgt_id"]) for r in data.get("relationships", [])],
+                    "chunks": [r["content"] for r in data.get("chunks", [])]})
     return out
 
 
@@ -105,8 +108,13 @@ async def main():
     before = dict(calls)
     got = await answers(pg, queries)
     print(json.dumps({"build_calls": built, "model_calls_during_load": {k: before[k] - built[k] - 0 for k in calls},
-                      "load_s": round(loaded_s, 2), "queries_identical": got == expected,
-                      "rows": {"nodes": len(await graph.get_all_nodes()), "edges": len(await graph.get_all_edges())},
+                      "load_s": round(loaded_s, 2), "same_records": {kind: sum(sorted(map(str, a[kind])) == sorted(map(str, b[kind])) for a, b in zip(expected, got))
+                                       for kind in expected[0]},
+                      "same_rank_order": {kind: sum(a[kind] == b[kind] for a, b in zip(expected, got)) for kind in expected[0]},
+                      "queries": len(queries),
+                      "rows": {store: {"files": len(await getattr(files.chunk_entity_relation_graph, f"get_all_{store}")()),
+                                       "postgres": len(await getattr(pg.chunk_entity_relation_graph, f"get_all_{store}")())}
+                               for store in ("nodes", "edges")},
                       "file_hits": [sum(map(len, a.values())) for a in expected], "pg_hits": [sum(map(len, a.values())) for a in got]}))
     await files.finalize_storages()
     await pg.finalize_storages()

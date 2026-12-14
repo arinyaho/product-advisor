@@ -6,8 +6,9 @@ filtered to one of two graphs sharing a table.
 Vectors are synthetic, around cluster centers in a 128-dimension latent space spread by SPREAD (default 0.6), or, with
 BENCH_PARQUET naming a folder of the public `Qdrant/dbpedia-entities-openai3-text-embedding-3-large-3072-1M` parquet
 files, real text embeddings. BENCH_HNSW sets `m,ef_construction` (default 16,64). `sweep` stops after the recall sweep.
-The script drops and creates table `v` in database `postgres` of a throwaway server.
+The script drops and creates table `v` in database `postgres`, so run it only against a throwaway server.
 """
+from urllib.parse import quote
 import asyncio, json, os, sys, time
 import asyncpg, numpy as np
 from pgvector.asyncpg import register_vector
@@ -47,7 +48,8 @@ def points(n):
 def dsn(database):
     """The POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER and POSTGRES_PASSWORD that LightRAG reads, for a throwaway server."""
     env = os.environ
-    return f"postgresql://{env['POSTGRES_USER']}:{env['POSTGRES_PASSWORD']}@{env['POSTGRES_HOST']}:{env['POSTGRES_PORT']}/{database}"
+    user, password = (quote(env[key], safe="") for key in ("POSTGRES_USER", "POSTGRES_PASSWORD"))
+    return f"postgresql://{user}:{password}@{env['POSTGRES_HOST']}:{env['POSTGRES_PORT']}/{database}"
 
 
 async def load(db, ws, start, x):
