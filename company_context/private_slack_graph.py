@@ -44,6 +44,8 @@ RESPONSE_STORE = "extraction-responses.json"
 FAILURE_LOG = "graph-failures.log"
 CLAIMS = "claims.json"
 PROJECT_EVIDENCE = "project-evidence.json"
+BATCH_PLAN = "batch-plan.json"
+TURNS = ("withdrawn", "new")
 CLAIM_STORE = "claim-responses.json"
 NO_CLAIMS = {"stage": None, "sources": {}, "failures": {}}
 # LightRAG caps a name at 256.
@@ -503,8 +505,8 @@ def batch_length(pending):
     return min(len(pending), BATCH_SIZE)
 
 
-def plan_batch(records, old_records, people, old_people):
-    unchanged, pending = [], []
+def plan_batch(records, old_records, withdrawn, people, old_people, turn="withdrawn"):
+    unchanged, out, new, kept = [], [], [], []
     for row in records:
         old = old_records.get(row["source_id"])
         if old and same_apart_from_timestamps(without_ocr_spans(context.named_source(old, old_people, True)),
@@ -512,16 +514,40 @@ def plan_batch(records, old_records, people, old_people):
             ranges = {key: row[key] for key in ("ocr_spans",) if key in row}
             # Chunk ids hash the raw text, so a record whose new text only renders the same keeps its published text and ranges.
             unchanged.append(without_ocr_spans(old) | ranges if old["text"] == row["text"] else old)
+        elif old and same_text_and_link(old, row) and same_names(old, people, old_people):
+            kept.append(row)
+        elif old or row["source_id"] in withdrawn:
+            out.append(row)
         else:
-            pending.append(row)
-    pending = interleave_sources_newest_first([row for row in pending if row["source_id"] in old_records]) + interleave_sources_newest_first(
-        [row for row in pending if row["source_id"] not in old_records])
+            new.append(row)
+    # Withdrawn and new records take turns, also across batches, so neither waits for the other; a kept record stays
+    # searchable, so it comes last.
+    groups = interleave_sources_newest_first(out), interleave_sources_newest_first(new)
+    turns = zip_longest(*(groups if turn == "withdrawn" else reversed(groups)))
+    pending = [row for turn in turns for row in turn if row is not None] + interleave_sources_newest_first(kept)
     size = batch_length(pending)
     batch, later = pending[:size], pending[size:]
-    retained = [old_records[row["source_id"]] for row in later
-                if row["source_id"] in old_records and same_text_and_link(old_records[row["source_id"]], row)
-                and same_names(old_records[row["source_id"]], people, old_people)]
-    return unchanged, batch, retained, len(later)
+    staying, leaving = {row["source_id"] for row in kept}, {row["source_id"] for row in out}
+    retained = [old_records[row["source_id"]] for row in later if row["source_id"] in staying]
+    still_out = [row["source_id"] for row in later if row["source_id"] in leaving]
+    following = "new" if later and later[0]["source_id"] not in leaving else "withdrawn"
+    return unchanged, batch, retained, len(later), len(retained) + len(still_out), {"withdrawn": still_out, "next": following}
+
+
+def batch_plan(generation):
+    path = generation / BATCH_PLAN
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return {"withdrawn": [], "next": "withdrawn"}
+    try:
+        plan = json.loads(path.read_text()) if stat.S_ISREG(mode) else None
+    except (OSError, ValueError):
+        plan = None
+    if (not isinstance(plan, dict) or plan.get("next") not in TURNS or not isinstance(plan.get("withdrawn"), list)
+            or not all(isinstance(value, str) for value in plan["withdrawn"])):
+        raise ValueError("Previous Slack graph is incomplete")
+    return plan
 
 
 async def build_batch(root, request, *, profile=None, parallelism=1, workspace_sources=False, kept=None):
@@ -557,10 +583,16 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
                                                                    source["extraction_profile"])
         if kept and kept.rag and not reuse:
             raise BuildProcessRestart("previous_not_reusable")
-        old_records = {row["source_id"]: row for row in prior["records"]} if reuse else {}
-        unchanged, batch, retained, remaining = plan_batch(source["records"], old_records, context.directory(source["people"]),
-                                                           context.directory(prior.get("people", {}) if reuse else {}))
-        plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining)
+        if reuse:
+            old_records, earlier = {row["source_id"]: row for row in prior["records"]}, batch_plan(previous.parent)
+        else:
+            # A rebuild from scratch still withdraws what the previous generation published until it is built again.
+            old_records, earlier = {}, {"withdrawn": [row["source_id"] for row in prior["records"]] if prior else [], "next": "withdrawn"}
+        unchanged, batch, retained, remaining, redo, following = plan_batch(
+            source["records"], old_records, set(earlier["withdrawn"]), context.directory(source["people"]),
+            context.directory(prior.get("people", {}) if reuse else {}), earlier["next"])
+        plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining, redo=redo)
+        private_textbooks.write(root / BATCH_PLAN, following)
         progress.write_text(json.dumps({
             "processed_count": len(unchanged), "batch_total": len(unchanged) + len(batch),
             "retained_count": len(retained), "total_count": len(source["records"])}))
@@ -602,7 +634,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         progress.unlink(missing_ok=True)
     return {**summary, "indexed": [row["source_id"] for row in plan["indexed"]],
             "retained": [row["source_id"] for row in plan["retained"]], "remaining": plan["remaining"],
-            "stages": clock.report()}
+            "remaining_redo": plan["redo"], "stages": clock.report()}
 
 
 async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1, plan=None, claim=None,

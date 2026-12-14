@@ -331,7 +331,7 @@ def test_batch_reuses_verified_generation_and_preserves_unchanged_record_identit
     assert result["source_count"] == 3
     assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2", "slack:3"], [], 0)
     assert json.loads((candidate / "ready.json").read_text()) == {
-        key: value for key, value in result.items() if key not in ("indexed", "retained", "remaining", "stages")}
+        key: value for key, value in result.items() if key not in ("indexed", "retained", "remaining", "remaining_redo", "stages")}
 
 
 def planned_batch(candidate, request, profile, workspace_sources=False):
@@ -377,6 +377,118 @@ def test_batch_builds_changed_records_before_newer_new_ones_and_withdraws_later_
     assert seen["previous"] == previous / "index"
     assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:1", "slack:2"], ["slack:5"], 4)
     assert seen["progress"] == {"processed_count": 1, "batch_total": 2, "retained_count": 1, "total_count": 6}
+
+
+
+def test_a_batch_alternates_withdrawn_and_new_records_and_takes_records_whose_published_version_stays_last(
+        tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 3)
+    renamed, edited, older = (message(1, "2026-12-01T00:00:00+00:00"), message(2, "2021-01-01T00:00:00+00:00"),
+                              message(3, "2020-01-01T00:00:00+00:00"))
+    previous = published_generation(tmp_path / "previous", [renamed, edited, older], profile)
+    published = renamed
+    renamed, edited, older = {**renamed, "title": "Renamed channel"}, {**edited, "text": "Changed body"}, {**older, "text": "Changed"}
+    added, waiting = message(4, "2025-01-01T00:00:00+00:00"), message(5, "2024-01-01T00:00:00+00:00")
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
+                                                          "records": [renamed, older, edited, waiting, added]}, profile)
+    assert seen["records"] == [edited, added, older, published]
+    assert (result["indexed"], result["retained"], result["remaining"], result["remaining_redo"]) == (
+        ["slack:2", "slack:4", "slack:3"], ["slack:1"], 2, 1)
+
+
+def publishing(profile):
+    async def build(source, index, models, **_):
+        prior = {key: source[key] for key in ("principal", "records", "extraction_profile", "people") if key in source}
+        index.mkdir(mode=0o700)
+        (index / "index" / "company-context").mkdir(mode=0o700, parents=True)
+        config = graph.context.index_config(SimpleNamespace(config=profile[1]), graph.context.Corpus(prior))
+        (index / "ready.json").write_text(json.dumps({"snapshot": graph.context.digest(prior), "config": config}))
+        (index / "snapshot.json").write_text(json.dumps(prior))
+    return build
+
+
+def consecutive_batches(tmp_path, profile, previous, request, names):
+    replies, built = [], []
+    for name in names:
+        candidate = tmp_path / name
+        candidate.mkdir(mode=0o700)
+        effect = publishing(profile)
+
+        async def build(source, index, models, **kwargs):
+            built.append(source["records"])
+            await effect(source, index, models, **kwargs)
+
+        graph_store = SimpleNamespace(get_all_nodes=AsyncMock(return_value=[]), get_all_edges=AsyncMock(return_value=[]))
+        corpus = SimpleNamespace(records=request["records"], chunks=[])
+        with patch.object(graph.context, "building", fake_building(build, corpus, SimpleNamespace(chunk_entity_relation_graph=graph_store))), \
+                patch.object(graph.context, "save_responses"):
+            replies.append(asyncio.run(graph.build_batch(candidate, {**request, "previous": str(previous)}, profile=profile)))
+        previous = candidate
+    return replies, built
+
+
+def test_a_record_an_earlier_batch_withdrew_stays_a_record_to_rebuild_in_the_next_batch(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    old = [message(n, f"2020-01-0{n}T00:00:00+00:00") for n in (1, 2, 3)]
+    previous = published_generation(tmp_path / "previous", old, profile)
+    edited = [{**row, "text": "Changed body"} for row in old]
+    added = [message(8, "2026-11-01T00:00:00+00:00"), message(9, "2026-12-01T00:00:00+00:00")]
+    request = {"revision": "a" * 64, "build": "build-1", "records": [*edited, *added]}
+    replies, built = consecutive_batches(tmp_path, profile, previous, request, ("first", "second"))
+    assert [(reply["indexed"], reply["remaining"], reply["remaining_redo"]) for reply in replies] == [
+        (["slack:3"], 4, 2), (["slack:3", "slack:9"], 3, 2)]
+    assert built[1] == [edited[2], added[1]]
+
+
+def test_batches_of_one_record_take_withdrawn_and_new_records_in_turn(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    old = [message(n, f"2020-01-0{n}T00:00:00+00:00") for n in (1, 2)]
+    previous = published_generation(tmp_path / "previous", old, profile)
+    edited = [{**row, "text": "Changed body"} for row in old]
+    added = [message(8, "2026-11-01T00:00:00+00:00"), message(9, "2026-12-01T00:00:00+00:00")]
+    request = {"revision": "a" * 64, "build": "build-1", "records": [*edited, *added]}
+    replies, _ = consecutive_batches(tmp_path, profile, previous, request, ("first", "second", "third", "fourth"))
+    assert [reply["indexed"][-1] for reply in replies] == ["slack:2", "slack:9", "slack:1", "slack:8"]
+
+
+
+def test_a_build_that_leaves_nothing_starts_the_next_build_with_withdrawn_records(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 2)
+    old = message(1, "2020-01-01T00:00:00+00:00")
+    previous = published_generation(tmp_path / "previous", [old], profile)
+    planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
+                                           "records": [{**old, "text": "Changed body"}, message(2, "2026-01-01T00:00:00+00:00")]}, profile)
+    assert json.loads((tmp_path / "candidate" / graph.BATCH_PLAN).read_text()) == {"withdrawn": [], "next": "withdrawn"}
+
+
+def broken_plan(path, kind):
+    if kind == "symlink":
+        (path.parent / "elsewhere.json").write_text(json.dumps({"withdrawn": [], "next": "new"}))
+        path.symlink_to(path.parent / "elsewhere.json")
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:
+        path.write_text({"malformed": "{", "shape": json.dumps({"withdrawn": "slack:1", "next": "new"})}[kind])
+
+
+@pytest.mark.parametrize("kind", ("symlink", "directory", "fifo", "malformed", "shape"))
+def test_a_batch_refuses_a_previous_generation_whose_batch_plan_is_not_a_plan(tmp_path, profile, kind):
+    previous = published_generation(tmp_path / "previous", [message(1, "2020-01-01T00:00:00+00:00")], profile)
+    broken_plan(previous / graph.BATCH_PLAN, kind)
+    with pytest.raises(graph.BuildFailure) as failure:
+        planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
+                                               "records": [message(2, "2026-01-01T00:00:00+00:00")]}, profile)
+    assert failure.value.frames.splitlines()[0] == "ValueError" and "in batch_plan" in failure.value.frames
+
+
+def test_a_batch_that_cannot_reuse_the_previous_generation_ignores_its_batch_plan(tmp_path, profile):
+    old = message(1, "2020-01-01T00:00:00+00:00")
+    previous = published_generation(tmp_path / "previous", [old], profile, config={"engine": "an earlier release"})
+    broken_plan(previous / graph.BATCH_PLAN, "malformed")
+    seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous), "records": [old]}, profile)
+    assert seen["records"] == [old] and result["remaining"] == 0
 
 
 SCANNED = [{"start": 0, "end": 11}]
@@ -480,12 +592,13 @@ def test_batches_over_records_with_and_without_slack_chunking_finish(tmp_path, p
 def test_a_previous_generation_built_with_another_index_configuration_is_rebuilt_in_batches(
         tmp_path, profile, monkeypatch):
     monkeypatch.setattr(graph, "BATCH_SIZE", 1)
-    kept, newer = message(1, "2024-01-01T00:00:00+00:00"), message(2, "2026-11-30T09:00:00+00:00")
-    previous = published_generation(tmp_path / "previous", [kept], profile, config={"engine": "an earlier release"})
+    kept, other, newer = (message(1, "2024-01-01T00:00:00+00:00"), message(3, "2023-01-01T00:00:00+00:00"),
+                          message(2, "2026-11-30T09:00:00+00:00"))
+    previous = published_generation(tmp_path / "previous", [kept, other], profile, config={"engine": "an earlier release"})
     seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
-                                                          "records": [kept, newer]}, profile)
-    assert seen["records"] == [newer] and seen["previous"] is None
-    assert (result["indexed"], result["retained"], result["remaining"]) == (["slack:2"], [], 1)
+                                                          "records": [kept, other, newer]}, profile)
+    assert seen["records"] == [kept] and seen["previous"] is None
+    assert (result["indexed"], result["retained"], result["remaining"], result["remaining_redo"]) == (["slack:1"], [], 2, 1)
 
 
 def test_a_batch_that_only_withdraws_records_builds_once(tmp_path, profile):
@@ -2674,7 +2787,7 @@ def newest_first(rows):
     return sorted(rows, key=graph.recency, reverse=True)
 
 
-def test_a_batch_takes_the_sources_in_turn_each_newest_first_and_changed_records_still_lead(tmp_path, profile):
+def test_a_batch_takes_the_sources_in_turn_each_newest_first_and_withdrawn_records_alternate_with_new_ones(tmp_path, profile):
     slack = [message(n, stamp(n)) for n in range(1, 301)]
     drive = [document("drive", n, stamp(n)) for n in range(1, 21)]
     notion = [document("notion", n, stamp(n)) for n in range(1, 11)]
@@ -2683,8 +2796,9 @@ def test_a_batch_takes_the_sources_in_turn_each_newest_first_and_changed_records
     seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "previous": str(previous),
                                  "records": [*slack[1:], *drive[1:], *notion, *changed]}, profile, workspace_sources=True)
     batch = seen["records"]
-    assert batch[:2] == newest_first(changed)
-    by_source = lambda kind: [r for r in batch[2:] if r["source_type"] == kind]
+    assert [batch[0], batch[2]] == newest_first(changed)
+    rest = [batch[1], *batch[3:]]
+    by_source = lambda kind: [r for r in rest if r["source_type"] == kind]
     assert by_source("notion") == newest_first(notion)
     assert by_source("docs") == newest_first(drive[1:])
     assert by_source("slack") == newest_first(slack[1:])[:len(batch) - 2 - len(notion) - len(drive[1:])]
