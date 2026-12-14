@@ -1139,49 +1139,6 @@ def validate_checkpoint(corpus, models, checkpoint, parallelism):
     return workspace, pipeline_documents
 
 
-STORED_DOCUMENT_NAMES = re.compile(rb"doc-[0-9a-f]{64}(?:-chunk-[0-9a-f]{32})?|chunk-[0-9a-f]{32}")
-
-
-def rename_stored(path, names):
-    held = path.read_bytes()
-    renamed = STORED_DOCUMENT_NAMES.sub(lambda found: names.get(found[0].decode(), found[0].decode()).encode(), held)
-    if renamed == held:
-        return
-    temporary = path.with_name("." + path.name + "-" + uuid4().hex)
-    try:
-        with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
-            stream.write(renamed)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def rename_ranged_documents(index):
-    """It can go once every published generation has been renamed."""
-    snapshot = json.loads((index / "snapshot.json").read_text())
-    corpus, people, names = Corpus(snapshot), directory(snapshot.get("people", {})), {}
-    for row in snapshot["records"]:
-        if "ocr_spans" in row:
-            named = named_source(row, people, corpus.extraction_profile == "business")
-            before = "doc-" + digest({key: value for key, value in named.items() if key != "collected_at"})
-            after = names[before] = corpus.document_ids[row["source_id"]]
-            for key in corpus.source_chunks[row["source_id"]]:
-                rendered = sanitize_text_for_encoding(corpus.render(corpus.chunks[key]))
-                old, new = make_custom_chunk_id(before, rendered), make_custom_chunk_id(after, rendered)
-                # A build at a parallelism above 1 names a chunk after its document and keeps the bare name in the chunk's row.
-                names |= {old: new, f"{before}-{old}": f"{after}-{new}"}
-    if not names:
-        return names, 0
-    workspace = index / "index" / json.loads((index / "ready.json").read_text()).get("workspace", "company-context")
-    held = len(names.keys() & json.loads((workspace / "kv_store_doc_status.json").read_text()).keys())
-    for path in (index / "ready.json", *workspace.iterdir()):
-        if path.is_file():
-            rename_stored(path, names)
-    return names, held
-
-
 async def withdraw(rag, documents):
     """Remove withdrawn or replaced documents from a copied index.
 

@@ -122,7 +122,8 @@ MONTH = re.compile(r"^(?:1[0-2]|0?[1-9]) ?월(?![가-힣])")
 ONE_CODE, WORK_PACKAGE = re.compile(r"[a-z][a-z0-9]+-[0-9]+(?:-[0-9]+)*"), re.compile(r"wp-?[0-9]+(?:-[0-9]+)*")
 CODE_WORD, LABEL = re.compile(r"[a-z][a-z0-9]*-[0-9]+(?:-[0-9]+)*"), re.compile(r"^(?:(?:연구개발)?과제(?:고유)? ?번호|협약 ?번호|사업 ?번호|계약 ?번호|(?:project )?no\.?(?![a-z]))\s*:?\s*")
 BRACKETED = re.compile(r"^[(\[]\s*(.*?)\s*[)\]]$")
-TAIL = re.compile(r"(?:\([^()]*\)|\[[^\[\]]*\])+$")
+# The bracketed groups that end a name, matched on the name reversed, since a pattern anchored at the end is tried from every start.
+TAIL = re.compile(r"(?:\)[^()]*\(|\][^\[\]]*\[)*")
 SHORT_NAME = 3
 # A generic name names no one 사업, so it is not listed and joins nothing: a name empty once compared, a bare generic word,
 # or a word a document uses for a 사업 it has already named (본 사업, 해당 과제, 이번 용역), which every document uses for its own.
@@ -236,7 +237,8 @@ def parsed(function):
 
 
 def stage(config):
-    return context.digest({"read": read_stage(config), "code": CODE})
+    """A new list file format is a new stage, so Bizmap builds again and the build writes the file the list reads."""
+    return context.digest({"read": read_stage(config), "code": CODE, "evidence": EVIDENCE_FORMAT})
 
 
 def normal(text):
@@ -282,7 +284,11 @@ def shaped_no_project(name):
             or (quote or cost) and PATENT_NUMBER.search(spaced) is not None or cost and MONTH.search(spaced) is not None
             or len(words) == 1 and ONE_CODE.fullmatch(words[0]) is not None
             or bool(words) and WORK_PACKAGE.fullmatch(words[0]) is not None
-            and not TAIL.sub("", spelling(name)).endswith(SUFFIXES))
+            and not without_tail(spelling(name)).endswith(SUFFIXES))
+
+
+def without_tail(name):
+    return name[:len(name) - TAIL.match(name[::-1]).end()]
 
 
 def short(name, documented):
@@ -395,17 +401,6 @@ def save(store, read, failed, requested):
         held = merged(load(store), read, failed)
         rewrite(store, {part: {source: value for source, value in held[part].items() if source in requested}
                         for part in ("entries", "failures")})
-
-
-def rename_documents(store, names):
-    """It can go with context.rename_ranged_documents."""
-    with locked(store):
-        held = load(store)
-        renamed = {part: {source: value | {"documents": [names.get(document, document) for document in value["documents"]]}
-                          if "documents" in value else value for source, value in held[part].items()}
-                   for part in ("entries", "failures")}
-        if renamed != held:
-            rewrite(store, renamed)
 
 
 async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build) -> tuple[Claims, dict, dict | None]:
@@ -1131,7 +1126,7 @@ def filled(row, claim):
 
 
 # The shape of project-evidence.json and the code of the values it stores for each claim; a change to either takes a new
-# number, and a list answers a file of another number as missing until a build or write-project-evidence writes it again.
+# number, and a list answers a file of another number as missing until the graph's next build writes it.
 EVIDENCE_FORMAT = 2
 RECORD_FIELDS = ("source_id", "source_type", "record_kind", "url", "title", "updated_at", "provider_scope")
 
