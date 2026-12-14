@@ -1630,7 +1630,7 @@ def test_a_name_that_is_only_a_patent_reference_jira_or_registry_number_is_not_l
                                   "미국 계속출원 건", "우선권주장출원", "미국 특허-출원", "PCT-출원", "[특허]출원", "(미국)출원", "미국/출원",
                                   "공고 제2024-0124 호", "공고번호 : 2024-0125", "10-2024-0123456 OA-답변서", "공고 2024 - 0124",
                                   "공고 번호 : 제2024-0124호", "공고번호: 제 2024-0124 호", "10-2024-0123456 등록료-납부",
-                                  "P24-0123KR 대리인-수수료"))
+                                  "P24-0123KR 대리인-수수료", "10-2024-0123456 OA - 답변서"))
 def test_a_name_of_patent_paperwork_an_announcement_number_a_work_package_or_a_ticket_key_is_not_listed(tmp_path, profile, name):
     assert listed_names(tmp_path, profile, [name]) == []
 
@@ -1661,10 +1661,16 @@ def test_a_name_that_names_no_사업_with_a_formal_name_that_does_is_listed(tmp_
     ("RS-2024-00123456", "누리샘"), ("1711234567", "누리샘"), ("K-9-2", "하천 관측 고도화"),
     ("계약번호 20261234567", "누리 하천 관측 고도화"), ("과제번호 : RS-2024-00123456", "누리샘"), ("(RS-2024-00123456)", "누리샘"),
     ("No. RS-2024-00123456", "누리샘"), ("연구개발과제번호 RS-2024-00123456", "하천 관측 고도화"),
-    ("미국출원 제17/123456호", "하천 관측 고도화")))
+    ("미국출원 제17/123456호", "하천 관측 고도화"), ("과제 번호 : RS-2024-00123456", "누리샘"),
+    ("Project No. 1711234567", "하천 관측")))
 def test_a_row_names_a_name_of_any_length_before_a_number_a_code_or_paperwork(tmp_path, profile, numbered, name):
     alias = (numbered, "alias", name, f"{numbered}({name})")
     assert listed_names(tmp_path, profile, (numbered, name), alias) == [[name, numbered]]
+
+
+def test_a_row_names_a_code_before_a_bare_number(tmp_path, profile):
+    name, aliases = "하천 관측 고도화", [(code, "alias", "하천 관측 고도화", f"{code}(하천 관측 고도화)") for code in ("1711234567", "T-50")]
+    assert listed_names(tmp_path, profile, ("1711234567", "T-50", name), *aliases) == [[name, "T-50", "1711234567"]]
 
 
 def test_a_formal_name_that_is_a_number_does_not_title_the_row(tmp_path, profile):

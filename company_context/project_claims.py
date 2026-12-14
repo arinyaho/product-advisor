@@ -4,6 +4,7 @@ import calendar
 from contextlib import contextmanager, suppress
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from enum import IntEnum
 import fcntl
 import inspect
 from itertools import combinations
@@ -114,12 +115,12 @@ PATENT_NUMBER = re.compile(r"(?<![0-9])(?:[1-4]0-(?:19|20)[0-9]{2}-[0-9]{7}|[0-9
 FILING = (r"(?:^|(?<=[\s/\])가-])|(?<=특허|국제|해외|국내|미국|일본|유럽|중국|분할|계속|상표)|(?<=pct|디자인)|(?<=실용신안)"
           r"|(?<=우선권주장))출원")
 SPELLED = re.compile(r"(?:등록료납부|대리인수수료)건?$|^공고(?:번호)?:?제?[0-9][0-9-]*호?$")
-PAPERWORK = re.compile(rf"(?:{FILING}|(?<![a-z])oa[ -]?답변서(?:[ -]?제출)?|청구항 ?번역문 ?제출)(?: ?건)?$"
+PAPERWORK = re.compile(rf"(?:{FILING}|(?<![a-z])oa ?-? ?답변서(?:[ -]?제출)?|청구항 ?번역문 ?제출)(?: ?건)?$"
                        rf"|{FILING}(?: ?번호)?:? ?제? ?{PATENT_NUMBER.pattern} ?호?$")
 QUOTE, COST = re.compile(rf"{FILING} ?견적(?: ?건)?$"), re.compile(r"특허 ?비용(?: ?건)?$")
 MONTH = re.compile(r"^(?:1[0-2]|0?[1-9]) ?월(?![가-힣])")
 ONE_CODE, WORK_PACKAGE = re.compile(r"[a-z][a-z0-9]+-[0-9]+(?:-[0-9]+)*"), re.compile(r"wp-?[0-9]+(?:-[0-9]+)*")
-CODE_WORD, LABEL = re.compile(r"[a-z][a-z0-9]*-[0-9]+(?:-[0-9]+)*"), re.compile(r"^(?:(?:연구개발)?과제(?:고유)?번호|계약번호|no\.?)\s*:?\s*")
+CODE_WORD, LABEL = re.compile(r"[a-z][a-z0-9]*-[0-9]+(?:-[0-9]+)*"), re.compile(r"^(?:(?:연구개발)?과제(?:고유)? ?번호|협약 ?번호|사업 ?번호|계약 ?번호|(?:project )?no\.?(?![a-z]))\s*:?\s*")
 BRACKETED = re.compile(r"^[(\[]\s*(.*?)\s*[)\]]$")
 TAIL = re.compile(r"(?:\([^()]*\)|\[[^\[\]]*\])+$")
 SHORT_NAME = 3
@@ -292,9 +293,18 @@ def names_no_project(name, documented):
     return shaped_no_project(name) or short(name, documented)
 
 
-def number_like(name, shaped):
+class Title(IntEnum):
+    """Where a name stands in its row, since Bizmap titles a row by its first name; NUMBER holds paperwork too."""
+    FORMAL, NAME, CODE, NUMBER = range(4)
+
+
+def title(name, shaped, formal):
     bare = BRACKETED.sub(r"\1", LABEL.sub("", " ".join(re.sub(DASH, "-", unicodedata.normalize("NFKC", name)).casefold().split())))
-    return shaped or numbered_only(bare) or " " not in bare and CODE_WORD.fullmatch(bare) is not None
+    if numbered_only(bare):
+        return Title.NUMBER
+    if " " not in bare and CODE_WORD.fullmatch(bare) is not None:
+        return Title.CODE
+    return Title.NUMBER if shaped else Title.FORMAL if name_key(name) in formal else Title.NAME
 
 
 def placeholder(name):
@@ -1287,10 +1297,8 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
         if not any(claim.attribute in EVIDENCE for claim in stated) or all(
                 shaped[name] or short(name, documented) for name in (*names, *titles)):
             continue
-        formal, kind = {claim.alike for claim in stated if claim.attribute == "formal_name"}, {}
-        for name in names:
-            kind[name] = 2 if number_like(name, shaped[name]) else 0 if name_key(name) in formal else 1
-        names = sorted(names, key=kind.__getitem__)
+        formal = {claim.alike for claim in stated if claim.attribute == "formal_name"}
+        names = sorted(names, key=lambda name: title(name, shaped[name], formal))
         within = sorted(set().union(*(held[name] for name in names)), key=order.__getitem__)
         if not typed.intersection(names):  # Only OCR read every name, which may be garbled readings of a real one.
             ocr_only.append({"names": names, "sources": [{"url": records[source]["url"], "title": records[source]["title"]}
