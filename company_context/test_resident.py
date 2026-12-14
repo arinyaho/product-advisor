@@ -20,7 +20,7 @@ import networkx
 import numpy as np
 import pytest
 
-from company_context import context, private_slack_graph as graph, project_claims
+from company_context import context, private_slack_graph as graph
 from company_context.context import Models, build, close_engine, open_index, search
 from company_context.test_context import corpus, record
 from company_context.test_native import SyntheticModels
@@ -208,28 +208,6 @@ def topic_record(number):
             "text": f"{organization} reviewed the {project} pilot plan in meeting {number}."}
 
 
-async def write_claims(root, profile):
-    """Claims as a build's claim stage stores them, three for each Project a source names."""
-    models = graph.ConfiguredModels(graph.frozen_model(root, json.loads((root / "ready.json").read_text()), profile))
-    corpus, rag = await context.open_index(root / "index", models)
-    try:
-        named = await project_claims.project_names(corpus, rag, await rag.chunk_entity_relation_graph.get_all_nodes())
-    finally:
-        await close_engine(rag)
-    stage = project_claims.stage(models.config)
-    sources = {}
-    for source, names in named.items():
-        chunk = corpus.source_chunks[source][0]
-        claims = []
-        for name in names:
-            base = {"source_id": source, "chunk_id": chunk, "project": name, "quote": corpus.chunks[chunk]["text"], "unit_quote": None}
-            claims += [{**base, "attribute": "client", "value": "Example Agency " + source[-1]},
-                       {**base, "attribute": "participant_org", "value": {"name": "Example Lab " + source[-1], "role": "주관"}},
-                       {**base, "attribute": "total_budget", "value": 1_000_000 * int(source[-1])}]
-        sources[source] = {"stage": stage, "read": "x" * 64, "documents": [], "names": names, "status": "read", "claims": claims}
-    graph.private_textbooks.write(root / graph.CLAIMS, {"stage": stage, "sources": sources, "failures": {}})
-
-
 @pytest.fixture(scope="module", params=(1, 4))
 def published(request, models, tmp_path_factory):
     root = tmp_path_factory.mktemp("graph") / "generation-1"
@@ -238,7 +216,6 @@ def published(request, models, tmp_path_factory):
     rows = [topic_record(number) for number in range(1, len(TOPICS) + 1)]
     asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-1", "records": rows, "read_claims": False},
                                   profile=profile, parallelism=request.param))
-    asyncio.run(write_claims(root, profile))
     return SimpleNamespace(root=root, settings=models, parallelism=request.param)
 
 
@@ -277,9 +254,7 @@ class Reader:
 READS = [{"command": "search", "query": "Aurora Project pilot"},
          {"command": "search", "query": "Aurora Project pilot", "exclude": ["slack:1"]},
          {"command": "answer", "query": "Who reviewed the Borealis Project?"},
-         {"command": "answer", "query": "Who reviewed the Borealis Project?", "exclude": ["slack:3", "slack:4"]},
-         {"command": "projects"},
-         {"command": "projects", "exclude": ["slack:3", "slack:4", "slack:5"], "joined": [["Aurora Project", "Borealis Project"]]}]
+         {"command": "answer", "query": "Who reviewed the Borealis Project?", "exclude": ["slack:3", "slack:4"]}]
 
 
 def test_one_read_process_answers_500_reads_as_today_s_commands_do(published):
@@ -288,8 +263,6 @@ def test_one_read_process_answers_500_reads_as_today_s_commands_do(published):
     assert all("error" not in reply for reply in replies), expected
     assert replies[0]["results"] and replies[1]["results"] and replies[0] != replies[1]
     assert replies[2]["status"] == "answered" and replies[2] != replies[3]
-    assert {name for project in replies[4]["projects"] for name in project["names"]} == {"Aurora Project", "Borealis Project"}
-    assert replies[4] != replies[5]
     reader = Reader(published)
     assert json.loads(reader.ready) == {"ready": True}
     answered = [reader.ask(READS[number % len(READS)]) for number in range(500)]

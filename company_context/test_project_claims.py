@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import gc
 import importlib.util
 import inspect
 import itertools
@@ -98,7 +99,7 @@ def build(tmp_path, name, records, models, profile, previous=None, parallelism=1
 def listed(root, models, profile, exclude=(), joined=None):
     request = {"exclude": list(exclude), **({"joined": joined} if joined is not None else {})}
     with patch.object(graph, "ConfiguredModels", models):
-        return asyncio.run(graph.projects(root, request, profile=profile, workspace_sources=True))
+        return graph.projects(root, request, profile=profile, workspace_sources=True)
 
 
 def shown(row, urls=None, **value):
@@ -134,7 +135,99 @@ def test_a_document_and_a_thread_naming_it_by_its_stated_short_name_give_one_pro
         "evidence_attributes": list(claims.EVIDENCE), "projects": [unstated(sorted([FORMAL, SHORT]), DOCUMENT, THREAD) | {
             "formal_name": shown(DOCUMENT, value=FORMAL, quote=NAMED), "period": shown(DOCUMENT, **WHOLE, quote=PERIOD),
             "aliases": [shown(DOCUMENT, value=SHORT, quote=NAMED)],
-            "participant_orgs": [shown(DOCUMENT, name="가온소프트", role="주관", quote=NAMED)]}]}
+            "participant_orgs": [shown(DOCUMENT, name="가온소프트", role="주관", quote=NAMED)]}], "ocr_only": []}
+
+
+def test_projects_answers_from_what_the_build_wrote_without_opening_the_graph(tmp_path, profile):
+    models, _ = chat(JOINED)
+    root, _ = build(tmp_path, "generation", [DOCUMENT, THREAD], models, profile)
+    before = listed(root, models, profile, exclude=[THREAD["source_id"]], joined=[[FORMAL, SHORT]])
+    with patch.object(graph.context, "open_index", AsyncMock(side_effect=AssertionError("projects opened the graph"))):
+        assert listed(root, models, profile, exclude=[THREAD["source_id"]], joined=[[FORMAL, SHORT]]) == before
+
+
+def built_through_the_command_line(tmp_path, monkeypatch, capsys):
+    run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(JOINED(prompt, system)))
+    run("build-batch", "generation-1", {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]})
+    return run, tmp_path / "generations" / "generation-1"
+
+
+def test_projects_of_a_generation_built_before_the_build_wrote_its_list_fails_with_a_code_and_opens_nothing(
+        tmp_path, monkeypatch, capsys):
+    run, root = built_through_the_command_line(tmp_path, monkeypatch, capsys)
+    (root / "project-evidence.json").unlink(missing_ok=True)
+    with patch.object(graph.context, "open_index", AsyncMock(side_effect=AssertionError("projects opened the graph"))), \
+            pytest.raises(SystemExit):
+        run("projects", "generation-1", {})
+    assert json.loads(capsys.readouterr().out) == {"error": "project_evidence_missing"}
+
+
+def test_a_build_whose_projects_list_fails_publishes_its_graph_and_its_list_answers_with_a_code(tmp_path, monkeypatch, capsys):
+    run = served(tmp_path, monkeypatch, capsys, lambda prompt, system: answered(JOINED(prompt, system)))
+    with patch.object(graph.project_claims, "evidence", AsyncMock(side_effect=RuntimeError("synthetic"))):
+        try:
+            built = run("build-batch", "generation-1", {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]})
+        except SystemExit:
+            built = None
+    assert built is not None and json.loads(built)["source_count"] == 2
+    assert "project_evidence\nRuntimeError" in (tmp_path / "generations" / graph.FAILURE_LOG).read_text()
+    with pytest.raises(SystemExit):
+        run("projects", "generation-1", {})
+    assert json.loads(capsys.readouterr().out) == {"error": "project_evidence_missing"}
+
+
+@pytest.mark.parametrize("enabled", (True, False))
+def test_projects_leaves_the_garbage_collector_as_it_found_it(tmp_path, profile, enabled):
+    models, _ = chat(JOINED)
+    root, _ = build(tmp_path, "generation", [DOCUMENT, THREAD], models, profile)
+    (gc.enable if enabled else gc.disable)()
+    try:
+        listed(root, models, profile)
+        assert gc.isenabled() == enabled
+    finally:
+        gc.enable()
+
+
+def test_write_project_evidence_gives_a_generation_built_without_it_the_list_a_build_writes_and_skips_one_that_has_it(
+        tmp_path, monkeypatch, capsys):
+    run, root = built_through_the_command_line(tmp_path, monkeypatch, capsys)
+    shown_projects = run("projects", "generation-1", {"exclude": [THREAD["source_id"]]})
+    (root / "project-evidence.json").unlink(missing_ok=True)
+    assert json.loads(run("write-project-evidence", "generation-1", {})) == {"written": True}
+    assert (root / "project-evidence.json").stat().st_mode & 0o777 == 0o600
+    assert run("projects", "generation-1", {"exclude": [THREAD["source_id"]]}) == shown_projects
+    with patch.object(graph.context, "open_index", AsyncMock(side_effect=AssertionError("the command opened the graph again"))):
+        assert json.loads(run("write-project-evidence", "generation-1", {})) == {"written": False}
+
+
+def test_a_list_file_of_another_format_answers_like_a_missing_one_until_write_project_evidence_rewrites_it(
+        tmp_path, monkeypatch, capsys):
+    run, root = built_through_the_command_line(tmp_path, monkeypatch, capsys)
+    shown_projects = run("projects", "generation-1", {})
+    written = json.loads((root / "project-evidence.json").read_text())
+    written.pop("format", None)
+    graph.private_textbooks.write(root / "project-evidence.json", written)
+    with pytest.raises(SystemExit):
+        run("projects", "generation-1", {})
+    assert json.loads(capsys.readouterr().out) == {"error": "project_evidence_missing"}
+    assert json.loads(run("write-project-evidence", "generation-1", {})) == {"written": True}
+    assert run("projects", "generation-1", {}) == shown_projects
+
+
+@pytest.mark.parametrize("refused", ("model settings", "profile"))
+def test_write_project_evidence_refuses_a_generation_search_refuses_with_its_code_and_opens_nothing(
+        tmp_path, monkeypatch, capsys, refused):
+    run, root = built_through_the_command_line(tmp_path, monkeypatch, capsys)
+    (root / "project-evidence.json").unlink()
+    if refused == "model settings":
+        graph.private_textbooks.write(root / "model-config.json", {"chat_model": ""})
+    else:
+        ready = json.loads((root / "ready.json").read_text())
+        (root / "ready.json").write_text(json.dumps(ready | {"profile_id": "b" * 64}))
+    with patch.object(graph.context, "open_index", AsyncMock(side_effect=AssertionError("the command opened the graph"))), \
+            pytest.raises(SystemExit):
+        run("write-project-evidence", "generation-1", {})
+    assert json.loads(capsys.readouterr().out) == {"error": "graph_generation_model_invalid"}
 
 
 def test_a_period_on_a_page_that_does_not_name_the_project_is_found(tmp_path, profile):
@@ -150,7 +243,7 @@ def test_a_project_whose_sources_state_no_client_funder_or_contract_is_not_liste
     root, _ = build(tmp_path, "generation", [THREAD], models, profile)
     assert listed(root, models, profile) == {"claim_stage": stage(), "stage_current": True, "pending_sources": 0,
                                             "unreadable_sources": 0, "failed_sources": [],
-                                            "evidence_attributes": list(claims.EVIDENCE), "projects": []}
+                                            "evidence_attributes": list(claims.EVIDENCE), "projects": [], "ocr_only": []}
 
 
 FIRST_YEAR = {"start": "2026-04-01", "end": "2026-12-31"}
@@ -273,13 +366,13 @@ def test_a_changed_stage_keeps_a_sources_old_claims_until_it_is_read_again(tmp_p
     second, built = build(tmp_path, "generation-2", [THREAD, DOCUMENT], models, profile, previous=first)
     assert listed(second, models, profile) == {"claim_stage": stage(), "stage_current": False, "pending_sources": 1,
                                               "unreadable_sources": 0, "failed_sources": [],
-                                              "evidence_attributes": list(claims.EVIDENCE), "projects": before}
+                                              "evidence_attributes": list(claims.EVIDENCE), "projects": before, "ocr_only": []}
     assert (len(sent["claims"]), built["claims_remaining"]) == (3, 1)
     third, built = build(tmp_path, "generation-3", [THREAD, DOCUMENT], models, profile, previous=second)
     assert (len(sent["claims"]), built["claims_remaining"]) == (4, 0)
     assert listed(third, models, profile) == {"claim_stage": stage(), "stage_current": True, "pending_sources": 0,
                                              "unreadable_sources": 0, "failed_sources": [],
-                                             "evidence_attributes": list(claims.EVIDENCE), "projects": before}
+                                             "evidence_attributes": list(claims.EVIDENCE), "projects": before, "ocr_only": []}
 
 
 def test_a_change_to_the_checks_alone_checks_the_stored_replies_again_with_no_model_call(tmp_path, profile, monkeypatch):
@@ -368,7 +461,7 @@ def test_a_build_batch_that_does_not_read_claims_shows_no_quote_from_text_an_edi
     second, _ = build(tmp_path, "generation-2", [edited], models, profile, previous=first, read_claims=False)
     assert listed(second, models, profile) == {"claim_stage": None, "stage_current": True, "pending_sources": 1,
                                                "unreadable_sources": 0, "failed_sources": [],
-                                               "evidence_attributes": list(claims.EVIDENCE), "projects": []}
+                                               "evidence_attributes": list(claims.EVIDENCE), "projects": [], "ocr_only": []}
 
 
 @pytest.mark.parametrize("value", ("false", 0, None))
@@ -801,8 +894,8 @@ def test_a_generation_and_failed_reads_of_an_earlier_stage_name_no_source_and_th
     generations, batch, earlier = tmp_path / "generations", {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT]}, "0" * 64
     run("build-batch", "generation-1", batch)
     run("build-batch", "generation-2", batch | after(tmp_path, 1))
-    written = generations / "generation-2" / graph.CLAIMS
-    graph.private_textbooks.write(written, {"stage": earlier, "sources": json.loads(written.read_text())["sources"]})
+    written = generations / "generation-2" / graph.PROJECT_EVIDENCE
+    graph.private_textbooks.write(written, json.loads(written.read_text()) | {"claim_stage": earlier})
     store = generations / graph.CLAIM_STORE
     held = json.loads(store.read_text())
     for failure in held["failures"].values():
@@ -1444,7 +1537,7 @@ def test_a_name_whose_sources_state_two_clients_joins_neither_name_stating_one_o
 
 
 def stated(project, attribute, value):
-    return claims.Claim("s1", "c1", project, attribute, value, value)
+    return claims.filing(claims.Claim("s1", "c1", project, attribute, value, value))
 
 
 @pytest.mark.parametrize(("names", "found", "expected"), (
@@ -1695,7 +1788,7 @@ def test_a_join_naming_fewer_than_two_listed_names_changes_no_row(tmp_path, prof
                                     [["가온", "x" * 1001]], [["가온", "나래"]] * 1001, [[str(number) for number in range(101)]]))
 def test_a_joined_that_is_not_a_bounded_list_of_name_lists_is_refused(tmp_path, profile, joined):
     with pytest.raises(graph.context.InvalidQuery):
-        asyncio.run(graph.projects(tmp_path, {"exclude": [], "joined": joined}, profile=profile, workspace_sources=True))
+        graph.projects(tmp_path, {"exclude": [], "joined": joined}, profile=profile, workspace_sources=True)
 
 
 def test_the_reply_names_the_attributes_whose_claims_keep_a_row_listed(tmp_path, profile):
@@ -3041,6 +3134,25 @@ def scanned_listed(tmp_path, profile, records, joined=None, names=(SCANNED,)):
 def test_a_project_named_only_in_text_ocr_read_and_joined_to_no_other_is_not_listed(tmp_path, profile, ocr):
     record = scanned_document() if ocr else {key: value for key, value in scanned_document().items() if key != "ocr_spans"}
     assert scanned_listed(tmp_path, profile, [record]) == ([] if ocr else [[SCANNED]])
+
+
+def test_a_group_left_out_as_only_ocr_read_is_reported_with_its_sources_and_listed_once_a_person_lists_a_name_of_it(tmp_path, profile):
+    record = scanned_document()
+    models, _ = chat(stating(*JOINED_CLAIMS, (SCANNED, "client", "미래기술진흥원", ORDERED)),
+                     entities=(*PROJECTS, (SCANNED, SCANNED, "Project")))
+    root, _ = build(tmp_path, "generation", [record], models, profile)
+    with patch.object(graph, "ConfiguredModels", models):
+        left = graph.projects(root, {"exclude": []}, profile=profile, workspace_sources=True)
+        chosen = graph.projects(root, {"exclude": [], "listed": [SCANNED, "그래프에 없는 이름"]}, profile=profile,
+                                workspace_sources=True)
+    assert (left["projects"], left["ocr_only"]) == ([], [{"names": [SCANNED], "sources": [{"url": record["url"], "title": record["title"]}]}])
+    assert ([project["names"] for project in chosen["projects"]], chosen["ocr_only"]) == ([[SCANNED]], [])
+
+
+@pytest.mark.parametrize("listed", ("가온", ["가온", 3], ["가"] * 1001, ["가" * 1001]), ids=("not a list", "not a name", "too many", "too long"))
+def test_a_listed_value_other_than_a_list_of_names_is_refused(tmp_path, listed):
+    with pytest.raises(graph.context.InvalidQuery, match="listed"):
+        graph.projects(tmp_path, {"exclude": [], "listed": listed}, workspace_sources=True)
 
 
 def test_a_project_named_in_text_ocr_read_that_joins_a_project_named_elsewhere_is_listed_under_the_joined_row(tmp_path, profile):

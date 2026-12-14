@@ -1,10 +1,10 @@
 """Private graph index for an already authorized Slack or Workspace snapshot."""
 import argparse
 import asyncio
-from contextlib import asynccontextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import asynccontextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from functools import cached_property
+import gc
 import ipaddress
 import json
 import math
@@ -43,6 +43,9 @@ EXTRACTION_PROFILE = "business"
 RESPONSE_STORE = "extraction-responses.json"
 FAILURE_LOG = "graph-failures.log"
 CLAIMS = "claims.json"
+PROJECT_EVIDENCE = "project-evidence.json"
+BATCH_PLAN = "batch-plan.json"
+TURNS = ("withdrawn", "new")
 CLAIM_STORE = "claim-responses.json"
 NO_CLAIMS = {"stage": None, "sources": {}, "failures": {}}
 # LightRAG caps a name at 256.
@@ -61,7 +64,6 @@ class FailureDiagnostics:
     failure_code = None
     failure_detail = None
     cut_off_replies = 0
-    summary_fallbacks = 0
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -70,7 +72,6 @@ class FailureDiagnostics:
     def record_receipt(self, receipt):
         super().record_receipt(receipt)
         self.cut_off_replies += bool(receipt.get("cut_off_reply_used"))
-        self.summary_fallbacks += bool(receipt.get("summary_refused"))
         if receipt.get("source_failure"):
             self.source_failure_details.setdefault(receipt["source_failure"], failure_detail(receipt))
         # A source failure leaves the client taking calls, so the batch reports the endpoint failure that stopped it, if any.
@@ -206,6 +207,10 @@ class ModelSettingsFailure(ValueError):
     def __init__(self, code="graph_model_settings_invalid"):
         super().__init__(code)
         self.code = code
+
+
+class ProjectEvidenceMissing(Exception):
+    pass
 
 
 class BuildProcessRestart(Exception):
@@ -500,8 +505,8 @@ def batch_length(pending):
     return min(len(pending), BATCH_SIZE)
 
 
-def plan_batch(records, old_records, people, old_people):
-    unchanged, pending = [], []
+def plan_batch(records, old_records, withdrawn, people, old_people, turn="withdrawn"):
+    unchanged, out, new, kept = [], [], [], []
     for row in records:
         old = old_records.get(row["source_id"])
         if old and same_apart_from_timestamps(without_ocr_spans(context.named_source(old, old_people, True)),
@@ -509,16 +514,40 @@ def plan_batch(records, old_records, people, old_people):
             ranges = {key: row[key] for key in ("ocr_spans",) if key in row}
             # Chunk ids hash the raw text, so a record whose new text only renders the same keeps its published text and ranges.
             unchanged.append(without_ocr_spans(old) | ranges if old["text"] == row["text"] else old)
+        elif old and same_text_and_link(old, row) and same_names(old, people, old_people):
+            kept.append(row)
+        elif old or row["source_id"] in withdrawn:
+            out.append(row)
         else:
-            pending.append(row)
-    pending = interleave_sources_newest_first([row for row in pending if row["source_id"] in old_records]) + interleave_sources_newest_first(
-        [row for row in pending if row["source_id"] not in old_records])
+            new.append(row)
+    # Withdrawn and new records take turns, also across batches, so neither waits for the other; a kept record stays
+    # searchable, so it comes last.
+    groups = interleave_sources_newest_first(out), interleave_sources_newest_first(new)
+    turns = zip_longest(*(groups if turn == "withdrawn" else reversed(groups)))
+    pending = [row for turn in turns for row in turn if row is not None] + interleave_sources_newest_first(kept)
     size = batch_length(pending)
     batch, later = pending[:size], pending[size:]
-    retained = [old_records[row["source_id"]] for row in later
-                if row["source_id"] in old_records and same_text_and_link(old_records[row["source_id"]], row)
-                and same_names(old_records[row["source_id"]], people, old_people)]
-    return unchanged, batch, retained, len(later)
+    staying, leaving = {row["source_id"] for row in kept}, {row["source_id"] for row in out}
+    retained = [old_records[row["source_id"]] for row in later if row["source_id"] in staying]
+    still_out = [row["source_id"] for row in later if row["source_id"] in leaving]
+    following = "new" if later and later[0]["source_id"] not in leaving else "withdrawn"
+    return unchanged, batch, retained, len(later), len(retained) + len(still_out), {"withdrawn": still_out, "next": following}
+
+
+def batch_plan(generation):
+    path = generation / BATCH_PLAN
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return {"withdrawn": [], "next": "withdrawn"}
+    try:
+        plan = json.loads(path.read_text()) if stat.S_ISREG(mode) else None
+    except (OSError, ValueError):
+        plan = None
+    if (not isinstance(plan, dict) or plan.get("next") not in TURNS or not isinstance(plan.get("withdrawn"), list)
+            or not all(isinstance(value, str) for value in plan["withdrawn"])):
+        raise ValueError("Previous Slack graph is incomplete")
+    return plan
 
 
 async def build_batch(root, request, *, profile=None, parallelism=1, workspace_sources=False, kept=None):
@@ -554,10 +583,16 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
                                                                    source["extraction_profile"])
         if kept and kept.rag and not reuse:
             raise BuildProcessRestart("previous_not_reusable")
-        old_records = {row["source_id"]: row for row in prior["records"]} if reuse else {}
-        unchanged, batch, retained, remaining = plan_batch(source["records"], old_records, context.directory(source["people"]),
-                                                           context.directory(prior.get("people", {}) if reuse else {}))
-        plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining)
+        if reuse:
+            old_records, earlier = {row["source_id"]: row for row in prior["records"]}, batch_plan(previous.parent)
+        else:
+            # A rebuild from scratch still withdraws what the previous generation published until it is built again.
+            old_records, earlier = {}, {"withdrawn": [row["source_id"] for row in prior["records"]] if prior else [], "next": "withdrawn"}
+        unchanged, batch, retained, remaining, redo, following = plan_batch(
+            source["records"], old_records, set(earlier["withdrawn"]), context.directory(source["people"]),
+            context.directory(prior.get("people", {}) if reuse else {}), earlier["next"])
+        plan.update(indexed=unchanged + batch, retained=retained, remaining=remaining, redo=redo)
+        private_textbooks.write(root / BATCH_PLAN, following)
         progress.write_text(json.dumps({
             "processed_count": len(unchanged), "batch_total": len(unchanged) + len(batch),
             "retained_count": len(retained), "total_count": len(source["records"])}))
@@ -599,7 +634,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         progress.unlink(missing_ok=True)
     return {**summary, "indexed": [row["source_id"] for row in plan["indexed"]],
             "retained": [row["source_id"] for row in plan["retained"]], "remaining": plan["remaining"],
-            "stages": clock.report()}
+            "remaining_redo": plan["redo"], "stages": clock.report()}
 
 
 async def build_generation(root, revision, source, *, previous=None, profile=None, parallelism=1, plan=None, claim=None,
@@ -638,6 +673,14 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
                 if claim is not None:
                     with context.stage("claims"):
                         counts.update(await claim(corpus, rag, models, nodes))
+                # The Projects list fails alone, so search still gets the new generation; its list answers
+                # project_evidence_missing and the failure log beside the generation says why.
+                try:
+                    with context.stage("project_evidence"):
+                        await write_project_evidence(root, corpus, rag)
+                except Exception as error:
+                    (root / PROJECT_EVIDENCE).unlink(missing_ok=True)
+                    record_failure(root, "project_evidence", failure_frames(error))
                 counts["cut_off_replies"] = models.cut_off_replies
                 counts["summary_fallbacks"] = models.summary_fallbacks
         private_textbooks.write(config_file, approved_model_fields(config))
@@ -657,6 +700,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         if not published:
             shutil.rmtree(index, ignore_errors=True)
             (root / CLAIMS).unlink(missing_ok=True)
+            (root / PROJECT_EVIDENCE).unlink(missing_ok=True)
             if profile is not None:
                 config_file.unlink(missing_ok=True)
 
@@ -693,46 +737,31 @@ def safe_results(result, corpus, *, workspace_sources=False):
     return numbered_results(result, corpus, workspace_sources=workspace_sources)[0]
 
 
-class Generation:
-    """A published generation open for reads, caching what reads derive from it; a published generation never changes."""
-
-    def __init__(self, root, corpus, rag):
-        self.root, self.corpus, self.rag = root, corpus, rag
-        self.allowed, self.project_evidence = {}, None
-
-    @cached_property
-    def claims(self):
-        return private_textbooks.read(self.root / CLAIMS, NO_CLAIMS)
-
-    async def evidence(self):
-        if self.project_evidence is None:
-            self.project_evidence = await project_claims.evidence(self.corpus, self.rag, self.claims)
-        return self.project_evidence
-
-    def approved(self, workspace_sources):
-        if workspace_sources not in self.allowed:
-            self.allowed[workspace_sources] = {source for source, row in self.corpus.records.items()
-                                               if source_is_approved(row, workspace_sources)}
-        return self.allowed[workspace_sources]
+async def write_project_evidence(root, corpus, rag):
+    held = await project_claims.evidence(corpus, rag, private_textbooks.read(root / CLAIMS, NO_CLAIMS))
+    private_textbooks.write(root / PROJECT_EVIDENCE, project_claims.stored(held))
 
 
-@asynccontextmanager
-async def opened(root, request, *, profile, generation=None):
-    """Yield the request's models, its exclusions and `generation`, or the generation at `root` opened for this request alone."""
+def requested(root, request, profile):
     exclude = request.get("exclude", [])
     if not isinstance(exclude, list) or not all(isinstance(source, str) for source in exclude):
         raise context.InvalidQuery("exclude must be a list of source IDs")
     ready_path = root / "ready.json"
     if not ready_path.is_file():
         raise ValueError("Candidate not ready")
-    models = ConfiguredModels(frozen_model(root, json.loads(ready_path.read_text()), profile))
+    return ConfiguredModels(frozen_model(root, json.loads(ready_path.read_text()), profile)), exclude
+
+
+@asynccontextmanager
+async def opened(root, request, *, profile, generation=None):
+    models, exclude = requested(root, request, profile)
     with context.calling(models):
         if generation:
             yield models, exclude, generation
             return
         corpus, rag = await context.open_index(root / "index", models)
         try:
-            yield models, exclude, Generation(root, corpus, rag)
+            yield models, exclude, SimpleNamespace(corpus=corpus, rag=rag)
         finally:
             await context.close_engine(rag)
 
@@ -769,22 +798,40 @@ async def answer(root, request, *, profile=None, workspace_sources=False, genera
         return {**await context.write_answer(models, question, packed["context"], number_by_chunk_id), **found}
 
 
-async def projects(root, request, *, profile=None, workspace_sources=False, generation=None):
+def projects(root, request, *, profile=None, workspace_sources=False):
+    """Reads what the generation's build wrote for its Projects lists, never its graph, which can take minutes to open."""
     joined = request.get("joined", [])
     if not (isinstance(joined, list) and len(joined) <= MAX_JOINED and all(
             isinstance(names, list) and len(names) <= MAX_JOINED_NAMES
             and all(isinstance(name, str) and len(name) <= MAX_NAME_CHARACTERS for name in names) for names in joined)):
         raise context.InvalidQuery(f"joined must be a list of at most {MAX_JOINED} lists of at most {MAX_JOINED_NAMES} "
                                    f"Project names of at most {MAX_NAME_CHARACTERS} characters")
-    async with opened(root, request, profile=profile, generation=generation) as (models, exclude, held):
-        check_principal(held.corpus, workspace_sources)
-        approved = held.approved(workspace_sources)
-        return project_claims.projects(held.corpus, models.config, held.claims, await held.evidence(), exclude, joined,
-                                       lambda row: row["source_id"] in approved)
+    listed = request.get("listed", [])
+    if not (isinstance(listed, list) and len(listed) <= MAX_JOINED
+            and all(isinstance(name, str) and len(name) <= MAX_NAME_CHARACTERS for name in listed)):
+        raise context.InvalidQuery(f"listed must be a list of at most {MAX_JOINED} Project names of at most "
+                                   f"{MAX_NAME_CHARACTERS} characters")
+    models, exclude = requested(root, request, profile)
+    collecting = gc.isenabled()
+    gc.disable()  # Loading makes millions of objects and no cycle, which each collection would scan again.
+    try:
+        try:
+            evidence = project_claims.loaded(json.loads((root / PROJECT_EVIDENCE).read_bytes()))
+        except FileNotFoundError:
+            evidence = None
+        if evidence is None:
+            raise ProjectEvidenceMissing()
+        check_principal(evidence, workspace_sources)
+        approved = {source for source, row in evidence.records.items() if source_is_approved(row, workspace_sources)}
+        return project_claims.projects(models.config, evidence, exclude, joined, lambda row: row["source_id"] in approved,
+                                       listed)
+    finally:
+        if collecting:
+            gc.enable()
 
 
 def reads():
-    return {"search": (search, SEARCH_ROLES), "answer": (answer, ANSWER_ROLES), "projects": (projects, SEARCH_ROLES)}
+    return {"search": (search, SEARCH_ROLES), "answer": (answer, ANSWER_ROLES)}
 
 
 async def serve(root, settings_root, workspace_sources, requests, replies):
@@ -857,6 +904,24 @@ def rename_ranged_documents(root):
     return {"renamed_documents": held}
 
 
+async def write_missing_project_evidence(root):
+    """Bizmap's upgrade runs it on each published generation; it can go once every installation has run it."""
+    with suppress(AttributeError, FileNotFoundError, ValueError):
+        if json.loads((root / PROJECT_EVIDENCE).read_bytes()).get("format") == project_claims.EVIDENCE_FORMAT:
+            return {"written": False}
+    try:
+        fields = approved_model_fields(json.loads((root / "model-config.json").read_text()))
+    except (ModelSettingsFailure, AttributeError, KeyError, OSError, TypeError, ValueError):
+        raise ModelSettingsFailure("graph_generation_model_invalid") from None
+    models = ConfiguredModels(frozen_model(root, json.loads((root / "ready.json").read_text()), (profile_id(fields), fields)))
+    corpus, rag = await context.open_index(root / "index", models)
+    try:
+        await write_project_evidence(root, corpus, rag)
+    finally:
+        await context.close_engine(rag)
+    return {"written": True}
+
+
 def private_root(root):
     if not root.is_absolute() or root.is_symlink():
         raise ValueError("Invalid root")
@@ -873,7 +938,7 @@ def parse_args():
     parser.add_argument("--parallelism", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--workspace-sources", action="store_true")
     parser.add_argument("command", choices=("build", "build-batch", "search", "answer", "projects", "profile", "serve", "build-serve",
-                                            "rename-ranged-documents"))
+                                            "rename-ranged-documents", "write-project-evidence"))
     return parser.parse_args()
 
 
@@ -886,6 +951,8 @@ def main(args=None, replies=None):
         return {"profile_id": profile_id, "claim_stage": project_claims.stage(runtime_config(config))}
     if args.command == "rename-ranged-documents":
         return rename_ranged_documents(root)
+    if args.command == "write-project-evidence":
+        return asyncio.run(write_missing_project_evidence(root))
     if args.command == "serve":
         return asyncio.run(serve(root, args.model_settings_root, args.workspace_sources, sys.stdin.buffer, replies))
     if args.command == "build-serve":
@@ -894,6 +961,9 @@ def main(args=None, replies=None):
     request = json.load(sys.stdin)
     if not isinstance(request, dict):
         raise ValueError("Invalid request")
+    if args.command == "projects":
+        return projects(root, request, profile=configured_profile(args.model_settings_root, SEARCH_ROLES),
+                        workspace_sources=args.workspace_sources)
     if args.command in reads():
         read, roles = reads()[args.command]
         return asyncio.run(read(root, request, profile=configured_profile(args.model_settings_root, roles),
@@ -948,6 +1018,8 @@ def failure(root, command, error):
         return {"error": "build_process_restart", "reason": error.reason}
     if isinstance(error, context.InvalidQuery):
         return {"error": "invalid_query"}
+    if isinstance(error, ProjectEvidenceMissing):
+        return {"error": "project_evidence_missing"}
     record_failure(root, command, failure_frames(error))
     return {"error": "slack_graph_failed", "exception": type(error).__name__}
 
