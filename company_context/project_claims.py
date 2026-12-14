@@ -278,7 +278,8 @@ def numbered_only(name):
 
 
 def patent_paperwork(name):
-    """A formal name claim lists no such name, since the model reads a patent's invention title as its formal name."""
+    """A formal name claim lists no such name unless it ends as a 사업's name does, since the model reads a patent's invention
+    title as its formal name."""
     spaced = " ".join(re.sub(DASH, "-", MARKS.sub("", unicodedata.normalize("NFKC", name))).casefold().split())
     quote, cost = QUOTE.search(spaced) is not None, COST.search(spaced) is not None
     return (PAID.search(spelling(name)) is not None or PAPERWORK.search(spaced) is not None
@@ -422,10 +423,10 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         return source in basis and all(record.get(field) == value for field, value in basis[source].items())
 
     def renamed(entry, source):
-        """An entry read now for the source's document but for other names keeps the claims of the names the source still
-        gives until the source is read again; mixing replies made for two name lists is not wanted."""
-        return (source in basis and entry.get("read") == reading and entry.get("documents") == basis[source]["documents"]
-                and entry.get("names") != basis[source]["names"])
+        """An entry for the source's document but for other names keeps the claims of the names the source still gives until
+        the source is read again, under any read digest, as an entry for its names does; mixing replies made for two name
+        lists is not wanted."""
+        return source in basis and entry.get("documents") == basis[source]["documents"] and entry.get("names") != basis[source]["names"]
 
     held = load(store)
     entries = {source: entry for source, entry in held["entries"].items() if made_now(entry, source) or renamed(entry, source)}
@@ -454,13 +455,15 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
 
     # Each entry checked again is journaled and counted as a finished read is, so a stopped batch keeps it and a caller sees
     # the stage move while it sends no call.
-    # An entry kept for changed names takes the time the stage first found the change, which orders the reads, and keeps its
-    # source's failure, since the journal and the last save end the failures of every source whose entry they take.
+    # An entry kept for changed names takes the time the stage first found the change, which orders the reads, and loses it
+    # once its names are the source's again. It keeps its source's failure until the source is read, since the journal and the
+    # last save end the failures of every source whose entry they take.
     read, kept = {}, {}
     for source, entry in entries.items():
-        marked = changed(source) and "names_changed_at" not in entry
+        marked = changed(source) != ("names_changed_at" in entry)
         if marked:
-            entries[source] = entry = entry | {"names_changed_at": datetime.now(timezone.utc).isoformat()}
+            entries[source] = entry = {field: value for field, value in entry.items() if field != "names_changed_at"} | (
+                {"names_changed_at": datetime.now(timezone.utc).isoformat()} if changed(source) else {})
         if source in held["failures"] and changed(source):
             kept[source] = held["failures"][source]
         if entry.get("read") == reading and entry["stage"] != current:
@@ -546,6 +549,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         # A half's reply is checked against its whole window, as one reply of the window would be.
         read[source] = check({"read": reading, **basis[source], "replies": [
             {"window": window, "reply": reply} for window, texts in zip(asks[source], answered) for reply in texts]}, source)
+        kept.pop(source, None)
         try_write(record, store, {source: read[source]}, {})
 
     async def answer(source, number):
@@ -1319,8 +1323,11 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
         documented = any(records[source]["source_type"] in DOCUMENT_TYPES and approved(records[source])
                          for name in names for source in held[name])
         shaped = {name: shaped_no_project(name) for name in (*names, *titles)}
+        formal_project = any(without_tail(spelling(claim.value)).endswith(SUFFIXES)
+                             for claim in stated if claim.attribute == "formal_name")
         if not any(claim.attribute in EVIDENCE for claim in stated) or all(
-                shaped[name] or short(name, documented) for name in (*names, *titles)) or all(map(patent_paperwork, names)):
+                shaped[name] or short(name, documented) for name in (*names, *titles)) or (
+                all(map(patent_paperwork, names)) and not formal_project):
             continue
         formal = {claim.alike for claim in stated if claim.attribute == "formal_name"}
         names = sorted(names, key=lambda name: title(name, shaped[name], formal))
