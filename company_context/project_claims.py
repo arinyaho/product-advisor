@@ -76,18 +76,19 @@ YEAR = re.compile(r"(?<![0-9])20[0-9]{2}(?![0-9])")
 SCALES = {"": 1, "십": 10, "백": 100, "천": 1_000, "만": 10_000, "억": 100_000_000, "조": 10**12}
 AMOUNTS = ("total_budget", "org_budget", "annual_budget")
 SECTORS, KINDS = ("public", "private"), ("rnd", "service", "sale")
-ORGANIZATION_ROLES, RESEARCHER_ROLES = ("주관", "공동", "위탁", "수요처", "협력", "참여"), ("책임", "참여")
+LEAD_ROLES = ("주관", "총괄")
+ORGANIZATION_ROLES, RESEARCHER_ROLES = (*LEAD_ROLES, "공동", "위탁", "수요처", "협력", "참여"), ("책임", "참여")
 DOCUMENTS = ("change_approval", "agreement_plan", "proposal", "other")
 DOCUMENT_TYPES = ("docs", "upload", "notion")
 MESSAGE_TYPES = ("slack", "user_update")
 FENCE = re.compile(r"```[A-Za-z]*")
 MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has already folded ㈜ and （주） to (주).
-# A word that names the person who runs a 사업, anywhere in a quote: PM, PL or project manager in any case but not 부PM, PMO,
+# A word that names the person who leads a 사업, anywhere in a quote: PM, PL or project manager in any case but not 부PM, PMO,
 # a time or code such as PM 2시 and PM2.5, or PL meaning product liability: PL, (PL) or PL(제조물책임), then 법 or 보험 ending
-# the word (PL법, PL 보험, PL법에), and the Korean titles but not a bare 매니저.
+# the word (PL법, PL 보험, PL법에), and the Korean lead titles. 담당 and 담당자 name a contact, not the lead.
 LIABILITY = r"\)?(?:\([^()]*\))?\s*(?:법|보험)(?:에서|에|으로|로)?(?:은|는|이|가|을|를|의|과|와|도)?(?![가-힣])"
 ROLE = re.compile(rf"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:PM|PL(?!{LIABILITY})|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
-                  r"|담당자?|(?:사업|총괄)\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
+                  r"|(?:사업|과제|연구|총괄)\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
 UNNAMED = ("미정", "공석", "미지정", "미배정", "없음", "추후", "예정", "TBD", "TBA", "TBC", "N/A")
 DASH = r"[-\u2010-\u2015\u2212]"
 # NFKC turns the compatibility jamo ㅇ (U+3147) into U+110B.
@@ -647,7 +648,8 @@ def checked(row, source, window, corpus, names) -> Claim | None:
     texts = ({number: normal(rendered(corpus, corpus.chunks[chunk_id]["text"])) for number, chunk_id in window.items()}
              if attribute in AMOUNTS else {})
     held, quote, unit_quote = normal(rendered(corpus, corpus.chunks[window[chunk]]["text"])), normal(quote), normal(unit_quote or "") or None
-    if (len(quote) < MIN_QUOTE or quote not in held
+    minimum = 7 if attribute == "manager" else MIN_QUOTE  # PM: 홍가온
+    if (len(quote) < minimum or quote not in held
             or unit_quote is not None and all(unit_quote not in text for text in texts.values())
             or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}")):
         return None
@@ -1266,8 +1268,20 @@ def rank(row, document):
             context.timestamp(row["updated_at"]) if row["updated_at"] else datetime.min.replace(tzinfo=timezone.utc))
 
 
-def projects(config, evidence: Evidence, exclude, declared, approved, chosen=()):
+def participation(project):
+    participants = project["participant_orgs"]
+    if any(row["own"] and row["role"] in LEAD_ROLES for row in participants):
+        return "lead"
+    if any(row["own"] for rows in (participants, project["org_budgets"], project["researchers"]) for row in rows):
+        return "partner"
+    if project["client"] and project["client"]["own"]:
+        return "client"
+    return None
+
+
+def projects(config, evidence: Evidence, exclude, declared, approved, chosen=(), own_names=()):
     """`chosen` holds the names a person read and listed, so OCR alone reading them leaves out no group."""
+    caller = {own_key(name) for name in own_names}
     excluded, records = set(exclude), evidence.records
     order = {source: number for number, source in enumerate(records)}
     held = {name: sources - excluded for name, sources in evidence.sources.items() if sources - excluded}
@@ -1296,6 +1310,10 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
     def shown(claim, by_key, **label):
         """`by_key` holds, for each key, the urls of the sources stating a value of it, first-ranked first."""
         row, stated = records[claim.source_id], claim.key
+        if claim.attribute == "client":
+            label["own"] = own_key(claim.value) in caller
+        elif claim.attribute in ("participant_org", "org_budget", "researcher"):
+            label["own"] = claim.own in caller
         return {**label, **(claim.value if isinstance(claim.value, dict) else {"value": claim.value}), "quote": claim.quote,
                 **({"unit_quote": claim.unit_quote} if claim.attribute in AMOUNTS else {}), "key": stated,
                 "urls": list(by_key[stated]), "url": row["url"], "title": row["title"]}
@@ -1367,6 +1385,7 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=())
             conflicts += [shown(claim, by_key, attribute=attribute) for claim in once.values()]
             values = [shown(claim, by_key) for claim in rows]
             project[shown_as.field] = values if isinstance(shown_as, Rows) else next(iter(values), None)
+        project["participation"] = participation(project)
         listed.append(project | {"conflicts": conflicts, "sources": [
             {"url": records[source]["url"], "title": records[source]["title"],
              "document": {**documents[source].value, "quote": documents[source].quote,

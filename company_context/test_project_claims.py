@@ -106,6 +106,8 @@ def listed(root, models, profile, exclude=(), joined=None):
 def shown(row, urls=None, **value):
     """A value or conflict as `projects` shows it, its key taken from its value's fields."""
     stated = {field: part for field, part in value.items() if field not in ("attribute", "quote", "unit_quote")}
+    if "name" in value and ("role" in value or "amount" in value):
+        value["own"] = False
     return {**value, "key": claims.value_key(stated.get("value") if list(stated) == ["value"] else stated),
             "urls": urls or [row["url"]], "url": row["url"], "title": row["title"]}
 
@@ -116,7 +118,7 @@ def source(row, document=None):
 
 
 def unstated(names, *sources):
-    return {"names": names, "formal_name": None, "period": None, "aliases": [], "client": None, "sector": None, "kind": None,
+    return {"names": names, "participation": None, "formal_name": None, "period": None, "aliases": [], "client": None, "sector": None, "kind": None,
             "total_budget": None, "org_budgets": [], "annual_budgets": [], "deadlines": [], "participant_orgs": [],
             "researchers": [], "manager": None, "conflicts": [], "sources": [source(row) for row in sources]}
 
@@ -2021,7 +2023,7 @@ def test_rows_an_administrator_joined_by_one_name_of_each_are_one_row_with_the_c
     [project] = listed(root, models, profile, joined=[[SPELLED, LATIN]])["projects"]
     assert project["names"] == [LATIN, HEATMAP, SPELLED]
     assert (project["client"], project["participant_orgs"]) == (
-        shown(first, value="누리시청", quote=HEATMAP_ORDERED), [shown(second, name="나래랩", role="주관", quote=LATIN_LED)])
+        shown(first, value="누리시청", quote=HEATMAP_ORDERED) | {"own": False}, [shown(second, name="나래랩", role="주관", quote=LATIN_LED)])
 
 
 @pytest.mark.parametrize("joined", ([], [[SPELLED, "없는 사업"]], [["없는 사업", "다른 없는 사업"]], [[LATIN]], [[LATIN, LATIN]]))
@@ -2082,7 +2084,7 @@ def test_a_claim_under_본_사업_belongs_to_the_one_사업_its_own_source_calls
                      entities=(("가온 열지도", "가온 열지도 구축사업", "Project"), ("본 사업", "본 사업", "Project")))
     root, _ = build(tmp_path, "generation", [document], models, profile)
     assert [(project["names"], project["client"]) for project in listed(root, models, profile)["projects"]] == [
-        (["가온 열지도 구축사업"], shown(document, value="누리시청", quote=ordered))]
+        (["가온 열지도 구축사업"], shown(document, value="누리시청", quote=ordered) | {"own": False})]
 
 
 def test_a_claim_under_본_사업_is_dropped_when_its_source_calls_two_사업_본_사업(tmp_path, profile):
@@ -2318,7 +2320,7 @@ def test_a_documents_client_sector_kind_and_participants_are_quoted(tmp_path, pr
     root, _ = build(tmp_path, "generation", [document], models, profile)
     project = about(root, models, profile)
     assert [project[field] for field in ("client", "sector", "kind", "participant_orgs")] == [
-        shown(document, value="미래기술진흥원", quote=ordered), shown(document, value="public", quote=ordered),
+        shown(document, value="미래기술진흥원", quote=ordered) | {"own": False}, shown(document, value="public", quote=ordered),
         shown(document, value="rnd", quote=ordered),
         [shown(document, name="가온소프트", role="주관", quote=partners), shown(document, name="나래랩", role="공동", quote=partners)]]
 
@@ -3166,8 +3168,8 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
 
 @pytest.mark.parametrize(("quote", "name", "stated"), (
     ("본 사업 PM: 홍가온", "홍가온", "홍가온"),
-    ("사업 담당: 홍가온 매니저", "홍가온", "홍가온"),
-    ("담당자 홍가온(가온소프트)", "홍가온", "홍가온"),
+    ("사업 담당: 홍가온 매니저", "홍가온", None),
+    ("담당자 홍가온(가온소프트)", "홍가온", None),
     ("이번 달부터 홍가온 님이 PM을 맡습니다.", "홍가온", "홍가온"),
     ("홍가온 프로젝트 매니저가 착수 회의를 엽니다.", "홍가온", "홍가온"),
     ("PM이 홍가온 님에서 이나래 님으로 바뀝니다.", "이나래", "이나래"),
@@ -3186,16 +3188,16 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
     ("본 사업 PM: 홍가온", "이나래", None),
     ("본 사업 PM: 홍가온", "가온", None),
     ("3 김가온 나래랩 참여연구원 20", "김가온", None),
-    ("홍가온 님이 본 사업 담당입니다.", "홍가온", "홍가온"),
-    ("홍가온 님이 본 사업의 담당자입니다.", "홍가온", "홍가온"),
-    ("담당자님은 홍가온 님입니다.", "홍가온", "홍가온"),
-    ("담당자께서 홍가온 님으로 바뀌었습니다.", "홍가온", "홍가온"),
+    ("홍가온 님이 본 사업 담당입니다.", "홍가온", None),
+    ("홍가온 님이 본 사업의 담당자입니다.", "홍가온", None),
+    ("담당자님은 홍가온 님입니다.", "홍가온", None),
+    ("담당자께서 홍가온 님으로 바뀌었습니다.", "홍가온", None),
     ("홍가온 님이 본 사업의 사업책임자입니다.", "홍가온", "홍가온"),
     ("총괄책임자로서 홍가온 이사가 착수 회의를 엽니다.", "홍가온", "홍가온"),
     ("홍가온 님이 본 사업의 프로젝트 매니저입니다.", "홍가온", "홍가온"),
     ("본 사업 pm은 홍가온 님입니다.", "홍가온", "홍가온"),
     ("Project Manager: 홍가온", "홍가온", "홍가온"),
-    ("홍가온이 담당하는 업무를 정리했습니다.", "홍가온", "홍가온"),
+    ("홍가온이 담당하는 업무를 정리했습니다.", "홍가온", None),
     ("홍가온 매니저가 회의록을 공유했습니다.", "홍가온", None),
     ("부 PM 이나래", "이나래", None),
     ("PM 2시 착수 회의에 홍가온 님이 참석합니다.", "홍가온", None),
@@ -3242,7 +3244,7 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
         "a name the quote does not write", "a name starting inside another word", "a researcher row", "담당 before the copula",
         "담당자 before the copula", "담당자 with an honorific", "담당자 with 께서", "사업책임자 before the copula",
         "총괄책임자 with 로서", "프로젝트 매니저 before the copula", "PM in lower case", "project manager",
-        "담당 as a verb, left to the model", "a title, not a role", "부 PM", "PM before a time", "PM after a digit",
+        "담당 as a verb", "a title, not a role", "부 PM", "PM before a time", "PM after a digit",
         "PM before a digit", "a role word as the value", "담당자 as the value", "a value with no letter", "a raw Slack mention",
         "a Slack user id", "미정", "공석", "TBD", "tba in lower case", "PL법", "PL보험", "PL 보험", "PL with 은", "PL with 이",
         "미정 with a note", "미정 with a note in brackets", "현재 공석", "선임 예정", "해당 없음", "미지정", "미배정", "추후 공지",
@@ -3253,7 +3255,7 @@ def test_a_manager_is_kept_when_the_quote_writes_the_name_and_a_role(quote, name
     assert kept("manager", name, quote) == stated
 
 
-ASSIGNED, HANDED = "사업 담당: 홍가온 매니저", "3월부터 PM은 이나래 매니저가 맡습니다."
+ASSIGNED, HANDED = "사업 관리자: 홍가온 매니저", "3월부터 PM은 이나래 매니저가 맡습니다."
 
 
 @pytest.mark.parametrize(("written", "current", "earlier"), (
@@ -3458,3 +3460,69 @@ def test_an_alike_name_only_ocr_read_joins_the_typed_names_whatever_its_client(t
 
 def test_one_name_read_by_ocr_in_two_scans_is_not_listed(tmp_path, profile):
     assert scanned_listed(tmp_path, profile, [scanned_document(), scanned_document(provider="drive")]) == []
+
+
+@pytest.mark.parametrize("lead", ["주관", "총괄"])
+def test_own_names_mark_current_rows_and_determine_participation(tmp_path, profile, lead):
+    partners = f"{lead}기관: (주)가온소프트, 공동기관: 나래소프트"
+    budget, person, client = "다온소프트 사업비 1,000원", "참여연구원 홍가온 라온소프트", "발주처: 마루소프트"
+    researcher = {"name": "홍가온", "org": "라온소프트", "role": "참여", "rate": None, "start": None, "end": None}
+    document = DOCUMENT | {"text": f"{FORMAL} {partners} {budget} {person} {client}"}
+    models, _ = chat(stating((FORMAL, "participant_org", {"name": "(주)가온소프트", "role": lead}, partners),
+                             (FORMAL, "participant_org", {"name": "나래소프트", "role": "공동"}, partners),
+                             (FORMAL, "org_budget", {"name": "다온소프트", "amount": 1000}, budget),
+                             (FORMAL, "researcher", researcher, person), (FORMAL, "client", "마루소프트", client)))
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+
+    def participation(*names):
+        with patch.object(graph, "ConfiguredModels", models):
+            [project] = graph.projects(root, {"own_names": list(names)}, profile=profile, workspace_sources=True)["projects"]
+        rows = [*project["participant_orgs"], *project["org_budgets"], *project["researchers"], project["client"]]
+        return project["participation"], [row["own"] for row in rows]
+
+    assert participation("가온소프트") == ("lead", [True, False, False, False, False])
+    assert participation("나래소프트") == ("partner", [False, True, False, False, False])
+    assert participation("다온소프트") == ("partner", [False, False, True, False, False])
+    assert participation("라온소프트") == ("partner", [False, False, False, True, False])
+    assert participation("마루소프트") == ("client", [False, False, False, False, True])
+    assert participation("가온소프트", "다온소프트", "마루소프트")[0] == "lead"
+    assert participation("나래소프트", "마루소프트")[0] == "partner"
+    assert participation("바른소프트") == (None, [False] * 5)
+
+
+def test_empty_own_names_mark_no_participation(tmp_path, profile):
+    models, _ = chat(JOINED)
+    root, _ = build(tmp_path, "generation", [DOCUMENT], models, profile)
+    with patch.object(graph, "ConfiguredModels", models):
+        [project] = graph.projects(root, {"own_names": []}, profile=profile, workspace_sources=True)["projects"]
+    assert project["participation"] is None
+    assert project["participant_orgs"][0]["own"] is False
+
+
+@pytest.mark.parametrize("own_names", [None, "가온소프트", [1]])
+def test_projects_refuses_invalid_own_names(tmp_path, own_names):
+    with pytest.raises(graph.context.InvalidQuery):
+        graph.projects(tmp_path, {"own_names": own_names}, workspace_sources=True)
+
+
+@pytest.mark.parametrize(("quote", "kept_manager"), (
+    ("담당 팀장 | 홍가온", False), ("계약담당자 | 홍가온", False), ("실무담당자: 홍가온", False),
+    ("PM: 홍가온", True), ("총괄책임자 홍가온", True), ("사업책임자:홍가온", True),
+))
+def test_manager_recheck_uses_stored_replies_without_a_model_call(tmp_path, profile, quote, kept_manager):
+    document = DOCUMENT | {"text": f"{NAMED} {quote}"}
+    models, sent = chat(stating(FUNDED, (FORMAL, "manager", "홍가온", quote)))
+    with patch.object(claims, "CODE", "0" * 64), patch.object(claims, "ROLE", re.compile("담당|PM|책임자")):
+        first, _ = build(tmp_path, "generation-1", [document], models, profile)
+    assert len(sent["claims"]) == 1
+    with patch.object(models, "extract", new_callable=AsyncMock) as extract, patch.object(models, "embed", new_callable=AsyncMock) as embed:
+        second, rerun = build(tmp_path, "generation-2", [document], models, profile, previous=first)
+        extract.assert_not_called()
+        embed.assert_not_called()
+    assert rerun["claims_remaining"] == 0
+    assert about(second, models, profile)["manager"] == (shown(document, value="홍가온", quote=quote) if kept_manager else None)
+
+
+@pytest.mark.parametrize("role", ["과제 책임자", "연구책임자", "사업 관리자", "프로젝트매니저"])
+def test_manager_lead_role(role):
+    assert kept("manager", "홍가온", f"{role}: 홍가온") == "홍가온"
