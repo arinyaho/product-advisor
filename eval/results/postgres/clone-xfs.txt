@@ -1,0 +1,11 @@
+5M size 4891 MB
+5M clone run1 0.114468 s
+5M clone run2 0.166217 s
+5M copy run1 4.56795 s
+5M copy run2 4.59387 s
+20M size 19 GB
+20M clone run1 0.396214 s
+20M clone run2 0.319028 s
+20M copy run1 19.9525 s
+20M copy run2 16.5726 s
+finished
