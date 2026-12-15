@@ -602,8 +602,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
 
     async def claim(corpus, rag, models, nodes):
         written = root / "index" / "progress.json"
-        # An unchanged batch inserts no sources and may finish the flush before the first progress report.
-        progress = private_textbooks.read(written, {"completed_sources": len(corpus.records), "total_sources": len(corpus.records)})
+        progress = {"completed_sources": len(corpus.records), "total_sources": len(corpus.records)}
 
         def report(rechecked):
             # models.calls counts a call when it starts; less the calls in flight, it rises as each call is answered.

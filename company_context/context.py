@@ -585,7 +585,6 @@ class Models:
         return amount + prices["request"] + .000001
 
     async def request(self, kind, endpoint, payload, *, source_call=False, role=None):
-        # The backup has its own timer after reservation. Primary timing includes retries and waits.
         with model_calls(kind) if role is None else nullcontext():
             fallback = self.embedding_fallback_url if kind == "embedding" and self.authorize else None
             if self.ingestion and (kind == "chat" or self.authorize and self.config.get("external_provider") == "openrouter"):

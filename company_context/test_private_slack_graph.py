@@ -2985,6 +2985,31 @@ def test_flush_progress_write_preserves_the_batch_and_previous_snapshot(tmp_path
             assert during == before
 
 
+def test_claim_progress_counts_all_sources_after_final_build_progress_writes_fail(tmp_path, profile, monkeypatch):
+    write = context.write_private_json
+
+    def fail_final_progress(path, value):
+        if path.name == "progress.json" and value["completed_sources"] == 2:
+            raise OSError(errno.EMFILE, "failed final build progress write")
+        write(path, value)
+
+    class Models(MarkerModels):
+        async def extract(self, prompt, system_prompt=None, **kwargs):
+            self.calls += 1
+            if (system_prompt or "").startswith(graph.project_claims.PROMPT):
+                return "NONE"
+            if "FIRSTMARK" in prompt:
+                return "entity<|#|>FIRSTMARK<|#|>Project<|#|>A vendor project.\n<|COMPLETE|>"
+            return "<|COMPLETE|>"
+
+    monkeypatch.setattr(context, "write_private_json", fail_final_progress)
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
+    root = generation(tmp_path, "candidate", records, profile, models=Models, read_claims=True)
+    progress = json.loads((root / "index" / "progress.json").read_text())
+    assert "rechecked_sources" in progress
+    assert progress["completed_sources"] == progress["total_sources"] == 2
+
+
 def test_refused_backup_does_not_count_as_a_flush_call(tmp_path, monkeypatch):
     sent = []
 
