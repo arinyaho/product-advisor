@@ -415,8 +415,10 @@ class CallRefused(RuntimeError):
 
 
 class Spend:
-    def __init__(self, budget):
+    def __init__(self, budget, max_calls):
         self.cost, self.budget = 0.0, budget
+        self.calls, self.max_calls = 0, max_calls
+        self.active_calls = set()
 
 
 class Models:
@@ -440,17 +442,33 @@ class Models:
         if config.get("require_price_ceiling"):
             self.price_reservation("chat", {"model": config["chat_model"], "messages": [{"role": "user", "content": ""}], "max_tokens": extraction_options(config)["max_tokens"]})
             self.price_reservation("embedding", {"model": config["embedding_model"], "input": [""]})
-        self.calls, self.max_calls, self.failed = 0, max_calls, False
+        self.failed = False
         self.authorize = authorize
         self.ingestion = ingestion
         self.access_denied = False
         self.saw_access_denial = False
-        self.spend = spend or Spend(budget)
-        self.active_calls = set()
+        self.spend = spend or Spend(budget, max_calls)
+        self.active_calls = self.spend.active_calls
         self.receipts = Path(receipts) if receipts else None
         if self.receipts and self.receipts.exists():
             with self.ledger() as stream:
                 self.restore_receipts(stream)
+
+    @property
+    def calls(self):
+        return self.spend.calls
+
+    @calls.setter
+    def calls(self, count):
+        self.spend.calls = count
+
+    @property
+    def max_calls(self):
+        return self.spend.max_calls
+
+    @max_calls.setter
+    def max_calls(self, limit):
+        self.spend.max_calls = limit
 
     @contextmanager
     def ledger(self):
@@ -495,7 +513,7 @@ class Models:
         for call, row in latest.items():
             if row["status"] == "reviewed_failure_cost_reserved" or call in reserved_retries:
                 row["charged_or_estimated_usd"] = max(row["charged_or_estimated_usd"], reserved[call])
-        self.calls = max(latest, default=0)
+        self.spend.calls = max(latest, default=0)
         self.spend.cost = sum(row["charged_or_estimated_usd"] for row in latest.values())
         self.failed = self.failed or any(
             row["status"] != "completed"
@@ -525,7 +543,7 @@ class Models:
             self.restore_receipts(stream)
             if self.failed or self.calls >= self.max_calls or self.spend.cost + amount > self.spend.budget:
                 raise CallRefused("Model call limit reached or a previous request failed; no automatic replay")
-            self.calls += 1
+            self.spend.calls += 1
             self.spend.cost += amount
             receipt = {"call": self.calls, "model": model, "endpoint": endpoint, "status": "pending_cost_unknown", "charged_or_estimated_usd": amount}
             # Reserve under the ledger lock before dispatch; another process cannot reuse the ID.
@@ -567,7 +585,7 @@ class Models:
         return amount + prices["request"] + .000001
 
     async def request(self, kind, endpoint, payload, *, source_call=False, role=None):
-        with model_calls(role or kind):
+        with model_calls(kind) if role is None else nullcontext():
             fallback = self.embedding_fallback_url if kind == "embedding" and self.authorize else None
             if self.ingestion and (kind == "chat" or self.authorize and self.config.get("external_provider") == "openrouter"):
                 if kind == "embedding":
@@ -576,13 +594,13 @@ class Models:
                 else:
                     backoffs = CHAT_BACKOFF
                 for backoff in backoffs:
-                    output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback, source_call=source_call)
+                    output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback, source_call=source_call, role=role)
                     if delay is None:
                         return output
                     fallback = None
                     with clock_row(kind + "_retries"):
                         await asyncio.sleep(delay)
-            output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback, source_call=source_call)
+            output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback, source_call=source_call, role=role)
             return output
 
     def call_seconds(self, kind):
@@ -623,7 +641,7 @@ class Models:
         key_file = self.config.get(kind + "_key_file")
         return {"Authorization": "Bearer " + Path(key_file).read_text().strip()} if key_file else {}
 
-    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, *, retry_wait=None, source_call=False):
+    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, *, retry_wait=None, source_call=False, role=None):
         self.authorize_dispatch()
         reserve = self.price_reservation(kind, payload)
         base = validate_model_url(self.config[kind + "_url"])
@@ -634,7 +652,8 @@ class Models:
         failure = "Configured model request failed; inspect the private receipt"
         try:
             async with httpx.AsyncClient(timeout=MODEL_TIMEOUT_SECONDS, follow_redirects=False, trust_env=False) as client:
-                response = await client.post(base + endpoint, json=payload, headers=headers)
+                with model_calls(role) if role else nullcontext():
+                    response = await client.post(base + endpoint, json=payload, headers=headers)
                 receipt["http_status"] = response.status_code
                 if response.is_error:
                     diagnostics = {}
@@ -697,7 +716,10 @@ class Models:
                 if cost < 0 or not np.isfinite(cost):
                     raise ValueError("Invalid model billing response")
                 self.spend.cost += cost - reserve
-                receipt.update(status="invalid_response", usage=usage, charged_or_estimated_usd=cost)
+                billing = {key: value for key, value in usage.items()
+                           if key in ("cost", "prompt_tokens", "completion_tokens", "total_tokens")
+                           and (type(value) is int or type(value) is float and np.isfinite(value))}
+                receipt.update(status="invalid_response", usage=billing, charged_or_estimated_usd=cost)
                 if self.config.get("cost_ceiling", {}).get(kind) and cost > reserve:
                     raise ValueError("Provider billed above the reserved price ceiling")
                 if kind == "chat":
@@ -1279,8 +1301,21 @@ def save_responses(store, directory, requested_snapshot):
         os.replace(partial, store)
 
 
+def write_private_json(path, value):
+    temp = path.with_name('.' + path.name + '-' + uuid4().hex)
+    try:
+        with temp.open("w", encoding="utf-8") as stream:
+            os.chmod(temp, 0o600)
+            json.dump(value, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 @asynccontextmanager
-async def written_once(rag):
+async def written_once(rag, report):
     """LightRAG 1.5.7 writes every store after each document it indexes or deletes and after each repair of the graph, and
     its JSON stores rewrite themselves whole, so a batch's writes grow with its documents times the size of its graph. Closing the engine embeds whatever the vector
     stores still buffer, so a failed batch drops that buffer first."""
@@ -1302,7 +1337,7 @@ async def written_once(rag):
         yield
         release()
         holding = False
-        await LightRAG._flush_storages(rag, storages)
+        await reporting(LightRAG._flush_storages(rag, storages), report)
     except BaseException:
         if holding:
             release()
@@ -1438,7 +1473,17 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
             with stage("seed_responses"):
                 seeded = await seed_responses(rag.llm_response_cache, response_stores,
                                               [row["source_id"] for row in requested_snapshot["records"]])
-        async with written_once(rag) if write_once else nullcontext():
+
+        progress = {"completed_sources": len(corpus.records) - len(pending), "total_sources": len(corpus.records)}
+
+        async def report():
+            progress["model_calls"] = models.calls
+            try:
+                write_private_json(directory / "progress.json", progress)
+            except OSError as error:
+                print(f"Could not write index progress: {error!r}", file=sys.stderr)
+
+        async with written_once(rag, report) if write_once else nullcontext():
             if old:
                 with stage("previous_generation"):
                     await verify_chunks(old, rag)
@@ -1460,27 +1505,19 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
                 else:
                     await rag.apipeline_enqueue_documents(identities, ids=identities, process_options="C")
 
-                async def report():
+                async def report_pipeline():
                     statuses = await rag.doc_status.get_by_ids(identities)
                     completed = sum(row is not None and row.get("status") == "processed" for row in statuses)
-                    progress = {"completed_sources": len(corpus.records) - len(identities) + completed,
-                                "total_sources": len(corpus.records), "model_calls": models.calls}
-                    (directory / "progress.json").write_text(json.dumps(progress))
+                    progress["completed_sources"] = len(corpus.records) - len(identities) + completed
+                    await report()
 
                 with stage("indexing"):
-                    await reporting(rag.apipeline_process_enqueue_documents(), report)
-                await report()
+                    await reporting(rag.apipeline_process_enqueue_documents(), report_pipeline)
+                await report_pipeline()
                 if getattr(models, "failed", False) or getattr(models, "saw_access_denial", False):
                     raise ValueError("Model processing failed; this candidate cannot be published")
                 await point_seeded(rag, seeded)
             else:
-                # completed_sources counts whole sources; model_calls also moves while one source is inserted.
-                progress = {"completed_sources": len(corpus.records) - len(pending), "total_sources": len(corpus.records)}
-
-                async def report():
-                    progress["model_calls"] = models.calls
-                    (directory / "progress.json").write_text(json.dumps(progress))
-
                 for position, source_id in enumerate(pending, len(corpus.records) - len(pending) + 1):
                     chunks = [corpus.render(corpus.chunks[key]) for key in corpus.source_chunks[source_id]]
                     with stage("indexing"):

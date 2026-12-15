@@ -1850,6 +1850,7 @@ def test_a_source_given_one_more_name_keeps_its_claims_and_is_read_first_until_i
     models, _ = typing("Organization", stating(GRID_ORDERED, RIVER_ORDERED))
     first, _ = build(tmp_path, "generation-1", [document], models, profile)
     assert clients(listed(first, models, profile)) == [([GRID], "누리청"), ([RIVER], "다온시청")]
+    chunk_limit = claims.BATCH_CHUNKS
     monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)
     models, sent = typing("Project", unreachable)
     second, built = build(tmp_path, "generation-2", [water, document], models, profile, previous=first)
@@ -1857,7 +1858,7 @@ def test_a_source_given_one_more_name_keeps_its_claims_and_is_read_first_until_i
     reply = listed(second, models, profile)
     assert clients(reply) == [([GRID], "누리청"), ([RIVER], "다온시청")]
     assert (reply["pending_sources"], built["claims_remaining"]) == (2, 2)
-    monkeypatch.setattr(claims, "BATCH_CHUNKS", 3000)
+    monkeypatch.setattr(claims, "BATCH_CHUNKS", chunk_limit)
     models, _ = typing("Project", stating(GRID_JOINED, ordered(WATER, "나래시청")))
     third, built = build(tmp_path, "generation-3", [water, document], models, profile, previous=second)
     reply = listed(third, models, profile)

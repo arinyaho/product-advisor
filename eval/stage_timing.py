@@ -190,12 +190,17 @@ def measure_with(name, checkout, server, base, args):
             break
     # The stores the measured batch reads and writes back whole, such as the response cache and the vector stores.
     results = {"previous_store_bytes": {path.name: path.stat().st_size for path in (root / "index").rglob("*.json")}}
+    batch_ids = {row["source_id"] for row in batch}
     for scenario in ("cold", "warm"):
         call(f"http://127.0.0.1:{server}/latency", {"chat": args.chat_latency, "summary": args.summary_latency,
                                                      "embedding": args.embedding_latency})
         before = call(f"http://127.0.0.1:{server}/counts")
         reply, seconds = build(checkout, settings, private_directory(graph / scenario),
                                {**request, "records": earlier[args.withdraw:] + batch, "previous": str(root)}, args.parallelism)
+        missing = batch_ids.difference(reply["indexed"])
+        if reply["remaining"] or missing:
+            raise RuntimeError(f"{name} {scenario} incomplete batch: indexed {len(batch) - len(missing)} of "
+                               f"{len(batch)} new records, remaining={reply['remaining']}")
         after = call(f"http://127.0.0.1:{server}/counts")
         call(f"http://127.0.0.1:{server}/latency", {"chat": 0, "summary": 0, "embedding": 0})
         results[scenario] = {"process_seconds": round(seconds, 3), "indexed": len(reply["indexed"]),

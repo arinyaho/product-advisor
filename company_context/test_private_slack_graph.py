@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import errno
 from contextlib import asynccontextmanager, contextmanager
 import json
 import logging
@@ -2515,6 +2516,30 @@ def test_a_build_stopped_mid_insert_leaves_the_store_readable_and_unchanged(tmp_
     assert json.loads(before)
 
 
+@pytest.mark.parametrize("parallelism", (1, 2))
+def test_batch_reports_model_calls_during_storage_flush(tmp_path, monkeypatch, profile, parallelism):
+    monkeypatch.setattr(graph.context, "PROGRESS_SECONDS", .01)
+    monkeypatch.setattr(graph.context, "EMBEDDING_TEXTS_PER_CALL", 1)
+    progress = tmp_path / "generation" / "index" / "progress.json"
+    seen = []
+    lock = asyncio.Lock()
+
+    class Models(MarkerModels):
+        async def embed(self, texts):
+            async with lock:
+                before = json.loads(progress.read_text())
+                vectors = await super().embed(texts)
+                await asyncio.sleep(.05)
+                seen.append((before, self.calls, json.loads(progress.read_text())))
+                return vectors
+
+    generation(tmp_path, "generation", [marker_record(1, "FIRSTMARK")], profile,
+               parallelism=parallelism, models=Models, read_claims=False)
+    assert len(seen) >= 2
+    for before, calls, during in seen:
+        assert during == {**before, "model_calls": calls}
+
+
 def test_serial_build_reports_model_calls_while_one_source_is_still_running(tmp_path, monkeypatch, profile):
     monkeypatch.setattr(graph.context, "PROGRESS_SECONDS", .01, raising=False)
     seen = []
@@ -2734,7 +2759,8 @@ def newest_first(rows):
     return sorted(rows, key=graph.recency, reverse=True)
 
 
-def test_a_batch_takes_the_sources_in_turn_each_newest_first_and_withdrawn_records_alternate_with_new_ones(tmp_path, profile):
+def test_a_batch_takes_the_sources_in_turn_each_newest_first_and_withdrawn_records_alternate_with_new_ones(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 50)
     slack = [message(n, stamp(n)) for n in range(1, 301)]
     drive = [document("drive", n, stamp(n)) for n in range(1, 21)]
     notion = [document("notion", n, stamp(n)) for n in range(1, 11)]
@@ -2752,7 +2778,8 @@ def test_a_batch_takes_the_sources_in_turn_each_newest_first_and_withdrawn_recor
     assert (len(batch), result["remaining"]) == (graph.BATCH_SIZE, 330 - graph.BATCH_SIZE)
 
 
-def test_a_generation_built_newest_first_is_reused_by_the_interleaved_order(tmp_path, profile):
+def test_a_generation_built_newest_first_is_reused_by_the_interleaved_order(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(graph, "BATCH_SIZE", 80)
     slack = [message(n, stamp(n)) for n in range(1, 151)]
     drive = [document("drive", n, stamp(n)) for n in range(1, 6)]
     built = newest_first(slack)[:graph.BATCH_SIZE]
@@ -2774,11 +2801,15 @@ def large_part(provider, number, characters, modified):
 
 
 def test_a_batch_of_large_document_parts_stops_at_the_chunk_budget(tmp_path, profile):
-    parts = [large_part("drive", n, 2_000_000, stamp(n)) for n in range(1, 6)]
+    part_size = 2_000_000
+    chunks_per_part = len(list(graph.context.chunk_ranges({"text": "x" * part_size})))
+    fits = graph.BATCH_CHUNKS // chunks_per_part
+    parts = [large_part("drive", n, part_size, stamp(n)) for n in range(1, fits + 2)]
     seen, result = planned_batch(tmp_path / "candidate", {"revision": "a" * 64, "records": parts}, profile, workspace_sources=True)
-    assert seen["records"] == newest_first(parts)[:2]
-    assert (result["indexed"], result["remaining"]) == ([r["source_id"] for r in newest_first(parts)[:2]], 3)
-    assert seen["progress"] == {"processed_count": 0, "batch_total": 2, "retained_count": 0, "total_count": 5}
+    expected = newest_first(parts)[:fits]
+    assert seen["records"] == expected
+    assert (result["indexed"], result["remaining"]) == ([r["source_id"] for r in expected], 1)
+    assert seen["progress"] == {"processed_count": 0, "batch_total": fits, "retained_count": 0, "total_count": len(parts)}
 
 
 def test_a_single_part_larger_than_the_chunk_budget_is_built_alone(tmp_path, profile, monkeypatch):
@@ -2913,3 +2944,93 @@ def test_a_batch_reports_the_endpoint_failure_that_follows_a_refused_summary(mon
         with pytest.raises(RuntimeError):
             asyncio.run(models.extract("next"))
     assert models.failure_code == "local_model_http_error"
+
+
+@pytest.mark.parametrize("fail", [True, False], ids=["flush_progress_write", "progress_snapshot"])
+def test_flush_progress_write_preserves_the_batch_and_previous_snapshot(tmp_path, profile, monkeypatch, fail):
+    monkeypatch.setattr(context, "PROGRESS_SECONDS", .01)
+    progress = tmp_path / "candidate" / "index" / "progress.json"
+    original = Path.open
+    observed = []
+
+    class Slow(MarkerModels):
+        async def embed(self, texts):
+            vectors = await super().embed(texts)
+            await asyncio.sleep(.05)
+            return vectors
+
+    def opening(path, mode="r", *args, **kwargs):
+        if mode == "w" and path.parent == progress.parent and "progress.json" in path.name and progress.exists():
+            before = progress.read_text()
+            if json.loads(before)["completed_sources"] == 1:
+                if fail and not observed:
+                    observed.append(None)
+                    raise OSError(errno.EMFILE, "one failed progress open")
+                stream = original(path, mode, *args, **kwargs)
+                observed.append((before, progress.read_text()))
+                return stream
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", opening)
+    try:
+        root = generation(tmp_path, "candidate", [marker_record(1, "FIRSTMARK")], profile, models=Slow, read_claims=False)
+    except graph.BuildFailure as error:
+        raise error.__context__
+    assert (root / "ready.json").exists()
+    assert observed
+    if fail:
+        assert observed[0] is None
+    else:
+        for before, during in observed:
+            assert during == before
+
+
+def test_claim_progress_counts_all_sources_after_final_build_progress_writes_fail(tmp_path, profile, monkeypatch):
+    write = context.write_private_json
+
+    def fail_final_progress(path, value):
+        if path.name == "progress.json" and value["completed_sources"] == 2:
+            raise OSError(errno.EMFILE, "failed final build progress write")
+        write(path, value)
+
+    class Models(MarkerModels):
+        async def extract(self, prompt, system_prompt=None, **kwargs):
+            self.calls += 1
+            if (system_prompt or "").startswith(graph.project_claims.PROMPT):
+                return "NONE"
+            if "FIRSTMARK" in prompt:
+                return "entity<|#|>FIRSTMARK<|#|>Project<|#|>A vendor project.\n<|COMPLETE|>"
+            return "<|COMPLETE|>"
+
+    monkeypatch.setattr(context, "write_private_json", fail_final_progress)
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
+    root = generation(tmp_path, "candidate", records, profile, models=Models, read_claims=True)
+    progress = json.loads((root / "index" / "progress.json").read_text())
+    assert "rechecked_sources" in progress
+    assert progress["completed_sources"] == progress["total_sources"] == 2
+
+
+def test_refused_backup_does_not_count_as_a_flush_call(tmp_path, monkeypatch):
+    sent = []
+
+    async def post(self, url, **kwargs):
+        sent.append(url)
+        return httpx.Response(429, request=httpx.Request("POST", url), json={})
+
+    @asynccontextmanager
+    async def building(source, index, models, **kwargs):
+        models.calls = models.max_calls - 1
+        with context.stage("storage_flush"):
+            await models.embed(["last"])
+        yield
+
+    monkeypatch.setattr(context, "building", building)
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    config = dict(SETTINGS, embedding_backup_url="http://ollama-backup:11434/v1")
+    request = {"revision": "a" * 64, "build": "probe", "records": [marker_record(1, "FIRSTMARK")]}
+    with pytest.raises(graph.BuildFailure) as caught:
+        asyncio.run(graph.build_batch(tmp_path, request, profile=("id", config)))
+    assert sent == [LOCAL + "/embeddings"]
+    stages = caught.value.result["stages"]
+    assert stages["embedding_calls_in_storage_flush"]["count"] == 1
+    assert stages.get("embedding_backup_calls_in_storage_flush", {}).get("count", 0) == 0
