@@ -602,7 +602,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
 
     async def claim(corpus, rag, models, nodes):
         written = root / "index" / "progress.json"
-        # A batch whose records are all unchanged inserts no source, so context.build wrote no progress.
+        # An unchanged batch inserts no sources and may finish the flush before the first progress report.
         progress = private_textbooks.read(written, {"completed_sources": len(corpus.records), "total_sources": len(corpus.records)})
 
         def report(rechecked):

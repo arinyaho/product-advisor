@@ -265,7 +265,7 @@ class TextbookModels(context.Models):
             backup_config = {**config, "embedding_url": allowed(backup)}
             backup_config.pop("embedding_backup_url")
             backup_config["embedding_key"] = config.get("embedding_backup_key")
-            self.embedding_backup = TextbookModels(backup_config, spend=self.spend)
+            self.embedding_backup = TextbookModels(backup_config, spend=self.spend, receipts=self.receipts)
 
     def model_headers(self, kind):
         key = self.config.get(kind + "_key")

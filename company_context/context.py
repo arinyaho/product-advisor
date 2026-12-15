@@ -415,8 +415,10 @@ class CallRefused(RuntimeError):
 
 
 class Spend:
-    def __init__(self, budget):
+    def __init__(self, budget, max_calls):
         self.cost, self.budget = 0.0, budget
+        self.calls, self.max_calls = 0, max_calls
+        self.active_calls = set()
 
 
 class Models:
@@ -440,17 +442,33 @@ class Models:
         if config.get("require_price_ceiling"):
             self.price_reservation("chat", {"model": config["chat_model"], "messages": [{"role": "user", "content": ""}], "max_tokens": extraction_options(config)["max_tokens"]})
             self.price_reservation("embedding", {"model": config["embedding_model"], "input": [""]})
-        self.calls, self.max_calls, self.failed = 0, max_calls, False
+        self.failed = False
         self.authorize = authorize
         self.ingestion = ingestion
         self.access_denied = False
         self.saw_access_denial = False
-        self.spend = spend or Spend(budget)
-        self.active_calls = set()
+        self.spend = spend or Spend(budget, max_calls)
+        self.active_calls = self.spend.active_calls
         self.receipts = Path(receipts) if receipts else None
         if self.receipts and self.receipts.exists():
             with self.ledger() as stream:
                 self.restore_receipts(stream)
+
+    @property
+    def calls(self):
+        return self.spend.calls
+
+    @calls.setter
+    def calls(self, count):
+        self.spend.calls = count
+
+    @property
+    def max_calls(self):
+        return self.spend.max_calls
+
+    @max_calls.setter
+    def max_calls(self, limit):
+        self.spend.max_calls = limit
 
     @contextmanager
     def ledger(self):
@@ -495,7 +513,7 @@ class Models:
         for call, row in latest.items():
             if row["status"] == "reviewed_failure_cost_reserved" or call in reserved_retries:
                 row["charged_or_estimated_usd"] = max(row["charged_or_estimated_usd"], reserved[call])
-        self.calls = max(latest, default=0)
+        self.spend.calls = max(latest, default=0)
         self.spend.cost = sum(row["charged_or_estimated_usd"] for row in latest.values())
         self.failed = self.failed or any(
             row["status"] != "completed"
@@ -525,7 +543,7 @@ class Models:
             self.restore_receipts(stream)
             if self.failed or self.calls >= self.max_calls or self.spend.cost + amount > self.spend.budget:
                 raise CallRefused("Model call limit reached or a previous request failed; no automatic replay")
-            self.calls += 1
+            self.spend.calls += 1
             self.spend.cost += amount
             receipt = {"call": self.calls, "model": model, "endpoint": endpoint, "status": "pending_cost_unknown", "charged_or_estimated_usd": amount}
             # Reserve under the ledger lock before dispatch; another process cannot reuse the ID.
