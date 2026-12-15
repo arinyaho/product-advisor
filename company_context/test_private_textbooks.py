@@ -996,3 +996,25 @@ def test_status_reports_which_textbooks_need_a_rebuild(tmp_path, monkeypatch):
         assert cli(tmp_path, 'upload', {'filename': 'second.pdf', 'title': 'Unbuilt',
                                         'content': base64.b64encode(synthetic_pdf('Unbuilt')).decode()}).returncode == 0
         assert books() == [(True, True), (False, False)]
+
+
+def test_backup_receipt_keeps_only_numeric_billing_fields(tmp_path, monkeypatch):
+    config = dict(private.OPENROUTER_DEFAULT, dimensions=2, embedding_backup_url=LOCAL)
+    ledger = tmp_path / "receipts.jsonl"
+    models = private.TextbookModels(config, receipts=ledger)
+    billing = {"cost": .003, "prompt_tokens": 4, "total_tokens": 4}
+
+    async def post(self, url, *, json, headers):
+        request = httpx.Request("POST", url)
+        if not url.startswith(LOCAL):
+            return httpx.Response(429, request=request, json={})
+        usage = dict(billing, metadata={"input": json["input"]}, completion_tokens=json["input"][0], extra=7)
+        return httpx.Response(200, request=request, json={"data": [{"index": 0, "embedding": [1, 2]}], "usage": usage})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    marker = "SYNTHETIC_PRIVATE_PASSAGE"
+    assert asyncio.run(models.embed([marker])).tolist() == [[1, 2]]
+    rows = list(map(json.loads, ledger.read_text().splitlines()))
+    assert not [row["call"] for row in rows if marker in str(row)]
+    assert next(row["usage"] for row in rows if row["status"] == "completed") == billing
+    assert private.TextbookModels(config, receipts=ledger).spend.cost == pytest.approx(.023)

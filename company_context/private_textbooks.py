@@ -29,6 +29,7 @@ import httpx
 # Allow invocation by absolute script path.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from company_context import context
+from company_context.context import write_private_json as write
 
 # A textbook build stops at 100,000 extraction calls, about 160 million characters of 1,600-character chunks.
 MAX_CATALOG_CHARACTERS = 100_000_000
@@ -50,19 +51,6 @@ OPENROUTER_DEFAULT = {
     "chat_model": "anthropic/claude-haiku-5.5",
     "embedding_model": "qwen/qwen3-embedding-4b", "dimensions": 2560,
 }
-
-
-def write(path, value):
-    temp = path.with_name('.' + path.name + '-' + uuid4().hex)
-    try:
-        with open(temp, 'w', encoding='utf-8') as stream:
-            os.chmod(temp, 0o600)
-            json.dump(value, stream, ensure_ascii=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
 
 
 def read(path, default):

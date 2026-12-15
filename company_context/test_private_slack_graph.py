@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import errno
 from contextlib import asynccontextmanager, contextmanager
 import json
 import logging
@@ -2943,3 +2944,68 @@ def test_a_batch_reports_the_endpoint_failure_that_follows_a_refused_summary(mon
         with pytest.raises(RuntimeError):
             asyncio.run(models.extract("next"))
     assert models.failure_code == "local_model_http_error"
+
+
+@pytest.mark.parametrize("fail", [True, False], ids=["flush_progress_write", "progress_snapshot"])
+def test_flush_progress_write_preserves_the_batch_and_previous_snapshot(tmp_path, profile, monkeypatch, fail):
+    monkeypatch.setattr(context, "PROGRESS_SECONDS", .01)
+    progress = tmp_path / "candidate" / "index" / "progress.json"
+    original = Path.open
+    observed = []
+
+    class Slow(MarkerModels):
+        async def embed(self, texts):
+            vectors = await super().embed(texts)
+            await asyncio.sleep(.05)
+            return vectors
+
+    def opening(path, mode="r", *args, **kwargs):
+        if mode == "w" and path.parent == progress.parent and "progress.json" in path.name and progress.exists():
+            before = progress.read_text()
+            if json.loads(before)["completed_sources"] == 1:
+                if fail and not observed:
+                    observed.append(None)
+                    raise OSError(errno.EMFILE, "one failed progress open")
+                stream = original(path, mode, *args, **kwargs)
+                observed.append((before, progress.read_text()))
+                return stream
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", opening)
+    try:
+        root = generation(tmp_path, "candidate", [marker_record(1, "FIRSTMARK")], profile, models=Slow, read_claims=False)
+    except graph.BuildFailure as error:
+        raise error.__context__
+    assert (root / "ready.json").exists()
+    assert observed
+    if fail:
+        assert observed[0] is None
+    else:
+        for before, during in observed:
+            assert during == before
+
+
+def test_refused_backup_does_not_count_as_a_flush_call(tmp_path, monkeypatch):
+    sent = []
+
+    async def post(self, url, **kwargs):
+        sent.append(url)
+        return httpx.Response(429, request=httpx.Request("POST", url), json={})
+
+    @asynccontextmanager
+    async def building(source, index, models, **kwargs):
+        models.calls = models.max_calls - 1
+        with context.stage("storage_flush"):
+            await models.embed(["last"])
+        yield
+
+    monkeypatch.setattr(context, "building", building)
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    config = dict(SETTINGS, embedding_backup_url="http://ollama-backup:11434/v1")
+    request = {"revision": "a" * 64, "build": "probe", "records": [marker_record(1, "FIRSTMARK")]}
+    with pytest.raises(graph.BuildFailure) as caught:
+        asyncio.run(graph.build_batch(tmp_path, request, profile=("id", config)))
+    assert sent == [LOCAL + "/embeddings"]
+    stages = caught.value.result["stages"]
+    assert stages["embedding_calls_in_storage_flush"]["count"] == 1
+    assert stages.get("embedding_backup_calls_in_storage_flush", {}).get("count", 0) == 0

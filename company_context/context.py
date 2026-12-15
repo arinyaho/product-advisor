@@ -585,7 +585,8 @@ class Models:
         return amount + prices["request"] + .000001
 
     async def request(self, kind, endpoint, payload, *, source_call=False, role=None):
-        with model_calls(role or kind):
+        # The backup has its own timer after reservation. Primary timing includes retries and waits.
+        with model_calls(kind) if role is None else nullcontext():
             fallback = self.embedding_fallback_url if kind == "embedding" and self.authorize else None
             if self.ingestion and (kind == "chat" or self.authorize and self.config.get("external_provider") == "openrouter"):
                 if kind == "embedding":
@@ -594,13 +595,13 @@ class Models:
                 else:
                     backoffs = CHAT_BACKOFF
                 for backoff in backoffs:
-                    output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback, source_call=source_call)
+                    output, delay = await self._request_once(kind, endpoint, payload, backoff, fallback, source_call=source_call, role=role)
                     if delay is None:
                         return output
                     fallback = None
                     with clock_row(kind + "_retries"):
                         await asyncio.sleep(delay)
-            output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback, source_call=source_call)
+            output, _ = await self._request_once(kind, endpoint, payload, fallback=fallback, source_call=source_call, role=role)
             return output
 
     def call_seconds(self, kind):
@@ -641,7 +642,7 @@ class Models:
         key_file = self.config.get(kind + "_key_file")
         return {"Authorization": "Bearer " + Path(key_file).read_text().strip()} if key_file else {}
 
-    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, *, retry_wait=None, source_call=False):
+    async def _request_once(self, kind, endpoint, payload, backoff=None, fallback=None, *, retry_wait=None, source_call=False, role=None):
         self.authorize_dispatch()
         reserve = self.price_reservation(kind, payload)
         base = validate_model_url(self.config[kind + "_url"])
@@ -652,7 +653,8 @@ class Models:
         failure = "Configured model request failed; inspect the private receipt"
         try:
             async with httpx.AsyncClient(timeout=MODEL_TIMEOUT_SECONDS, follow_redirects=False, trust_env=False) as client:
-                response = await client.post(base + endpoint, json=payload, headers=headers)
+                with model_calls(role) if role else nullcontext():
+                    response = await client.post(base + endpoint, json=payload, headers=headers)
                 receipt["http_status"] = response.status_code
                 if response.is_error:
                     diagnostics = {}
@@ -715,7 +717,10 @@ class Models:
                 if cost < 0 or not np.isfinite(cost):
                     raise ValueError("Invalid model billing response")
                 self.spend.cost += cost - reserve
-                receipt.update(status="invalid_response", usage=usage, charged_or_estimated_usd=cost)
+                billing = {key: value for key, value in usage.items()
+                           if key in ("cost", "prompt_tokens", "completion_tokens", "total_tokens")
+                           and (type(value) is int or type(value) is float and np.isfinite(value))}
+                receipt.update(status="invalid_response", usage=billing, charged_or_estimated_usd=cost)
                 if self.config.get("cost_ceiling", {}).get(kind) and cost > reserve:
                     raise ValueError("Provider billed above the reserved price ceiling")
                 if kind == "chat":
@@ -1297,6 +1302,19 @@ def save_responses(store, directory, requested_snapshot):
         os.replace(partial, store)
 
 
+def write_private_json(path, value):
+    temp = path.with_name('.' + path.name + '-' + uuid4().hex)
+    try:
+        with temp.open("w", encoding="utf-8") as stream:
+            os.chmod(temp, 0o600)
+            json.dump(value, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 @asynccontextmanager
 async def written_once(rag, report):
     """LightRAG 1.5.7 writes every store after each document it indexes or deletes and after each repair of the graph, and
@@ -1461,7 +1479,10 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
 
         async def report():
             progress["model_calls"] = models.calls
-            (directory / "progress.json").write_text(json.dumps(progress))
+            try:
+                write_private_json(directory / "progress.json", progress)
+            except OSError as error:
+                print(f"Could not write index progress: {error!r}", file=sys.stderr)
 
         async with written_once(rag, report) if write_once else nullcontext():
             if old:
