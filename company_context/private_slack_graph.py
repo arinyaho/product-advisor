@@ -37,8 +37,8 @@ RETRIES = 2
 UNREACHABLE = {"ConnectError", "ReadError", "WriteError", "CloseError", "RemoteProtocolError"}
 MAX_RETRY_WAIT = 30
 COOLDOWN_RELEASE_SPREAD = 5
-BATCH_SIZE = 100
-BATCH_CHUNKS = 3000
+BATCH_SIZE = 500
+BATCH_CHUNKS = 15000
 EXTRACTION_PROFILE = "business"
 RESPONSE_STORE = "extraction-responses.json"
 FAILURE_LOG = "graph-failures.log"
@@ -602,8 +602,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
 
     async def claim(corpus, rag, models, nodes):
         written = root / "index" / "progress.json"
-        # A batch whose records are all unchanged inserts no source, so context.build wrote no progress.
-        progress = private_textbooks.read(written, {"completed_sources": len(corpus.records), "total_sources": len(corpus.records)})
+        progress = {"completed_sources": len(corpus.records), "total_sources": len(corpus.records)}
 
         def report(rechecked):
             # models.calls counts a call when it starts; less the calls in flight, it rises as each call is answered.

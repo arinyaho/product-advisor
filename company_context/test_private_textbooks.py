@@ -644,6 +644,34 @@ def test_search_needs_only_the_openrouter_keys_it_sends():
     assert private.model_config(settings, private.SEARCH_ROLES)["embedding_key"] == "synthetic-embedding"
 
 
+def test_embedding_backup_can_pass_200_attempts_under_the_batch_attempt_limit():
+    models = private.TextbookModels(dict(private.OPENROUTER_DEFAULT, embedding_backup_url=LOCAL), max_calls=100_000)
+    for _ in range(201):
+        models.embedding_backup.reserve("e", "/embeddings", 0)
+    assert models.calls == 201
+
+
+@pytest.mark.parametrize("ledger", [False, True])
+def test_embedding_backup_shares_the_primary_attempt_limit(tmp_path, ledger):
+    config = dict(private.OPENROUTER_DEFAULT, embedding_backup_url=LOCAL)
+    receipts = tmp_path / "receipts.jsonl" if ledger else None
+    models = private.TextbookModels(config, max_calls=2, receipts=receipts)
+    first = models.reserve("e", "/embeddings", 0)
+    second = models.embedding_backup.reserve("e", "/embeddings", 0)
+    models.embedding_backup.record_receipt(dict(second, status="completed"))
+    models.record_receipt(dict(first, status="completed"))
+    with pytest.raises(private.context.CallRefused):
+        models.reserve("e", "/embeddings", 0)
+    with pytest.raises(private.context.CallRefused):
+        models.embedding_backup.reserve("e", "/embeddings", 0)
+    assert second["call"] == models.calls == 2
+    if ledger:
+        restored = private.TextbookModels(config, max_calls=2, receipts=receipts)
+        assert restored.calls == 2 and not restored.failed
+        with pytest.raises(private.context.CallRefused):
+            restored.embedding_backup.reserve("e", "/embeddings", 0)
+
+
 def test_embedding_backup_spends_from_the_primary_budget(tmp_path):
     config = {"chat_url": "https://openrouter.ai/api/v1", "embedding_url": LOCAL, "chat_model": "m", "embedding_model": "e",
               "dimensions": 4, "embedding_backup_url": "https://openrouter.ai/api/v1", "external_provider": "openrouter"}
@@ -968,3 +996,25 @@ def test_status_reports_which_textbooks_need_a_rebuild(tmp_path, monkeypatch):
         assert cli(tmp_path, 'upload', {'filename': 'second.pdf', 'title': 'Unbuilt',
                                         'content': base64.b64encode(synthetic_pdf('Unbuilt')).decode()}).returncode == 0
         assert books() == [(True, True), (False, False)]
+
+
+def test_backup_receipt_keeps_only_numeric_billing_fields(tmp_path, monkeypatch):
+    config = dict(private.OPENROUTER_DEFAULT, dimensions=2, embedding_backup_url=LOCAL)
+    ledger = tmp_path / "receipts.jsonl"
+    models = private.TextbookModels(config, receipts=ledger)
+    billing = {"cost": .003, "prompt_tokens": 4, "total_tokens": 4}
+
+    async def post(self, url, *, json, headers):
+        request = httpx.Request("POST", url)
+        if not url.startswith(LOCAL):
+            return httpx.Response(429, request=request, json={})
+        usage = dict(billing, metadata={"input": json["input"]}, completion_tokens=json["input"][0], extra=7)
+        return httpx.Response(200, request=request, json={"data": [{"index": 0, "embedding": [1, 2]}], "usage": usage})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    marker = "SYNTHETIC_PRIVATE_PASSAGE"
+    assert asyncio.run(models.embed([marker])).tolist() == [[1, 2]]
+    rows = list(map(json.loads, ledger.read_text().splitlines()))
+    assert not [row["call"] for row in rows if marker in str(row)]
+    assert next(row["usage"] for row in rows if row["status"] == "completed") == billing
+    assert private.TextbookModels(config, receipts=ledger).spend.cost == pytest.approx(.023)
