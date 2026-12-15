@@ -1994,8 +1994,7 @@ def test_a_batch_embeds_32_texts_per_call_and_stores_the_vector_each_text_has_al
     client.__aenter__.return_value = SimpleNamespace(post=post)
     root = tmp_path / "generation-1"
     root.mkdir(mode=0o700)
-    per_call = graph.context.EMBEDDING_TEXTS_PER_CALL
-    # Each marker makes one topic entity and two relations, so each vector store holds more than one call's texts.
+    per_call = 32
     markers = [f"{chr(65 + i // 26)}{chr(65 + i % 26)}MARK" for i in range(per_call + 8)]
     with patch.object(graph.context.httpx, "AsyncClient", return_value=client):
         asyncio.run(graph.build_batch(root, {"revision": "a" * 64, "build": "build-a", "read_claims": False,
@@ -2106,6 +2105,41 @@ def test_a_generation_stores_no_prompt_in_its_response_cache_and_drops_those_an_
     later = json.loads(response_cache(second).read_text())
     assert rows.keys() < later.keys()
     assert all("original_prompt" not in row for row in later.values())
+
+
+def test_a_batch_seeding_responses_stored_with_prompts_keeps_none_of_them(tmp_path, profile):
+    MarkerModels.prompts = []
+    generation(tmp_path, "generation-1", [marker_record(1, "FIRSTMARK")], profile)
+    (tmp_path / "extraction-responses.json").write_text(json.dumps({
+        source: {key: {**row, "original_prompt": "Vendor update FIRSTMARK"} for key, row in rows.items()}
+        for source, rows in stored_responses(tmp_path).items()}))
+    MarkerModels.prompts.clear()
+    second = generation(tmp_path, "generation-2", [marker_record(1, "FIRSTMARK")], profile)
+    assert extractions() == []
+    assert all("original_prompt" not in row for row in json.loads(response_cache(second).read_text()).values())
+    assert all("original_prompt" not in row for rows in stored_responses(tmp_path).values() for row in rows.values())
+
+
+def test_a_batch_drops_stored_prompts_even_for_deferred_sources(tmp_path, profile, monkeypatch):
+    MarkerModels.prompts = []
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
+    generation(tmp_path, "generation-1", records, profile)
+    before = stored_responses(tmp_path)
+    assert len(before) == 2 and all(before.values())
+    for rows in before.values():
+        for row in rows.values():
+            row["original_prompt"] = "old prompt"
+    (tmp_path / "extraction-responses.json").write_text(json.dumps(before))
+
+    MarkerModels.prompts.clear()
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    second = generation(tmp_path, "generation-2", records, profile)
+    cache = json.loads(response_cache(second).read_text())
+    assert cache and not extractions()
+    assert all("original_prompt" not in row for row in cache.values())
+    after = stored_responses(tmp_path)
+    assert {s: rows.keys() for s, rows in after.items()} == {s: rows.keys() for s, rows in before.items()}
+    assert [s for s, rows in after.items() if any("original_prompt" in row for row in rows.values())] == []
 
 
 cache_passes = None
