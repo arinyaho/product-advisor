@@ -157,7 +157,7 @@ The follow-up body-evidence filter has its own [regression cases](eval/three_boo
 | [Source annotation audit](docs/source-annotation-audit.md) | Explicit v1-to-v2 correction and retained failures |
 | [Architecture](docs/architecture.md) | Component responsibilities and data flow |
 | [Host operations](docs/deployment.md) | Docker host prerequisites, reverse proxy and key management |
-| [Graph storage on Postgres](docs/graph-storage-postgres.md) | Design for company graphs on Postgres: batch transactions, HNSW recall, moving production |
+| [Graph storage on Postgres](docs/graph-storage-postgres.md) | Generation databases and base clones, HNSW recall on synthetic and public vectors, production checks at migration |
 | [Earlier experiments](docs/experiments.md) | Historical single-book experiments |
 
 ## License
