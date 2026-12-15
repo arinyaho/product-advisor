@@ -2120,6 +2120,28 @@ def test_a_batch_seeding_responses_stored_with_prompts_keeps_none_of_them(tmp_pa
     assert all("original_prompt" not in row for rows in stored_responses(tmp_path).values() for row in rows.values())
 
 
+def test_a_batch_drops_stored_prompts_even_for_deferred_sources(tmp_path, profile, monkeypatch):
+    MarkerModels.prompts = []
+    records = [marker_record(1, "FIRSTMARK"), marker_record(2, "SECONDMARK")]
+    generation(tmp_path, "generation-1", records, profile)
+    before = stored_responses(tmp_path)
+    assert len(before) == 2 and all(before.values())
+    for rows in before.values():
+        for row in rows.values():
+            row["original_prompt"] = "old prompt"
+    (tmp_path / "extraction-responses.json").write_text(json.dumps(before))
+
+    MarkerModels.prompts.clear()
+    monkeypatch.setattr(graph, "BATCH_SIZE", 1)
+    second = generation(tmp_path, "generation-2", records, profile)
+    cache = json.loads(response_cache(second).read_text())
+    assert cache and not extractions()
+    assert all("original_prompt" not in row for row in cache.values())
+    after = stored_responses(tmp_path)
+    assert {s: rows.keys() for s, rows in after.items()} == {s: rows.keys() for s, rows in before.items()}
+    assert [s for s, rows in after.items() if any("original_prompt" in row for row in rows.values())] == []
+
+
 cache_passes = None
 
 
