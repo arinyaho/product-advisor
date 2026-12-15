@@ -1280,7 +1280,7 @@ def save_responses(store, directory, requested_snapshot):
 
 
 @asynccontextmanager
-async def written_once(rag):
+async def written_once(rag, report):
     """LightRAG 1.5.7 writes every store after each document it indexes or deletes and after each repair of the graph, and
     its JSON stores rewrite themselves whole, so a batch's writes grow with its documents times the size of its graph. Closing the engine embeds whatever the vector
     stores still buffer, so a failed batch drops that buffer first."""
@@ -1302,7 +1302,7 @@ async def written_once(rag):
         yield
         release()
         holding = False
-        await LightRAG._flush_storages(rag, storages)
+        await reporting(LightRAG._flush_storages(rag, storages), report)
     except BaseException:
         if holding:
             release()
@@ -1438,7 +1438,14 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
             with stage("seed_responses"):
                 seeded = await seed_responses(rag.llm_response_cache, response_stores,
                                               [row["source_id"] for row in requested_snapshot["records"]])
-        async with written_once(rag) if write_once else nullcontext():
+
+        progress = {"completed_sources": len(corpus.records) - len(pending), "total_sources": len(corpus.records)}
+
+        async def report():
+            progress["model_calls"] = models.calls
+            (directory / "progress.json").write_text(json.dumps(progress))
+
+        async with written_once(rag, report) if write_once else nullcontext():
             if old:
                 with stage("previous_generation"):
                     await verify_chunks(old, rag)
@@ -1460,27 +1467,19 @@ async def building(snapshot, directory, models, previous=None, *, parallelism=1,
                 else:
                     await rag.apipeline_enqueue_documents(identities, ids=identities, process_options="C")
 
-                async def report():
+                async def report_pipeline():
                     statuses = await rag.doc_status.get_by_ids(identities)
                     completed = sum(row is not None and row.get("status") == "processed" for row in statuses)
-                    progress = {"completed_sources": len(corpus.records) - len(identities) + completed,
-                                "total_sources": len(corpus.records), "model_calls": models.calls}
-                    (directory / "progress.json").write_text(json.dumps(progress))
+                    progress["completed_sources"] = len(corpus.records) - len(identities) + completed
+                    await report()
 
                 with stage("indexing"):
-                    await reporting(rag.apipeline_process_enqueue_documents(), report)
-                await report()
+                    await reporting(rag.apipeline_process_enqueue_documents(), report_pipeline)
+                await report_pipeline()
                 if getattr(models, "failed", False) or getattr(models, "saw_access_denial", False):
                     raise ValueError("Model processing failed; this candidate cannot be published")
                 await point_seeded(rag, seeded)
             else:
-                # completed_sources counts whole sources; model_calls also moves while one source is inserted.
-                progress = {"completed_sources": len(corpus.records) - len(pending), "total_sources": len(corpus.records)}
-
-                async def report():
-                    progress["model_calls"] = models.calls
-                    (directory / "progress.json").write_text(json.dumps(progress))
-
                 for position, source_id in enumerate(pending, len(corpus.records) - len(pending) + 1):
                     chunks = [corpus.render(corpus.chunks[key]) for key in corpus.source_chunks[source_id]]
                     with stage("indexing"):
