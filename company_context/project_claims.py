@@ -83,12 +83,14 @@ DOCUMENT_TYPES = ("docs", "upload", "notion")
 MESSAGE_TYPES = ("slack", "user_update")
 FENCE = re.compile(r"```[A-Za-z]*")
 MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has already folded ㈜ and （주） to (주).
-# A word that names the person who leads a 사업, anywhere in a quote: PM, PL or project manager in any case but not 부PM, PMO,
-# a time or code such as PM 2시 and PM2.5, or PL meaning product liability: PL, (PL) or PL(제조물책임), then 법 or 보험 ending
-# the word (PL법, PL 보험, PL법에), and the Korean lead titles. 담당 and 담당자 name a contact, not the lead.
-LIABILITY = r"\)?(?:\([^()]*\))?\s*(?:법|보험)(?:에서|에|으로|로)?(?:은|는|이|가|을|를|의|과|와|도)?(?![가-힣])"
+# Attached 법 and 보험 start liability compounds. A space can introduce a name or team (PL 법정훈, PL 보험개발팀).
+LIABILITY = (r"\)?(?:\([^()]*\))?(?:법|보험|\s+(?:법|보험)(?:에서|에|으로|로|상|부터|까지)?"
+             r"(?:은|는|이|가|을|를|의|과|와|도)?(?![가-힣]))")
+# Remove these uses before looking for a lead elsewhere in the same quote.
+NON_ROLE = re.compile(r"(?<!\d)(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s?PM"
+                      r"|제조물\s?책임\s?\(?\s?PL|PL\)?\s?\(?\s?제조물\s?책임", re.IGNORECASE)
 ROLE = re.compile(rf"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:PM|PL(?!{LIABILITY})|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
-                  r"|(?:사업|과제|연구|총괄)\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
+                  r"|(?:사업|총괄|(?<!부)(?<!부\s)(?:과제|연구))\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
 CONTACT = re.compile(r"(?:실무|계약)?\s?담당자?|문의")
 UNNAMED = ("미정", "공석", "미지정", "미배정", "없음", "추후", "예정", "TBD", "TBA", "TBC", "N/A")
 DASH = r"[-\u2010-\u2015\u2212]"
@@ -758,8 +760,11 @@ def real_name(value, quote):
 def manager(value, quote):
     """Which person the sentence gives the role to is the model's reading, which the administrator confirms."""
     name = real_name(value, quote)
-    if (not re.search(rf"(?<!\w){re.escape(name)}", keywords.SLACK_MENTION.sub(" ", quote.text)) or not ROLE.search(quote.text)
-            or ROLE.fullmatch(name) or CONTACT.fullmatch(name) or not re.search(r"[A-Za-z가-힣]", name)):
+    label = bare(bare(name).removesuffix("님"))
+    if (not re.search(rf"(?<!\w){re.escape(name)}", keywords.SLACK_MENTION.sub(" ", quote.text))
+            or not ROLE.search(NON_ROLE.sub(" ", quote.text))
+            or label in ("매니저", "책임자", "관리자")
+            or ROLE.fullmatch(label) or CONTACT.fullmatch(label) or not re.search(r"[A-Za-z가-힣]", name)):
         raise Unstated
     return name
 
