@@ -85,10 +85,11 @@ FENCE = re.compile(r"```[A-Za-z]*")
 MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has already folded ㈜ and （주） to (주).
 LIABILITY = (r"\)?(?:\([^()]*\))?(?:법|보험|\s+(?:법|보험료?)(?:에서|에|으로|로|상|부터|까지)?"
              r"(?:은|는|이|가|을|를|의|과|와|도)?(?![가-힣]))")
-NON_ROLE = re.compile(r"(?<![\d./])(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s?PM"
+NON_ROLE = re.compile(r"(?<![\d./])(?:0?[1-9]|1[0-2])(?::[0-5]\d){0,2}\s?PM(?!\s?:)"
                       r"|제조물\s?책임\s?\(?\s?PL|PL\)?\s?\(?\s?제조물\s?책임", re.IGNORECASE)
-ROLE = re.compile(rf"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:PM|PL(?!{LIABILITY})|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
-                  r"|(?<!부)(?<!부\s)(?:사업|총괄|과제|연구)\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
+DEPUTY = r"(?<!(?<![가-힣])부)(?<!(?<![가-힣])부\s)"
+ROLE = re.compile(rf"(?<![A-Za-z0-9]){DEPUTY}(?:PM|PL(?!{LIABILITY})|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
+                  rf"|{DEPUTY}(?:사업|총괄|과제|연구)\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
 CONTACT = re.compile(r"(?:실무|계약)?\s?담당자?|문의")
 UNNAMED = ("미정", "공석", "미지정", "미배정", "없음", "추후", "예정", "TBD", "TBA", "TBC", "N/A")
 DASH = r"[-\u2010-\u2015\u2212]"
@@ -741,7 +742,7 @@ def text(value, quote):
 
 
 def bare(word):
-    return re.sub(r"^\W+|\W+$", "", word).casefold()
+    return re.sub(r"^[\W_]+|[\W_]+$", "", word).casefold()
 
 
 def unnamed(name):
