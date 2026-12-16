@@ -810,6 +810,11 @@ def projects(root, request, *, profile=None, workspace_sources=False):
             and all(isinstance(name, str) and len(name) <= MAX_NAME_CHARACTERS for name in listed)):
         raise context.InvalidQuery(f"listed must be a list of at most {MAX_JOINED} Project names of at most "
                                    f"{MAX_NAME_CHARACTERS} characters")
+    own_names = request.get("own_names", [])
+    if not (isinstance(own_names, list) and len(own_names) <= MAX_JOINED
+            and all(isinstance(name, str) and len(name) <= MAX_NAME_CHARACTERS for name in own_names)):
+        raise context.InvalidQuery(f"own_names must be a list of at most {MAX_JOINED} organization names of at most "
+                                   f"{MAX_NAME_CHARACTERS} characters")
     models, exclude = requested(root, request, profile)
     collecting = gc.isenabled()
     gc.disable()  # Loading makes millions of objects and no cycle, which each collection would scan again.
@@ -823,7 +828,7 @@ def projects(root, request, *, profile=None, workspace_sources=False):
         check_principal(evidence, workspace_sources)
         approved = {source for source, row in evidence.records.items() if source_is_approved(row, workspace_sources)}
         return project_claims.projects(models.config, evidence, exclude, joined, lambda row: row["source_id"] in approved,
-                                       listed)
+                                       listed, own_names)
     finally:
         if collecting:
             gc.enable()
