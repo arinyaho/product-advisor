@@ -89,6 +89,7 @@ MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has alr
 LIABILITY = r"\)?(?:\([^()]*\))?\s*(?:법|보험)(?:에서|에|으로|로)?(?:은|는|이|가|을|를|의|과|와|도)?(?![가-힣])"
 ROLE = re.compile(rf"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:PM|PL(?!{LIABILITY})|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
                   r"|(?:사업|과제|연구|총괄)\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
+CONTACT = re.compile(r"(?:실무|계약)?\s?담당자?|문의")
 UNNAMED = ("미정", "공석", "미지정", "미배정", "없음", "추후", "예정", "TBD", "TBA", "TBC", "N/A")
 DASH = r"[-\u2010-\u2015\u2212]"
 # NFKC turns the compatibility jamo ㅇ (U+3147) into U+110B.
@@ -758,7 +759,7 @@ def manager(value, quote):
     """Which person the sentence gives the role to is the model's reading, which the administrator confirms."""
     name = real_name(value, quote)
     if (not re.search(rf"(?<!\w){re.escape(name)}", keywords.SLACK_MENTION.sub(" ", quote.text)) or not ROLE.search(quote.text)
-            or ROLE.fullmatch(name) or not re.search(r"[A-Za-z가-힣]", name)):
+            or ROLE.fullmatch(name) or CONTACT.fullmatch(name) or not re.search(r"[A-Za-z가-힣]", name)):
         raise Unstated
     return name
 
