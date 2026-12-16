@@ -3240,6 +3240,8 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
     ("PM 담당자: 홍가온", "담당자", None),
     ("PM 실무담당자 홍가온", "실무담당자", None),
     ("PM 문의: 홍가온", "문의", None),
+    ("2026.12.10 PM: 홍가온", "홍가온", "홍가온"),
+    ("12/10 PM: 홍가온", "홍가온", "홍가온"),
 ), ids=("PM before the name", "담당 before the name and a title after it", "담당자 before the name", "PM after the name",
         "프로젝트 매니저 after the name", "a handover to the new PM", "a handover written with an arrow",
         "the new PM in place of the old", "PM with 은", "PM with 인", "PM, then the name with 에게", "PM with 을",
@@ -3253,7 +3255,8 @@ def test_two_change_approvals_dated_on_another_line_than_their_kind_rank_by_date
         "미정 with a note", "미정 with a note in brackets", "현재 공석", "선임 예정", "해당 없음", "미지정", "미배정", "추후 공지",
         "N/A", "TBC", "(PL)보험", "PL(제조물책임)법", "제조물책임(PL)법", "PL법 with 에", "PL and 법 two spaces apart",
         "PL before 법무팀", "PL before 보험개발팀", "PL before a name starting with 법", "PL before 관련",
-        "a surname that spells N/A without its slash", "담당자 after PM as the value", "실무담당자 as the value", "문의 as the value"))
+        "a surname that spells N/A without its slash", "담당자 after PM as the value", "실무담당자 as the value", "문의 as the value",
+        "PM after a dotted date", "PM after a slashed date"))
 def test_a_manager_is_kept_when_the_quote_writes_the_name_and_a_role(quote, name, stated):
     assert kept("manager", name, quote) == stated
 
@@ -3288,6 +3291,10 @@ def test_a_manager_is_kept_when_the_quote_writes_the_name_and_a_role(quote, name
     ("PL보험금 문의 홍가온", "홍가온"),
     ("제조물 책임 (PL) 홍가온", "홍가온"),
     ("PL (제조물 책임) 홍가온", "홍가온"),
+    ("부사업책임자: 홍가온", "홍가온"),
+    ("부 사업책임자: 홍가온", "홍가온"),
+    ("PL 보험료 문의 홍가온", "홍가온"),
+    ("PM: 미정님", "미정님"),
 ))
 def test_a_manager_requires_a_person_and_a_lead_role(quote, name):
     assert kept("manager", name, quote) is None

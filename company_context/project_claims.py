@@ -83,14 +83,12 @@ DOCUMENT_TYPES = ("docs", "upload", "notion")
 MESSAGE_TYPES = ("slack", "user_update")
 FENCE = re.compile(r"```[A-Za-z]*")
 MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has already folded ㈜ and （주） to (주).
-# Attached 법 and 보험 start liability compounds. A space can introduce a name or team (PL 법정훈, PL 보험개발팀).
-LIABILITY = (r"\)?(?:\([^()]*\))?(?:법|보험|\s+(?:법|보험)(?:에서|에|으로|로|상|부터|까지)?"
+LIABILITY = (r"\)?(?:\([^()]*\))?(?:법|보험|\s+(?:법|보험료?)(?:에서|에|으로|로|상|부터|까지)?"
              r"(?:은|는|이|가|을|를|의|과|와|도)?(?![가-힣]))")
-# Remove these uses before looking for a lead elsewhere in the same quote.
-NON_ROLE = re.compile(r"(?<!\d)(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s?PM"
+NON_ROLE = re.compile(r"(?<![\d./])(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s?PM"
                       r"|제조물\s?책임\s?\(?\s?PL|PL\)?\s?\(?\s?제조물\s?책임", re.IGNORECASE)
 ROLE = re.compile(rf"(?<![A-Za-z0-9])(?<!부)(?<!부\s)(?:PM|PL(?!{LIABILITY})|project\s?manager)(?![A-Za-z])(?!\s?[0-9])"
-                  r"|(?:사업|총괄|(?<!부)(?<!부\s)(?:과제|연구))\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
+                  r"|(?<!부)(?<!부\s)(?:사업|총괄|과제|연구)\s?책임자|(?:프로젝트|사업|과제)\s?(?:매니저|관리자)", re.IGNORECASE)
 CONTACT = re.compile(r"(?:실무|계약)?\s?담당자?|문의")
 UNNAMED = ("미정", "공석", "미지정", "미배정", "없음", "추후", "예정", "TBD", "TBA", "TBC", "N/A")
 DASH = r"[-\u2010-\u2015\u2212]"
@@ -651,7 +649,7 @@ def checked(row, source, window, corpus, names) -> Claim | None:
     texts = ({number: normal(rendered(corpus, corpus.chunks[chunk_id]["text"])) for number, chunk_id in window.items()}
              if attribute in AMOUNTS else {})
     held, quote, unit_quote = normal(rendered(corpus, corpus.chunks[window[chunk]]["text"])), normal(quote), normal(unit_quote or "") or None
-    minimum = 7 if attribute == "manager" else MIN_QUOTE  # PM: 홍가온
+    minimum = 7 if attribute == "manager" else MIN_QUOTE
     if (len(quote) < minimum or quote not in held
             or unit_quote is not None and all(unit_quote not in text for text in texts.values())
             or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}")):
@@ -747,7 +745,7 @@ def bare(word):
 
 
 def unnamed(name):
-    return placeholder(name) or not {bare(word) for word in re.split(r"[\s()\[\]{}<>]+", name)}.isdisjoint(map(bare, UNNAMED))
+    return placeholder(name) or not {bare(word).removesuffix("님") for word in re.split(r"[\s()\[\]{}<>]+", name)}.isdisjoint(map(bare, UNNAMED))
 
 
 def real_name(value, quote):
