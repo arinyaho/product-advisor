@@ -3692,6 +3692,12 @@ def test_past_work_heading_spares_the_following_prose():
     assert kept_in([source], "client", "가온진흥원", current) == "가온진흥원"
 
 
+def test_a_sentence_naming_past_work_is_no_heading():
+    current = "| 가온 실증 과제 | 가온진흥원 |"
+    source = f"이전 수행 실적은 없습니다.\n| 사업명 | 발주처 |\n{current}"
+    assert kept_in([source], "client", "가온진흥원", current) == "가온진흥원"
+
+
 def test_month_end_without_a_due_word_is_no_deadline():
     assert deadline("slack", "중간보고서는 2026년 1~6월말 실적을 담아 주세요.", "2026-06-30", "2026-07-10T09:00:00+09:00") is None
 

@@ -83,9 +83,9 @@ FUNDING_KINDS = {
     "call": re.compile(r"공고|공모|제안\s*요청|\b(?:call for proposals|rfp)\b"
                        rf"|{CALL_TARGET}.{{0,5}}모집|모집.{{0,5}}{CALL_TARGET}", re.I),
 }
-# Only explicit labels can be checked locally. A heading in another chunk is for the model to read.
 HISTORY = re.compile(r"수행\s*실적|납품\s*실적|주요\s*경력")
 LIST_ITEM = re.compile(r"[-•·*]|\d+[.)]")
+SENTENCE_END = re.compile(r"[다요][.!?]?$")
 EXCLUDED = re.compile(rf"(?:{HISTORY.pattern})(?=\s*[|:：]|\s+표)|작성\s*예시|(?:매뉴얼|서식)\s*예(?:시|제)"
                       r"|논문\s*사사|특허\s*지원\s*과제\s*표기")
 DUE = re.compile(r"기한|마감|까지|제출|납품|납부|지급|결제|종료|제한일|\b(?:due|deadline|by)\b", re.I)
@@ -433,10 +433,6 @@ def save(store, read, failed, requested):
 
 
 async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build) -> tuple[Claims, dict, dict | None]:
-    """Checks again the stored replies of every source whose claims are stale, and reads the
-    sources whose replies are not current. `build` is the caller's id for the build, the same in each of its batches, so a
-    source that failed in itself is not asked again in that build and counts one failed read. Returns the claims, the reply's
-    counts, and, when `claims_error` is set, what the failure log records of it."""
     reading = read_stage(models.config)
     current = stage_for_read(reading)
     named = await project_names(corpus, rag, nodes)
@@ -476,8 +472,6 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
 
     # Each entry checked again is journaled and counted as a finished read is, so a stopped batch keeps it and a caller sees
     # the stage move while it sends no call.
-    # A recheck or a change of names keeps the failure of a pending read until the source is read,
-    # since the journal and the last save end the failures of every source whose entry they take.
     read, kept = {}, {}
     for source, entry in entries.items():
         marked = changed(source) != ("names_changed_at" in entry)
@@ -601,7 +595,6 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     save(store, read, kept | failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
     entries |= read
     failing = failures | failed
-    # The store tracks the latest check. Published claims also depend on the read that supplied the reply.
     checked_now = {source: {field: value for field, value in entries[source].items() if field not in ("replies", "names_changed_at")}
                    | {"stage": stage_for_read(entries[source].get("read")),
                       "claims": [claim for claim in entries[source]["claims"] if claim["project"] in named[source]]}
@@ -666,13 +659,12 @@ def parse(reply):
 
 
 def past_row(chunk, quote):
-    """A history heading covers its own row and the table or list up to the next paragraph."""
     if not HISTORY.search(chunk):
         return False
     history = False
     for line in chunk.splitlines():
         stripped = line.strip()
-        heading = HISTORY.search(line)
+        heading = HISTORY.search(line) and not SENTENCE_END.search(stripped)
         if heading:
             history = True
         if "|" in line or "\t" in line or LIST_ITEM.match(stripped):
@@ -1262,7 +1254,6 @@ def filing(claim: Claim) -> Filed:
         own = own_key(value["name"]) if value["name"] else None
     else:
         own = own_key(value["org"]) if attribute in ("researcher", "manager") and value["org"] else None
-    # Two documents saying "we" can name different suppliers.
     compared = value | {"source": context.digest(claim.source_id)} if attribute == "performer" and value["author"] else value
     return Filed(*claim, value_key(compared), own, name_key(value) if attribute in ("formal_name", "alias") else None)
 
