@@ -317,6 +317,9 @@ def test_a_changed_claim_stage_reruns_only_the_stage(tmp_path, profile, monkeypa
     assert sent["extraction"] == [] and len(sent["claims"]) == reads
     assert rerun["profile_id"] == built["profile_id"] and rerun["claim_stage"] == stage() != built["claim_stage"]
     assert listed(second, models, profile)["stage_current"] is False
+    if reads:
+        third, _ = build(tmp_path, "accepted", [DOCUMENT, THREAD], models, profile, previous=second,
+                         accept_canary=rerun["claims_canary"]["reading"])
     assert listed(third, models, profile)["stage_current"] is True
 
 
@@ -333,18 +336,23 @@ def test_sources_over_the_chunk_budget_wait_for_the_next_batch_apart_from_the_re
 
 
 def test_a_changed_stage_keeps_a_sources_old_claims_until_it_is_read_again(tmp_path, profile, monkeypatch):
-    models, sent = chat(JOINED)
-    first, _ = build(tmp_path, "generation-1", [THREAD, DOCUMENT], models, profile)
+    thread = THREAD | {"text": HOSTED}
+    models, sent = chat(stating(*JOINED_CLAIMS, HOSTED_FUNDED))
+    first, _ = build(tmp_path, "generation-1", [thread, DOCUMENT], models, profile)
     before = listed(first, models, profile)["projects"]
     monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
     monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)
-    second, built = build(tmp_path, "generation-2", [THREAD, DOCUMENT], models, profile, previous=first)
+    _, sample = build(tmp_path, "sample", [thread, DOCUMENT], models, profile, previous=first)
+    models, _ = chat(unreachable)
+    second, built = build(tmp_path, "generation-2", [thread, DOCUMENT], models, profile, previous=first,
+                          accept_canary=sample["claims_canary"]["reading"])
     assert listed(second, models, profile) == {"claim_stage": stage(), "stage_current": False, "pending_sources": 1,
                                               "unreadable_sources": 0, "failed_sources": [],
                                               "evidence_attributes": list(claims.EVIDENCE), "projects": before, "ocr_only": []}
     assert (len(sent["claims"]), built["claims_remaining"]) == (3, 1)
-    third, built = build(tmp_path, "generation-3", [THREAD, DOCUMENT], models, profile, previous=second)
-    assert (len(sent["claims"]), built["claims_remaining"]) == (4, 0)
+    models, resumed = chat(stating(*JOINED_CLAIMS, HOSTED_FUNDED))
+    third, built = build(tmp_path, "generation-3", [thread, DOCUMENT], models, profile, previous=second)
+    assert (len(resumed["claims"]), built["claims_remaining"]) == (1, 0)
     assert listed(third, models, profile) == {"claim_stage": stage(), "stage_current": True, "pending_sources": 0,
                                              "unreadable_sources": 0, "failed_sources": [],
                                              "evidence_attributes": list(claims.EVIDENCE), "projects": before, "ocr_only": []}
@@ -421,7 +429,7 @@ def test_a_build_batch_that_does_not_read_claims_writes_no_claims_and_only_drops
     held = json.loads(store.read_text())
     second, _ = build(tmp_path, "generation-2", [THREAD], models, profile, previous=first, read_claims=False)
     assert not (second / graph.CLAIMS).exists() and len(sent["claims"]) == 2
-    assert json.loads(store.read_text()) == {"entries": {THREAD["source_id"]: held["entries"][THREAD["source_id"]]}, "failures": {}}
+    assert json.loads(store.read_text()) == held | {"entries": {THREAD["source_id"]: held["entries"][THREAD["source_id"]]}}
     assert PERIOD not in store.read_text()
     third, _ = build(tmp_path, "generation-3", [DOCUMENT, THREAD], models, profile, previous=second)
     assert len(sent["claims"]) == 3
@@ -601,7 +609,7 @@ def test_a_claim_stage_the_endpoint_stopped_answers_the_status_role_and_key_of_t
                                                  if key != "chat_key"})
     reply = json.loads(run("build-batch", "generation-1", {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]}))
     assert reply["claims_error"] == "local_model_http_error"
-    assert {key: reply[key] for key in reply if key.startswith("claims_") and key.endswith(("_status", "_role", "_source"))} == refusal
+    assert {key: reply[key] for key in reply if key in ("claims_http_status", "claims_model_role", "claims_key_source")} == refusal
 
 
 def test_the_profile_names_the_claim_stage_a_build_batch_runs_and_projects_compares(tmp_path, monkeypatch, capsys):
@@ -951,8 +959,8 @@ def test_an_endpoint_that_rejects_every_call_names_no_source_when_another_call_f
 
     async def claim(prompt, system):
         asked.append(next(row["title"] for row in (other, DOCUMENT, THREAD) if row["text"] in prompt))
-        if other["text"] in prompt:
-            await until(lambda: DOCUMENT["title"] in asked and THREAD["title"] in asked)
+        if THREAD["text"] in prompt:
+            await until(lambda: DOCUMENT["title"] in asked and other["title"] in asked)
             return unavailable()
         return rejected()
 
@@ -963,7 +971,7 @@ def test_an_endpoint_that_rejects_every_call_names_no_source_when_another_call_f
         built = json.loads(run("build-batch", f"generation-{number}", batch | previous))
         previous = after(tmp_path, number)
         outcomes.append((built["claims_error"], json.loads(run("projects", f"generation-{number}", {}))["failed_sources"]))
-    assert sorted(asked) == sorted([DOCUMENT["title"], THREAD["title"]] + [other["title"]] * (graph.RETRIES + 1))
+    assert sorted(asked) == sorted([DOCUMENT["title"], other["title"]] + [THREAD["title"]] * (graph.RETRIES + 1))
     assert outcomes == [("local_model_http_error", [])] * 3
 
 
@@ -1192,10 +1200,11 @@ def test_a_batch_of_unchanged_records_writes_progress_with_the_generations_sourc
     batch = {"revision": "a" * 64, "build": "build-1", "records": [DOCUMENT, THREAD]}
     run("build-batch", "generation-1", batch)
     monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
-    run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")})
-    progress = {"completed_sources": 2, "total_sources": 2, "rechecked_sources": 2}
-    assert seen == [(0, progress | {"model_calls": 0}), (0, progress | {"model_calls": 1})]
-    assert json.loads((index / "progress.json").read_text()) == progress | {"model_calls": 2}
+    reply = json.loads(run("build-batch", "generation-2", batch | after(tmp_path, 1)))
+    progress = {"completed_sources": 2, "total_sources": 2, "rechecked_sources": 0}
+    assert seen == [(0, None), (0, progress | {"model_calls": 1})]
+    assert json.loads((index / "progress.json").read_text()) == progress | {"model_calls": 2} | {
+        key: value for key, value in reply.items() if key.startswith("claims_")}
 
 
 class Stopped(BaseException):
@@ -1932,6 +1941,7 @@ def test_a_source_waiting_for_a_new_prompt_keeps_the_claims_of_the_names_it_stil
     models, _ = typing("Organization", stating(GRID_ORDERED, RIVER_ORDERED))
     first, _ = build(tmp_path, "generation-1", [document], models, profile)
     monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + " ")
+    claims.save(tmp_path / graph.CLAIM_STORE, {}, {}, {document["source_id"]}, accepted=claims.read_stage(models.config))
     models, _ = typing("Project", unreachable)
     second, _ = build(tmp_path, "generation-2", [water, document], models, profile, previous=first)
     reply = listed(second, models, profile)
@@ -1957,6 +1967,7 @@ def test_a_source_whose_names_change_back_keeps_its_failure_for_them(tmp_path, p
     models, _ = typing("Organization", stating(GRID_ORDERED, RIVER_ORDERED))
     first, _ = build(tmp_path, "generation-1", [document], models, profile)
     monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + " ")
+    claims.save(tmp_path / graph.CLAIM_STORE, {}, {}, {document["source_id"]}, accepted=claims.read_stage(models.config))
     models, _ = typing("Project", unreachable)
     second, _ = build(tmp_path, "generation-2", [water, document], models, profile, previous=first)
     store = tmp_path / graph.CLAIM_STORE
@@ -2985,7 +2996,11 @@ def test_a_reread_that_writes_another_spelling_of_a_value_keeps_its_key(tmp_path
     run = served(tmp_path, monkeypatch, capsys, claim)
     batch, read = {"revision": "a" * 64, "build": "build-1", "records": [plan]}, []
     for number in (1, 2):
-        run("build-batch", f"generation-{number}", batch | ({"previous": str(tmp_path / "generations" / "generation-1")} if number == 2 else {}))
+        if number == 2:
+            batch.update(after(tmp_path, 1))
+            sample = json.loads(run("build-batch", "sample", batch))
+            batch["accept_canary"] = sample["claims_canary"]["reading"]
+        run("build-batch", f"generation-{number}", batch)
         read.append(json.loads(run("projects", f"generation-{number}", {}))["projects"][0])
         monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
         spellings.pop(0)
@@ -3771,6 +3786,7 @@ def test_older_read_drops_a_string_manager_while_waiting_for_a_reread(tmp_path, 
     entry["claims"].append(entry["claims"][0] | {"attribute": "manager", "value": "홍가온", "quote": quote})
     claims.rewrite(store, held)
     monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    claims.save(tmp_path / graph.CLAIM_STORE, {}, {}, {document["source_id"]}, accepted=claims.read_stage(models.config))
     models, _ = chat(unreachable)
     second, built = build(tmp_path, "generation-2", [document], models, profile, previous=first)
     reply = listed(second, models, profile)
@@ -3864,3 +3880,131 @@ def test_history_heading_and_data_share_a_row():
 def test_performer_uses_the_whole_quote(quote, name):
     value = {"author": name is None, "name": name}
     assert kept("performer", value, quote) == value
+
+
+def claim_queue(tmp_path, records, models):
+    corpus = SimpleNamespace(records=records, people={}, document_ids={key: key for key in records},
+                             source_chunks={key: [key] for key in records},
+                             chunks={key: {"text": key + "\n" + row["text"]} for key, row in records.items()})
+    entities = AsyncMock(return_value=[{"entity_names": [name for name in (SHORT, FORMAL) if name in row["text"]]}
+                                      for row in records.values()])
+    rag = SimpleNamespace(full_entities=SimpleNamespace(get_by_ids=entities))
+    nodes = [{"id": name, "entity_type": claims.PROJECT} for name in (SHORT, FORMAL)]
+    return asyncio.run(claims.extract(corpus, rag, models(), nodes, tmp_path / graph.CLAIM_STORE,
+                                      set(records), 1, lambda *args: None, "build"))[1]
+
+
+def test_claim_priority_uses_type_binding_title_and_listed_names(tmp_path, monkeypatch):
+    records = {"message": THREAD, "page": workspace_document("notion") | {"text": NAMED},
+               "plain": DOCUMENT | {"text": FORMAL}, "many": DOCUMENT,
+               "upload": DOCUMENT | {"source_type": "upload", "title": "견적", "text": FORMAL},
+               "plan": DOCUMENT | {"title": "협약 사업계획서"}}
+    models, sent = chat(stating())
+    monkeypatch.setattr(claims, "BATCH_CHUNKS", 5)
+    claim_queue(tmp_path, records, models)
+    assert [prompt.splitlines()[1] for prompt in sent["claims"]] == ["plan", "upload", "many", "plain", "page"]
+
+
+def test_canary_compares_only_top_200_by_previous_reading_and_leaves_other_entries_intact(tmp_path, monkeypatch):
+    records = {"message": THREAD, **{str(i): DOCUMENT for i in range(200)}}
+    models, _ = chat(JOINED)
+    claim_queue(tmp_path, records, models)
+    store = tmp_path / graph.CLAIM_STORE
+    held = claims.load(store)
+    old = claims.read_stage(models.config)
+    other = "b" * 64
+    held["entries"]["0"]["read"] = other
+    claims.rewrite(store, held)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    models, sent = chat(stating((FORMAL, "total_period", WHOLE, PERIOD)))
+    reply = claim_queue(tmp_path, records, models)
+    assert len(sent["claims"]) == 200
+    assert claims.load(store)["entries"]["message"] == held["entries"]["message"]
+    assert (reply["claims_status"], reply["claims_error"], reply["claims_remaining"]) == ("canary", None, 1)
+    report = reply["claims_canary"]
+    assert (report["reading"], report["sampled_sources"]) == (claims.read_stage(models.config), 200)
+    assert set(report["previous"]) == {old, other}
+    for digest, sources in [(other, ["0"]), (old, [str(i) for i in range(1, 200)])]:
+        rows = report["previous"][digest]
+        assert set(rows) == {*claims.EVIDENCE, "total_period", "manager"}
+        assert rows["participant_org"] == {"before": len(sources), "after": 0, "lost_sources": sources}
+        assert rows["total_period"] == {"before": len(sources), "after": len(sources), "lost_sources": []}
+        assert rows["manager"] == {"before": 0, "after": 0, "lost_sources": []}
+
+
+def test_first_build_has_no_claim_canary(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(claims, "CANARY_SOURCES", 1)
+    models, sent = chat(JOINED)
+    root, reply = build(tmp_path, "first", [THREAD, DOCUMENT], models, profile)
+    assert (reply["claims_status"], reply["claims_canary"], reply["claims_remaining"]) == (None, None, 0)
+    assert len(sent["claims"]) == 2 and (root / "ready.json").exists()
+
+
+def test_canary_waits_even_when_sample_empties_queue_and_reports_progress(tmp_path, profile, monkeypatch):
+    models, sent = chat(JOINED)
+    first, _ = build(tmp_path, "first", [DOCUMENT], models, profile)
+    before = (first / graph.CLAIMS).read_bytes()
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    for name in ("sample", "retry"):
+        root, reply = build(tmp_path, name, [DOCUMENT], models, profile, previous=first)
+        assert not (root / "ready.json").exists()
+        assert (first / graph.CLAIMS).read_bytes() == before
+        progress = json.loads((root / "index/progress.json").read_text())
+        assert reply["claims_status"] == progress["claims_status"] == "canary"
+        assert progress["claims_canary"] == reply["claims_canary"]
+        assert reply["claims_remaining"] == 0 and len(sent["claims"]) == 2
+
+
+@pytest.mark.parametrize("action", ["wait", "wrong", "accept"])
+def test_canary_resume_requires_its_reading_and_acceptance_survives_batches(tmp_path, profile, monkeypatch, action):
+    records = [THREAD, DOCUMENT, other_document(NAMED + " 추가")]
+    models, sent = chat(JOINED)
+    first, _ = build(tmp_path, "first", records, models, profile)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    monkeypatch.setattr(claims, "BATCH_CHUNKS", 1)
+    _, sample = build(tmp_path, "sample", records, models, profile, previous=first)
+    sent["claims"].clear()
+    if action == "wrong":
+        with pytest.raises(ValueError, match="accept_canary"):
+            build(tmp_path, "wrong", records, models, profile, previous=first, accept_canary="0" * 64)
+        assert not sent["claims"]
+    elif action == "wait":
+        _, again = build(tmp_path, "wait", records, models, profile, previous=first, build="another")
+        assert not sent["claims"]
+        assert sample["claims_canary"] == again["claims_canary"]
+    else:
+        second, reply = build(tmp_path, "accepted", records, models, profile, previous=first,
+                              accept_canary=claims.read_stage(models.config))
+        assert (reply["claims_status"], reply["claims_remaining"]) == (None, 1)
+        _, rest = build(tmp_path, "rest", records, models, profile, previous=second)
+        assert (rest["claims_canary"], rest["claims_remaining"], len(sent["claims"])) == (None, 0, 2)
+
+
+def test_canary_endpoint_failure_keeps_previous_graph_and_retries_the_sample(tmp_path, profile, monkeypatch):
+    models, _ = chat(JOINED)
+    first, _ = build(tmp_path, "first", [DOCUMENT, THREAD], models, profile)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    failing, _ = chat(unreachable)
+    root, reply = build(tmp_path, "failed", [DOCUMENT, THREAD], failing, profile, previous=first)
+    assert reply["claims_error"] == "local_extraction_failed"
+    assert not (root / "ready.json").exists()
+    _, retry = build(tmp_path, "retry", [DOCUMENT, THREAD], models, profile, previous=first)
+    assert retry["claims_canary"]["sampled_sources"] == 2
+
+
+def test_build_serve_resumes_from_published_generation_after_canary(tmp_path, profile, monkeypatch):
+    models, sent = chat(JOINED)
+    first, _ = build(tmp_path, "first", [DOCUMENT, THREAD], models, profile)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    monkeypatch.setattr(claims, "CANARY_SOURCES", 1)
+    monkeypatch.setattr(graph, "ConfiguredModels", models)
+    monkeypatch.setattr(graph, "configured_profile", lambda _: profile)
+    batch = {"revision": "a" * 64, "build": "build-2", "records": [DOCUMENT, THREAD], "previous": str(first)}
+    requests = [batch | {"root": str(tmp_path / "sample")},
+                batch | {"root": str(tmp_path / "accepted"), "accept_canary": claims.read_stage(models.config)}]
+    replies = StringIO()
+    asyncio.run(graph.serve_builds(tmp_path, tmp_path, 1, True, StringIO("\n".join(map(json.dumps, requests))), replies))
+    ready, sample, accepted = map(json.loads, replies.getvalue().splitlines())
+    assert ready == {"ready": True} and sample["claims_status"] == "canary"
+    assert accepted["claims_remaining"] == 0 and len(sent["claims"]) == 4
+    assert (tmp_path / "accepted/ready.json").exists()

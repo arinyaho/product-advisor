@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import calendar
+from collections import Counter
 from contextlib import contextmanager, suppress
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -21,6 +22,7 @@ from lightrag.utils import TruncatedResponse
 from company_context import context, keywords, ontology
 
 BATCH_CHUNKS = 15000
+CANARY_SOURCES = 200
 WINDOW_CHARACTERS = 24_000
 MAX_NAMES = 50
 MIN_QUOTE = 8
@@ -217,6 +219,8 @@ class Failure(TypedDict):
 
 
 class Store(TypedDict):
+    canary: dict | None
+    accepted: str | None
     entries: dict[str, Entry]
     failures: dict[str, Failure]
 
@@ -376,16 +380,17 @@ def locked(store):
 
 
 def merged(held, read, failed) -> Store:
-    return {"entries": held["entries"] | read,
+    return {**held, "entries": held["entries"] | read,
             "failures": {source: failure for source, failure in held["failures"].items() if source not in read} | failed}
 
 
 def load(store) -> Store:
     try:
         held = json.loads(store.read_text())
-        held = {"entries": dict(held["entries"]), "failures": dict(held["failures"])}
+        held = {"entries": dict(held["entries"]), "failures": dict(held["failures"]),
+                "canary": held.get("canary"), "accepted": held.get("accepted")}
     except (OSError, ValueError, TypeError, KeyError):
-        held = {"entries": {}, "failures": {}}
+        held = {"entries": {}, "failures": {}, "canary": None, "accepted": None}
     try:
         lines = journal(store).read_bytes().splitlines()
     except OSError:
@@ -425,14 +430,48 @@ def rewrite(store, held):
     journal(store).unlink(missing_ok=True)
 
 
-def save(store, read, failed, requested):
+def save(store, read, failed, requested, *, canary=None, accepted=None):
     with locked(store):
         held = merged(load(store), read, failed)
-        rewrite(store, {part: {source: value for source, value in held[part].items() if source in requested}
-                        for part in ("entries", "failures")})
+        if canary:
+            held["canary"] = canary
+        else:
+            if accepted:
+                held.update(canary=None, accepted=accepted)
+            for part in ("entries", "failures"):
+                held[part] = {source: value for source, value in held[part].items() if source in requested}
+        rewrite(store, held)
 
 
-async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build) -> tuple[Claims, dict, dict | None]:
+def priority(row, names):
+    tier = {"docs": 0, "upload": 0, "notion": 1}.get(row.get("source_type"), 2)
+    binding = any(word in row.get("title", "") for word in ("협약", "계획서", "제안서", "변경", "계약", "견적", "과업지시서"))
+    return tier, not binding, -len(names)
+
+
+def canary_report(reading, sources, entries, read):
+    previous = {}
+    for source in sources:
+        entry = entries[source]
+        if entry["read"] not in previous:
+            previous[entry["read"]] = {attribute: {"before": 0, "after": 0, "lost_sources": []}
+                                       for attribute in (*EVIDENCE, "total_period", "manager")}
+        before = Counter(claim["attribute"] for claim in entry["claims"])
+        after = Counter(claim["attribute"] for claim in read[source]["claims"])
+        for attribute, counts in previous[entry["read"]].items():
+            counts["before"] += before[attribute]
+            counts["after"] += after[attribute]
+            if before[attribute] and not after[attribute]:
+                counts["lost_sources"].append(source)
+    return {"reading": reading, "sampled_sources": len(sources), "previous": previous}
+
+
+class InvalidCanary(ValueError):
+    pass
+
+
+async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build,
+                  accept_canary=None) -> tuple[Claims, dict, dict | None]:
     reading = read_stage(models.config)
     current = stage_for_read(reading)
     named = await project_names(corpus, rag, nodes)
@@ -456,7 +495,22 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     def waiting(source, failing):
         return (entries.get(source, {}).get("read") != reading or changed(source)) and failing.get(source, {}).get("build") != build
 
+    pending = held["canary"]
+    if pending and pending["reading"] != reading:
+        pending = None
+    accepted = held["accepted"] == reading
+    if accept_canary is not None and (accept_canary != reading or not (pending or accepted)):
+        raise InvalidCanary("accept_canary must name the pending reading")
+
+    queue = [source for source in named if waiting(source, failures)]
     dropped = rechecked = 0
+
+    def paused(canary, remaining, error=None, refused=None, logged=None):
+        outcome = {"claims_status": "canary" if canary else "canary_failed", "claims_canary": canary, "claims_remaining": remaining,
+                   "claims_error": error, "claims_dropped": dropped, **(refused or {})}
+        try_write(report, rechecked, outcome)
+        failure = {"claims_error": error, **logged} if error else None
+        return {"stage": current, "sources": {}, "failures": {}}, outcome, failure
 
     def check(entry, source):
         nonlocal dropped
@@ -470,10 +524,30 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         except OSError as error:  # Failing the batch would discard its entity extraction; the stage's last save stores its reads.
             print(f"The claim stage goes on without a write: {error}", file=sys.stderr)
 
-    # Each entry checked again is journaled and counted as a finished read is, so a stopped batch keeps it and a caller sees
-    # the stage move while it sends no call.
+    if pending and not accept_canary:
+        return paused(pending, len(queue))
+
+    older = []
+    if not accept_canary and not accepted:
+        older = [source for source in queue if source in entries and entries[source]["read"] != reading]
+
+    def order(source):
+        return (failures.get(source, {}).get("failed_at", ""), priority(corpus.records[source], named[source]),
+                not changed(source), entries.get(source, {}).get("names_changed_at", ""))
+
+    chosen, chunks = [], 0
+    ordered = sorted(older or queue, key=order)
+    if older:
+        ordered = ordered[:CANARY_SOURCES]
+    for source in ordered:
+        chunks += len(corpus.source_chunks[source])
+        if chosen and chunks > BATCH_CHUNKS:
+            break
+        chosen.append(source)
+
     read, kept = {}, {}
-    for source, entry in entries.items():
+    to_check = {} if older else entries
+    for source, entry in to_check.items():
         marked = changed(source) != ("names_changed_at" in entry)
         if marked:
             entries[source] = entry = {field: value for field, value in entry.items() if field != "names_changed_at"} | (
@@ -491,16 +565,6 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             read[source] = entry
             try_write(record, store, {source: entry}, {source: kept[source]} if source in kept else {})
 
-    chosen, chunks = [], 0
-    # Untried sources first, those whose names changed earliest leading, then the longest-failed, so one that keeps failing
-    # neither starves the others nor jumps the queue.
-    for source in sorted((source for source in named if waiting(source, failures)),
-                         key=lambda source: (failures.get(source, {}).get("failed_at", ""), not changed(source),
-                                             entries.get(source, {}).get("names_changed_at", ""))):
-        chunks += len(corpus.source_chunks[source])
-        if chosen and chunks > BATCH_CHUNKS:
-            break
-        chosen.append(source)
     limit = asyncio.Semaphore(parallelism)
     replied = False
 
@@ -566,7 +630,8 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         read[source] = check({"read": reading, **basis[source], "replies": [
             {"window": window, "reply": reply} for window, texts in zip(asks[source], answered) for reply in texts]}, source)
         kept.pop(source, None)
-        try_write(record, store, {source: read[source]}, {})
+        if not older:
+            try_write(record, store, {source: read[source]}, {})
 
     async def answer(source, number):
         replies[source][number] = await ask(source, asks[source][number])
@@ -592,7 +657,15 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         detail = models.failure_detail or {}
         error, logged = models.failure_code or "local_extraction_failed", (logged or {}) | detail
         refused = {"claims_" + field: value for field, value in context.refusal(detail).items()}
-    save(store, read, kept | failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
+    if older:
+        if error:
+            return paused(None, len(queue), error, refused, logged)
+        canary = canary_report(reading, [source for source in chosen if source in read], entries, read)
+        canary["failed_sources"] = list(failed)
+        # Commit the comparison and its new entries together so a retry cannot sample another batch.
+        save(store, read, failed, requested, canary=canary)
+        return paused(canary, len(queue) - len(read) - len(failed))
+    save(store, read, kept | failed, requested, accepted=accept_canary)
     entries |= read
     failing = failures | failed
     checked_now = {source: {field: value for field, value in entries[source].items() if field not in ("replies", "names_changed_at")}
@@ -603,7 +676,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             "failures": {source: failing[source] for source in named if source in failing and (source not in read or source in kept or source in failed)}}, {
         "claims_dropped": dropped,
         "claims_remaining": sum(waiting(source, failing) for source in named),
-        "claims_error": error, **refused}, {"claims_error": error, **logged} if error else None
+        "claims_error": error, "claims_status": None, "claims_canary": None, **refused}, {"claims_error": error, **logged} if error else None
 
 
 def request(corpus, chunk_ids, names, window):
