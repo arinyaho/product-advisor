@@ -402,7 +402,7 @@ def load(store) -> Store:
         try:
             change = json.loads(line)
             runs.add(change["run"])
-            if change["run"] not in folded:  # A journal a crash left after the rewrite that folded it.
+            if change["run"] not in folded:
                 held = merged(held, dict(change["entries"]), dict(change["failures"]))
         except (ValueError, TypeError, KeyError, AttributeError):
             continue  # A line that a crash or a full disk cut off.
@@ -411,8 +411,6 @@ def load(store) -> Store:
 
 
 def record(store, read, failed, run):
-    """Appends one source's entry or failed read to the journal, so storing it costs its own size, not the store's. `run`
-    names the stage, so the store that folds the journal skips its lines if a crash leaves the journal behind."""
     line = json.dumps({"entries": read, "failures": failed, "run": run}, ensure_ascii=False).encode() + b"\n"
     with locked(store), os.fdopen(os.open(journal(store), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600), "ab") as stream:
         os.fchmod(stream.fileno(), 0o600)  # A file a crash left keeps its own mode through O_CREAT.
@@ -625,7 +623,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         read[source] = check({"read": reading, **basis[source], "replies": [
             {"window": window, "reply": reply} for window, texts in zip(asks[source], answered) for reply in texts]}, source)
         kept.pop(source, None)
-        if not older:  # A sample's reads are saved only with its report, so a stopped sample is sampled again in full.
+        if not older:
             try_write(record, store, {source: read[source]}, {}, run)
 
     async def answer(source, number):
