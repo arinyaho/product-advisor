@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import calendar
+from collections import Counter
 from contextlib import contextmanager, suppress
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -15,12 +16,14 @@ import re
 import sys
 from typing import Callable, Literal, NamedTuple, TypedDict
 import unicodedata
+from uuid import uuid4
 
 from lightrag.utils import TruncatedResponse
 
 from company_context import context, keywords, ontology
 
 BATCH_CHUNKS = 15000
+CANARY_SOURCES = 200
 WINDOW_CHARACTERS = 24_000
 MAX_NAMES = 50
 MIN_QUOTE = 8
@@ -164,8 +167,8 @@ Write an amount as a whole number of 원, converting 천원, 만원, 백만원 o
 - org_budget: one organization's budget, one per organization row of a budget table, as {"name": name, "amount": amount}, the name from the row's organization cell, never its category cell (구분, 항목, 비목).
 - annual_budget: one year's budget, one per year (연차), as {"year": N, "start": date or null, "end": date or null, "amount": amount}, only when the quote states the year as N차년도 or N년차, or a calendar year with its 연차 as 2027(2차), 2026년도(1차) or 1차(2026), and no other year.
 - deadline: a date by which something for the project must still be done as of the source (submission, report, delivery, payment or end), as {"date": date, "what": the obligation as written}. 제출기한: 2027-03-31 gives "제출기한". Never report an event that happened, a survey reply (설문 회신일), ceremony (시상식) or quotation date (견적일).
-- performer: each organization explicitly performing or supplying this project (수행기관, 공급사, 협력사), separate from a funding application's participant list. For 가온소프트가 솔루션을 공급한다 give {"name": "가온소프트", "author": false}. When the author performs or supplies it in the first person (당사, 우리, 저희, as in 당사가 PoC를 수행한다), give {"name": null, "author": true}. Never guess the author's name. Quote the role or action and its subject.
-- participant_org: an organization taking part, as {"name": name, "role": "주관", "공동", "위탁", "수요처", "협력" for a 협력기관, or "참여" for one the text calls only a 참여기관}. A table row's value is the value of its column: a category cell (구분, 항목, 비목) is never an organization. 수요처 is an organization the text says will use or buy the project's result; a supplier or vendor the company buys from (공급사, 견적 업체) is never 수요처.
+- participant_org: always report each organization with a stated participant role, even if it performs or supplies the work. Give {"name": name, "role": role} with 주관, 공동, 위탁, 수요처, 협력 (협력기관) or 참여 (참여기관). Read each value by its column. A category cell (구분, 항목, 비목) is never an organization. 수요처 uses or buys the result. A supplier or vendor the company buys from (공급사, 견적 업체) is never 수요처.
+- performer: add a row only for explicit performance or supply (수행기관, 공급사, 협력사). It never replaces participant_org. Quote the role or action and its subject. For 가온소프트가 솔루션을 공급한다 give {"name": "가온소프트", "author": false}. For first-person work (당사, 우리, 저희, as in 당사가 PoC를 수행한다) give {"name": null, "author": true}. Never guess the author's name.
 - researcher: one row of a researcher table (참여연구원), as {"name": name, "org": the organization (소속기관) or null, "role": "책임" for a 연구책임자, 공동연구책임자 or 위탁연구책임자 and "참여" for any other researcher, "rate": the participation rate in percent (30 for 0.30 where no % is written) or null, "start": date or null, "end": date or null}.
 - manager: the project lead as {"name": name without title, "org": their organization as written in the same quote or null}. Include leads from other organizations. (PM) 가온진흥원 사업기획팀 홍가온 연구원 gives {"name": "홍가온", "org": "가온진흥원"}. Require an explicit lead role (PM, PL, 사업책임자), never a contact or task owner alone. After a handover report the new PM.
 - document: what this source is, as {"kind": "proposal", "agreement_plan" (협약서 or 협약 사업계획서), "change_approval" (변경 승인) or "other", "date": the document's date or null}, quoting the sentence that names the kind (제안서, 신청서, 협약, 사업계획서, 변경 승인, 변경 협약), with the date when it states one; when the date stands on another line, as on a cover page, add a second document claim with the same kind that quotes the date's line.
@@ -217,6 +220,9 @@ class Failure(TypedDict):
 
 
 class Store(TypedDict):
+    canary: dict | None
+    accepted: str | None
+    folded: list[str]
     entries: dict[str, Entry]
     failures: dict[str, Failure]
 
@@ -376,32 +382,38 @@ def locked(store):
 
 
 def merged(held, read, failed) -> Store:
-    return {"entries": held["entries"] | read,
+    return {**held, "entries": held["entries"] | read,
             "failures": {source: failure for source, failure in held["failures"].items() if source not in read} | failed}
 
 
 def load(store) -> Store:
     try:
         held = json.loads(store.read_text())
-        held = {"entries": dict(held["entries"]), "failures": dict(held["failures"])}
-    except (OSError, ValueError, TypeError, KeyError):
-        held = {"entries": {}, "failures": {}}
+        held = {"entries": dict(held["entries"]), "failures": dict(held["failures"]),
+                "canary": held.get("canary"), "accepted": held.get("accepted"), "folded": list(held.get("folded", []))}
+    except (FileNotFoundError, ValueError, TypeError, KeyError):
+        held = {"entries": {}, "failures": {}, "canary": None, "accepted": None, "folded": []}
     try:
         lines = journal(store).read_bytes().splitlines()
-    except OSError:
+    except FileNotFoundError:
         lines = []
+    folded, runs = set(held["folded"]), set()
     for line in lines:
         try:
             change = json.loads(line)
-            held = merged(held, dict(change["entries"]), dict(change["failures"]))
-        except (ValueError, TypeError, KeyError):
+            run = change.get("run")
+            if isinstance(run, str):
+                runs.add(run)
+            if run not in folded:
+                held = merged(held, dict(change["entries"]), dict(change["failures"]))
+        except (ValueError, TypeError, KeyError, AttributeError):
             continue  # A line that a crash or a full disk cut off.
+    held["folded"] = sorted(runs)
     return held
 
 
-def record(store, read, failed):
-    """Appends one source's entry or failed read to the journal, so storing it costs its own size, not the store's."""
-    line = json.dumps({"entries": read, "failures": failed}, ensure_ascii=False).encode() + b"\n"
+def record(store, read, failed, run):
+    line = json.dumps({"entries": read, "failures": failed, "run": run}, ensure_ascii=False).encode() + b"\n"
     with locked(store), os.fdopen(os.open(journal(store), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600), "ab") as stream:
         os.fchmod(stream.fileno(), 0o600)  # A file a crash left keeps its own mode through O_CREAT.
         end = os.fstat(stream.fileno()).st_size
@@ -420,20 +432,53 @@ def rewrite(store, held):
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(partial, store)
-    # A crash between the rename and the unlink applies the journal again over a store that holds it, which brings back
-    # a source the request dropped until the next save drops it.
     journal(store).unlink(missing_ok=True)
 
 
-def save(store, read, failed, requested):
+def save(store, read, failed, requested, *, canary=None, accepted=None):
     with locked(store):
         held = merged(load(store), read, failed)
-        rewrite(store, {part: {source: value for source, value in held[part].items() if source in requested}
-                        for part in ("entries", "failures")})
+        if canary:
+            held["canary"] = canary
+        elif accepted:
+            held["accepted"] = accepted
+            if held["canary"] and held["canary"]["reading"] == accepted:
+                held["canary"] = None
+        for part in ("entries", "failures"):
+            held[part] = {source: value for source, value in held[part].items() if source in requested}
+        rewrite(store, held)
 
 
-async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build) -> tuple[Claims, dict, dict | None]:
-    reading = read_stage(models.config)
+def priority(row, names):
+    tier = {"docs": 0, "upload": 0, "notion": 1}.get(row.get("source_type"), 2)
+    binding = any(word in row.get("title", "") for word in ("협약", "계획서", "제안서", "변경", "계약", "견적", "과업지시서"))
+    return tier, not binding, -len(names)
+
+
+def canary_report(reading, sources, entries, read):
+    previous = {}
+    for source in sources:
+        entry = entries[source]
+        if entry["read"] not in previous:
+            previous[entry["read"]] = {attribute: {"before": 0, "after": 0, "lost_sources": []}
+                                       for attribute in (*EVIDENCE, "total_period", "manager")}
+        before = Counter(claim["attribute"] for claim in entry["claims"])
+        after = Counter(claim["attribute"] for claim in read[source]["claims"])
+        for attribute, counts in previous[entry["read"]].items():
+            counts["before"] += before[attribute]
+            counts["after"] += after[attribute]
+            if before[attribute] and not after[attribute]:
+                counts["lost_sources"].append(source)
+    return {"reading": reading, "sampled_sources": len(sources), "previous": previous}
+
+
+class InvalidCanary(ValueError):
+    pass
+
+
+async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build,
+                  accept_canary=None) -> tuple[Claims, dict, dict | None]:
+    reading, run = read_stage(models.config), uuid4().hex
     current = stage_for_read(reading)
     named = await project_names(corpus, rag, nodes)
     basis = {source: {"documents": [corpus.document_ids[source]], "names": names} for source, names in named.items()}
@@ -455,6 +500,14 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
 
     def waiting(source, failing):
         return (entries.get(source, {}).get("read") != reading or changed(source)) and failing.get(source, {}).get("build") != build
+
+    pending = held["canary"]
+    if pending and pending["reading"] != reading:
+        pending = None
+    if accept_canary is not None:
+        if accept_canary != reading or not (pending or held["accepted"] == reading):
+            raise InvalidCanary("accept_canary must name the pending or accepted reading")
+        pending = None
 
     dropped = rechecked = 0
 
@@ -484,23 +537,33 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             if source in failures:
                 kept[source] = failures[source]
             read[source] = check(entry, source)
-            try_write(record, store, {source: read[source]}, {source: kept[source]} if source in kept else {})
+            try_write(record, store, {source: read[source]}, {source: kept[source]} if source in kept else {}, run)
             rechecked += 1
             try_write(report, rechecked)
         elif marked:
             read[source] = entry
-            try_write(record, store, {source: entry}, {source: kept[source]} if source in kept else {})
+            try_write(record, store, {source: entry}, {source: kept[source]} if source in kept else {}, run)
 
+    baseline = entries | read
+
+    def order(source):
+        return (failures.get(source, {}).get("failed_at", ""), priority(corpus.records[source], named[source]),
+                not changed(source), entries.get(source, {}).get("names_changed_at", ""))
+
+    queue = [] if pending else [source for source in named if waiting(source, failures)]
+    older = []
+    if not accept_canary and held["accepted"] != reading:
+        older = [source for source in queue if source in entries and entries[source]["read"] != reading]
     chosen, chunks = [], 0
-    # Untried sources first, those whose names changed earliest leading, then the longest-failed, so one that keeps failing
-    # neither starves the others nor jumps the queue.
-    for source in sorted((source for source in named if waiting(source, failures)),
-                         key=lambda source: (failures.get(source, {}).get("failed_at", ""), not changed(source),
-                                             entries.get(source, {}).get("names_changed_at", ""))):
+    ordered = sorted(older or queue, key=order)
+    if older:
+        ordered = ordered[:CANARY_SOURCES]
+    for source in ordered:
         chunks += len(corpus.source_chunks[source])
         if chosen and chunks > BATCH_CHUNKS:
             break
         chosen.append(source)
+
     limit = asyncio.Semaphore(parallelism)
     replied = False
 
@@ -566,7 +629,8 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         read[source] = check({"read": reading, **basis[source], "replies": [
             {"window": window, "reply": reply} for window, texts in zip(asks[source], answered) for reply in texts]}, source)
         kept.pop(source, None)
-        try_write(record, store, {source: read[source]}, {})
+        if not older:
+            try_write(record, store, {source: read[source]}, {}, run)
 
     async def answer(source, number):
         replies[source][number] = await ask(source, asks[source][number])
@@ -592,18 +656,26 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         detail = models.failure_detail or {}
         error, logged = models.failure_code or "local_extraction_failed", (logged or {}) | detail
         refused = {"claims_" + field: value for field, value in context.refusal(detail).items()}
-    save(store, read, kept | failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
+    if older:
+        sampled = [source for source in chosen if read.get(source, {}).get("read") == reading]
+        if sampled:
+            pending = canary_report(reading, sampled, baseline, read)
+            pending["failed_sources"] = list(failed)
+    save(store, read, kept | failed, requested, canary=pending, accepted=accept_canary)
     entries |= read
     failing = failures | failed
     checked_now = {source: {field: value for field, value in entries[source].items() if field not in ("replies", "names_changed_at")}
                    | {"stage": stage_for_read(entries[source].get("read")),
                       "claims": [claim for claim in entries[source]["claims"] if claim["project"] in named[source]]}
                    for source in named if source in entries}
-    return {"stage": current, "sources": checked_now,
-            "failures": {source: failing[source] for source in named if source in failing and (source not in read or source in kept or source in failed)}}, {
-        "claims_dropped": dropped,
-        "claims_remaining": sum(waiting(source, failing) for source in named),
-        "claims_error": error, **refused}, {"claims_error": error, **logged} if error else None
+    outcome = {"claims_dropped": dropped, "claims_remaining": sum(waiting(source, failing) for source in named),
+               "claims_error": error, "claims_status": "canary" if pending else None, "claims_canary": pending, **refused}
+    if pending:
+        try_write(report, rechecked, outcome)
+    checked_failures = {source: failing[source] for source in named
+                        if source in failing and (source not in read or source in kept or source in failed)}
+    failure_log = {"claims_error": error, **logged} if error else None
+    return {"stage": current, "sources": checked_now, "failures": checked_failures}, outcome, failure_log
 
 
 def request(corpus, chunk_ids, names, window):
@@ -684,12 +756,22 @@ def checked(row, source, window, corpus, names) -> Claim | None:
     if (type(chunk) is not int or chunk not in window or project is None or check is None or not isinstance(quote, str)
             or not isinstance(unit_quote, str | None)):
         return None
+    quote, unit_quote = normal(quote), normal(unit_quote or "") or None
+    minimum = {"manager": 7, "kind": 4}.get(attribute, MIN_QUOTE)
+    if len(quote) < minimum or EXCLUDED.search(quote):
+        return None
+    content = rendered(corpus, corpus.chunks[window[chunk]]["text"])
+    if quote not in normal(content):
+        others = [number for number in window if number != chunk
+                  and quote in normal(rendered(corpus, corpus.chunks[window[number]]["text"]))]
+        if len(others) != 1:
+            return None
+        chunk = others[0]
+        content = rendered(corpus, corpus.chunks[window[chunk]]["text"])
+    held = normal(content)
     texts = ({number: normal(rendered(corpus, corpus.chunks[chunk_id]["text"])) for number, chunk_id in window.items()}
              if attribute in AMOUNTS else {})
-    content = rendered(corpus, corpus.chunks[window[chunk]]["text"])
-    held, quote, unit_quote = normal(content), normal(quote), normal(unit_quote or "") or None
-    minimum = {"manager": 7, "kind": 4}.get(attribute, MIN_QUOTE)
-    if (len(quote) < minimum or quote not in held or EXCLUDED.search(quote) or past_row(content, quote)
+    if (past_row(content, quote)
             or unit_quote is not None and all(unit_quote not in text for text in texts.values())
             or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}")):
         return None

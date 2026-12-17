@@ -555,6 +555,9 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
     read_claims = request.get("read_claims", True)
     if type(read_claims) is not bool:
         raise ValueError("read_claims must be true or false")
+    accept_canary = request.get("accept_canary")
+    if "accept_canary" in request and (not read_claims or not isinstance(accept_canary, str)):
+        raise ValueError("accept_canary requires a reading digest and read_claims")
     build_id = request.get("build")
     if not isinstance(build_id, str) or not 0 < len(build_id) <= 128 or not build_id.isprintable():
         raise ValueError("Invalid build")
@@ -604,13 +607,13 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
         written = root / "index" / "progress.json"
         progress = {"completed_sources": len(corpus.records), "total_sources": len(corpus.records)}
 
-        def report(rechecked):
+        def report(rechecked, outcome=None):
             # models.calls counts a call when it starts; less the calls in flight, it rises as each call is answered.
             private_textbooks.write(written, progress | {"model_calls": models.calls - len(models.active_calls),
-                                                         "rechecked_sources": rechecked})
+                                                         "rechecked_sources": rechecked} | (outcome or {}))
 
         claimed, counts, failure = await project_claims.extract(corpus, rag, models, nodes, store, requested, parallelism,
-                                                                report, build_id)
+                                                                report, build_id, accept_canary)
         private_textbooks.write(root / CLAIMS, claimed)
         if failure:
             record_failure(root, "build-batch", json.dumps(failure))
@@ -619,7 +622,8 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
     async def skip(*_):
         if store.exists() or project_claims.journal(store).exists():
             project_claims.save(store, {}, {}, requested)
-        return {"claim_stage": None, "claims_dropped": 0, "claims_remaining": None, "claims_error": None}
+        return {"claim_stage": None, "claims_dropped": 0, "claims_remaining": None, "claims_error": None,
+                "claims_status": None, "claims_canary": None}
 
     try:
         with context.timing() as clock:
@@ -688,7 +692,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         temporary.replace(root / "ready.json")
         published = True
         return counts
-    except (ModelSettingsFailure, BuildProcessRestart):
+    except (ModelSettingsFailure, BuildProcessRestart, project_claims.InvalidCanary):
         raise
     except Exception as error:
         detail = getattr(models, "failure_detail", None)
