@@ -423,7 +423,8 @@ def test_a_build_batch_that_does_not_read_claims_writes_no_claims_and_only_drops
     held = json.loads(store.read_text())
     second, _ = build(tmp_path, "generation-2", [THREAD], models, profile, previous=first, read_claims=False)
     assert not (second / graph.CLAIMS).exists() and len(sent["claims"]) == 2
-    assert json.loads(store.read_text()) == held | {"entries": {THREAD["source_id"]: held["entries"][THREAD["source_id"]]}}
+    assert json.loads(store.read_text()) == held | {"entries": {THREAD["source_id"]: held["entries"][THREAD["source_id"]]},
+                                                    "folded": []}
     assert PERIOD not in store.read_text()
     third, _ = build(tmp_path, "generation-3", [DOCUMENT, THREAD], models, profile, previous=second)
     assert len(sent["claims"]) == 3
@@ -3945,6 +3946,22 @@ def test_a_sample_stopped_before_its_report_is_saved_is_sampled_again_in_full(tm
     models, sent = chat(JOINED)
     reply = claim_queue(tmp_path, records, models)
     assert (reply["claims_status"], reply["claims_canary"]["sampled_sources"], len(sent["claims"])) == ("canary", 2, 2)
+
+
+def test_a_journal_a_crash_left_after_the_sample_was_saved_does_not_bring_back_older_reads(tmp_path, monkeypatch):
+    records = {"first": DOCUMENT, "second": DOCUMENT}
+    models, _ = chat(JOINED)
+    claim_queue(tmp_path, records, models)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    store, unlink = tmp_path / graph.CLAIM_STORE, Path.unlink
+    monkeypatch.setattr(Path, "unlink", lambda path, missing_ok=False: None if path.name.endswith(".journal")
+                        else unlink(path, missing_ok=missing_ok))
+    models, _ = chat(JOINED)
+    reply = claim_queue(tmp_path, records, models)
+    assert claims.journal(store).exists()
+    held = claims.load(store)
+    assert held["canary"] == reply["claims_canary"]
+    assert {entry["read"] for entry in held["entries"].values()} == {reply["claims_canary"]["reading"]}
 
 
 def test_first_build_has_no_claim_canary(tmp_path, profile, monkeypatch):

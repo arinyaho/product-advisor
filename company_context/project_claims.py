@@ -16,6 +16,7 @@ import re
 import sys
 from typing import Callable, Literal, NamedTuple, TypedDict
 import unicodedata
+from uuid import uuid4
 
 from lightrag.utils import TruncatedResponse
 
@@ -221,6 +222,7 @@ class Failure(TypedDict):
 class Store(TypedDict):
     canary: dict | None
     accepted: str | None
+    folded: list[str]
     entries: dict[str, Entry]
     failures: dict[str, Failure]
 
@@ -388,25 +390,30 @@ def load(store) -> Store:
     try:
         held = json.loads(store.read_text())
         held = {"entries": dict(held["entries"]), "failures": dict(held["failures"]),
-                "canary": held.get("canary"), "accepted": held.get("accepted")}
+                "canary": held.get("canary"), "accepted": held.get("accepted"), "folded": list(held.get("folded", []))}
     except (OSError, ValueError, TypeError, KeyError):
-        held = {"entries": {}, "failures": {}, "canary": None, "accepted": None}
+        held = {"entries": {}, "failures": {}, "canary": None, "accepted": None, "folded": []}
     try:
         lines = journal(store).read_bytes().splitlines()
     except OSError:
         lines = []
+    folded, runs = set(held["folded"]), set()
     for line in lines:
         try:
             change = json.loads(line)
-            held = merged(held, dict(change["entries"]), dict(change["failures"]))
-        except (ValueError, TypeError, KeyError):
+            runs.add(change["run"])
+            if change["run"] not in folded:  # A journal a crash left after the rewrite that folded it.
+                held = merged(held, dict(change["entries"]), dict(change["failures"]))
+        except (ValueError, TypeError, KeyError, AttributeError):
             continue  # A line that a crash or a full disk cut off.
+    held["folded"] = sorted(runs)
     return held
 
 
-def record(store, read, failed):
-    """Appends one source's entry or failed read to the journal, so storing it costs its own size, not the store's."""
-    line = json.dumps({"entries": read, "failures": failed}, ensure_ascii=False).encode() + b"\n"
+def record(store, read, failed, run):
+    """Appends one source's entry or failed read to the journal, so storing it costs its own size, not the store's. `run`
+    names the stage, so the store that folds the journal skips its lines if a crash leaves the journal behind."""
+    line = json.dumps({"entries": read, "failures": failed, "run": run}, ensure_ascii=False).encode() + b"\n"
     with locked(store), os.fdopen(os.open(journal(store), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600), "ab") as stream:
         os.fchmod(stream.fileno(), 0o600)  # A file a crash left keeps its own mode through O_CREAT.
         end = os.fstat(stream.fileno()).st_size
@@ -425,8 +432,6 @@ def rewrite(store, held):
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(partial, store)
-    # A crash between the rename and the unlink applies the journal again over a store that holds it, which brings back
-    # a source the request dropped until the next save drops it.
     journal(store).unlink(missing_ok=True)
 
 
@@ -471,7 +476,7 @@ class InvalidCanary(ValueError):
 
 async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build,
                   accept_canary=None) -> tuple[Claims, dict, dict | None]:
-    reading = read_stage(models.config)
+    reading, run = read_stage(models.config), uuid4().hex
     current = stage_for_read(reading)
     named = await project_names(corpus, rag, nodes)
     basis = {source: {"documents": [corpus.document_ids[source]], "names": names} for source, names in named.items()}
@@ -530,12 +535,12 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             if source in failures:
                 kept[source] = failures[source]
             read[source] = check(entry, source)
-            try_write(record, store, {source: read[source]}, {source: kept[source]} if source in kept else {})
+            try_write(record, store, {source: read[source]}, {source: kept[source]} if source in kept else {}, run)
             rechecked += 1
             try_write(report, rechecked)
         elif marked:
             read[source] = entry
-            try_write(record, store, {source: entry}, {source: kept[source]} if source in kept else {})
+            try_write(record, store, {source: entry}, {source: kept[source]} if source in kept else {}, run)
 
     def order(source):
         return (failures.get(source, {}).get("failed_at", ""), priority(corpus.records[source], named[source]),
@@ -621,7 +626,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             {"window": window, "reply": reply} for window, texts in zip(asks[source], answered) for reply in texts]}, source)
         kept.pop(source, None)
         if not older:  # A sample's reads are saved only with its report, so a stopped sample is sampled again in full.
-            try_write(record, store, {source: read[source]}, {})
+            try_write(record, store, {source: read[source]}, {}, run)
 
     async def answer(source, number):
         replies[source][number] = await ask(source, asks[source][number])
