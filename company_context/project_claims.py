@@ -77,20 +77,21 @@ SCALES = {"": 1, "십": 10, "백": 100, "천": 1_000, "만": 10_000, "억": 100_
 AMOUNTS = ("total_budget", "org_budget", "annual_budget")
 SECTORS, KINDS = ("public", "private"), ("rnd", "service", "sale")
 CALL_TARGET = r"(?:과제|사업|기관|수요\s*기업|참여\s*기업)"
-HIRING = re.compile(r"연구원|인력|채용|인턴")
+HIRING = re.compile(r"(?:연구원|인력|직원|채용|인턴).{0,3}모집")
 FUNDING_KINDS = {
     "programme": re.compile(r"지원\s*사업|예타\s*사업|예비\s*타당성\s*(?:조사\s*)?사업|지원\s*프로그램|기금\s*사업|\bprogram(?:me)?\b", re.I),
-    "call": re.compile(rf"공고|공모|제안\s*요청|{CALL_TARGET}.{{0,5}}모집|모집.{{0,5}}{CALL_TARGET}"),
+    "call": re.compile(r"공고|공모|제안\s*요청|\b(?:call for proposals|rfp)\b"
+                       rf"|{CALL_TARGET}.{{0,5}}모집|모집.{{0,5}}{CALL_TARGET}", re.I),
 }
 # Only explicit labels can be checked locally. A heading in another chunk is for the model to read.
 HISTORY = re.compile(r"수행\s*실적|납품\s*실적|주요\s*경력")
 EXCLUDED = re.compile(rf"(?:{HISTORY.pattern})(?=\s*[|:：]|\s+표)|작성\s*예시|(?:매뉴얼|서식)\s*예(?:시|제)"
                       r"|논문\s*사사|특허\s*지원\s*과제\s*표기")
 DUE = re.compile(r"기한|마감|까지|제출|납품|납부|지급|결제|종료|제한일|\b(?:due|deadline|by)\b", re.I)
-CLAUSE_BREAK = re.compile(r",|[!?。]|(?<!\d)\.|\.(?!\s*(?:\d|까지))|(?<=[가-힣])[고며](?=\s)|\band\b", re.I)
-COMPLETED = re.compile(r"완료일|회신일|시상식|행사|(?:제출|납품|납부|지급|결제|종료|회신)\s*(?:했|하였|됐|되었|함\b)")
+CLAUSE_BREAK = re.compile(r",|[!?。]|(?<!\d)\.|\.(?!\s*(?:\d|(?:\([^()]*\)\s*)?까지))|(?<=[가-힣])[고며](?=\s)|\band\b", re.I)
+COMPLETED = re.compile(r"완료일|회신일|시상식|행사|(?:제출|납품|납부|지급|결제|종료|회신)\s*(?:했|하였|됐|되었|함\b|완료\b)")
 PERFORMS = re.compile(r"수행|공급|납품|협력사|협력\s*업체|\b(?:supplier|contractor|performs?|supplies)\b", re.I)
-RECEIVES = re.compile(r"(?:공급|납품|제공)\s*받|의뢰|위탁\s*(?:하|한|합|했)")
+RECEIVES = re.compile(r"(?:공급|납품|제공)\s*받|(?:의뢰|위탁)\s*(?:하|한|합|했)")
 AUTHOR = re.compile(r"(?<!\w)(?:당사|우리|저희)(?:가|는|의|에서|도|측)?(?!\w)")
 LEAD_ROLES = ("주관", "총괄")
 ORGANIZATION_ROLES, RESEARCHER_ROLES = (*LEAD_ROLES, "공동", "위탁", "수요처", "협력", "참여"), ("책임", "참여")
@@ -450,7 +451,8 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         return source in basis and entry.get("documents") == basis[source]["documents"] and entry.get("names") != basis[source]["names"]
 
     held = load(store)
-    entries = {source: entry for source, entry in held["entries"].items() if made_now(entry, source) or renamed(entry, source)}
+    entries = {source: entry for source, entry in held["entries"].items()
+               if "replies" in entry and (made_now(entry, source) or renamed(entry, source))}
     failures = {source: failure for source, failure in held["failures"].items()
                 if made_now(failure, source) and failure.get("read") == reading}
 
@@ -671,12 +673,13 @@ def past_row(chunk, quote):
         return False
     history = False
     for line in chunk.splitlines():
-        if HISTORY.search(line):
+        heading = HISTORY.search(line)
+        if heading:
             history = True
-        elif "|" in line or "\t" in line:
+        if "|" in line or "\t" in line:
             if history and quote in normal(line):
                 return True
-        elif line.strip():
+        elif not heading and line.strip():
             history = False
     return False
 
@@ -1006,24 +1009,31 @@ def project_kind(value, quote):
 
 
 def deadline(value, quote):
-    result = fields(value, quote, date=lambda value, quote: day(value, quote, due=True), what=text)
-    stated = date.fromisoformat(result["date"])
-    target = (stated.year, stated.month, stated.day)
-    clause = next((part for part in CLAUSE_BREAK.split(quote.text) if target in dates(part)), quote.text)
-    if not DUE.search(clause) or COMPLETED.search(clause):
+    if not isinstance(value, dict):
         raise Unstated
-    return result
+    what = text(value.get("what"), quote)
+    for clause in CLAUSE_BREAK.split(quote.text):
+        if what in clause and DUE.search(clause) and not COMPLETED.search(clause):
+            with suppress(Unstated):
+                return {"date": day(value.get("date"), quote._replace(text=clause), due=True), "what": what}
+    raise Unstated
 
 
 def performer(value, quote):
-    if not isinstance(value, dict) or not PERFORMS.search(quote.text) or RECEIVES.search(quote.text):
+    if not isinstance(value, dict):
         raise Unstated
-    if value.get("author") is True and value.get("name") is None and AUTHOR.search(quote.text):
-        return {"name": None, "author": True}
-    if value.get("author") is False:
+    if value.get("author") is True and value.get("name") is None:
+        name = None
+    elif value.get("author") is False:
         name = real_name(value.get("name"), quote)
-        if not AUTHOR.fullmatch(name):
-            return {"name": name, "author": False}
+        if AUTHOR.fullmatch(name):
+            raise Unstated
+    else:
+        raise Unstated
+    for clause in CLAUSE_BREAK.split(quote.text):
+        subject = AUTHOR.search(clause) if name is None else name in clause
+        if subject and PERFORMS.search(clause) and not RECEIVES.search(clause):
+            return {"name": name, "author": name is None}
     raise Unstated
 
 

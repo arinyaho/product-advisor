@@ -2512,7 +2512,7 @@ def test_a_deadline_without_a_year_takes_the_date_of_the_message_that_writes_it(
     ("중간보고서는 1.10.1.1 을 따른다", "2010-01-01", False),
     ("중간보고서는 10.1.1.2 를 따른다", "2010-01-01", False),
     ("중간보고서 27.6.30 조사 결과 제출", "2027-06-30", True),
-    ("중간보고서 27.6.30 장비 납품 완료", "2027-06-30", True),
+    ("중간보고서 27.6.30 장비 납품 기한", "2027-06-30", True),
     ("중간보고서는 10.1.1절, 3.2항을 따른다", "2010-01-01", False),
 ), ids=("two digits of the year", "four digits of the year", "no year", "a section number before 절",
         "the last segments of a section number", "the first segments of a section number",
@@ -2847,7 +2847,7 @@ def test_a_decimal_amount_is_no_year_and_month_before_1900(quote, value, stated)
     ("slack", "중간보고서는 6월말고지 예정입니다.", "2027-06-30", None),
     ("slack", "중간보고서는 6월 말경에 제출해 주세요.", "2027-06-30", "2027-06-30"),
     ("slack", "중간보고서는 6월말일 기준으로 제출해 주세요.", "2027-06-30", "2027-06-30"),
-    ("slack", "중간보고서는 6월 말, 늦어도 7월 초에 제출해 주세요.", "2027-06-30", "2027-06-30"),
+    ("slack", "중간보고서 제출기한은 6월 말, 늦어도 7월 초입니다.", "2027-06-30", "2027-06-30"),
     ("slack", "중간보고서는 2026년 6월 1일~6월말까지 제출해 주세요.", "2026-06-30", "2026-06-30"),
     ("slack", "중간보고서 제출 기간은 2026년 1~6월말까지입니다.", "2026-06-30", "2026-06-30"),
     ("slack", "중간보고서 제출 기간은 2026년 1~6월말까지입니다.", "2027-06-30", None),
@@ -3729,6 +3729,11 @@ def test_history_table_ends_at_the_next_paragraph(heading):
 
 
 @pytest.mark.parametrize(("quote", "what", "due"), [
+    ("설문 제출 완료: 2027-03-31", "설문", False),
+    ("장비 납품 완료: 2027-03-31", "장비", False),
+    ("제출기한은 2027-03-31, 설문 회신일도 2027-03-31", "설문", False),
+    ("제출기한은 2027-03-31, 설문 회신일도 2027-03-31", "제출기한", True),
+    ("설문 회신일은 2027-03-31, 제출기한도 2027-03-31", "제출기한", True),
     ("설문 제출 완료일: 2027-03-31", "설문", False),
     ("시상식 종료일: 2027-03-31", "시상식", False),
     ("행사 종료일: 2027-03-31", "행사", False),
@@ -3755,12 +3760,56 @@ def test_receiving_work_does_not_make_a_performer(subject, action):
 
 
 @pytest.mark.parametrize(("quote", "expected"), [
+    ("가온 실증 사업 직원 모집", None),
+    ("가온연구원 실증 과제 공모", "call"),
+    ("Call for Proposals 2027", "call"),
+    ("가온 실증 2027 rfp", "call"),
     ("가온 실증 사업 참여연구원 모집", None),
     ("가온 실증 사업 인력 모집 공고", None),
-    ("가온 실증 과제 인턴 채용 공고", None),
+    ("가온 실증 과제 인턴 채용 공고", "call"),
     ("가온 실증 대상 모집 안내", None),
     ("2027년 가온 실증 과제 모집 공고", "call"),
     ("2027년 가온 실증 참여기업 추가 모집", "call"),
 ])
 def test_call_recruitment(quote, expected):
     assert kept("kind", "call", quote) == expected
+
+
+def test_month_end_cannot_borrow_submission_from_the_next_clause():
+    quote = "중간보고서는 6월 말, 늦어도 7월 초에 제출해 주세요."
+    assert deadline("slack", quote, "2027-06-30", "2026-07-10T09:00:00+09:00") is None
+
+
+def test_entry_without_replies_is_unpublished_and_read_again(tmp_path, profile):
+    models, _ = chat(stating(FUNDED))
+    first, _ = build(tmp_path, "generation-1", [DOCUMENT], models, profile)
+    store = tmp_path / graph.CLAIM_STORE
+    held = claims.load(store)
+    entry = held["entries"][DOCUMENT["source_id"]]
+    assert entry["claims"]
+    del entry["replies"]
+    entry["stage"] = "old"
+    claims.rewrite(store, held)
+
+    models, sent = chat(unreachable)
+    second, built = build(tmp_path, "generation-2", [DOCUMENT], models, profile, previous=first)
+    assert sent["claims"] and built["claims_remaining"] == 1
+    assert listed(second, models, profile)["projects"] == []
+
+
+def test_history_heading_and_data_share_a_row():
+    quote = "가온 실증 과제 | 나래소프트"
+    assert kept_in([f"| 수행 실적 | {quote} |"], "client", "나래소프트", quote) is None
+
+
+@pytest.mark.parametrize(("quote", "name", "performs"), [
+    ("당사는 고객의 의뢰로 PoC를 수행한다", None, True),
+    ("당사는 고객의 의뢰를 받아 PoC를 수행한다", None, True),
+    ("가온소프트가 공급하고 당사가 공급받는다", "가온소프트", True),
+    ("가온소프트가 공급하고 당사가 공급받는다", None, False),
+    ("당사는 가온소프트로부터 솔루션을 공급받는다", None, False),
+    ("가온소프트가 공급하고 당사는 검토한다", None, False),
+])
+def test_performer_clause(quote, name, performs):
+    value = {"author": name is None, "name": name}
+    assert kept("performer", value, quote) == (value if performs else None)
