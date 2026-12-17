@@ -2657,12 +2657,16 @@ def test_a_chunk_whose_own_reply_passes_the_output_limit_leaves_its_source_unrea
     assert (project["client"]["url"], project["researchers"], project["participant_orgs"]) == (ordered["url"], [], [])
 
 
-def kept_in(texts, attribute, value, quote, unit_quote=None, chunk=1):
+def claim_in(texts, attribute, value, quote, unit_quote=None, chunk=1):
     corpus = SimpleNamespace(people={}, chunks={f"chunk-{number}": {"text": text} for number, text in enumerate(texts, 1)},
                              records={"source": {"source_type": "docs", "occurred_at": None, "updated_at": None}})
     row = {"chunk": chunk, "project": FORMAL, "attribute": attribute, "value": value, "quote": quote, "unit_quote": unit_quote}
-    claim = claims.checked(row, "source", {number: f"chunk-{number}" for number in range(1, len(texts) + 1)}, corpus,
-                           {claims.key(FORMAL): FORMAL})
+    return claims.checked(row, "source", {number: f"chunk-{number}" for number in range(1, len(texts) + 1)}, corpus,
+                          {claims.key(FORMAL): FORMAL})
+
+
+def kept_in(texts, attribute, value, quote, unit_quote=None, chunk=1):
+    claim = claim_in(texts, attribute, value, quote, unit_quote, chunk)
     return claim and claim.value
 
 
@@ -3682,6 +3686,54 @@ def test_performing_organizations(tmp_path, profile, path):
         assert {field: writer[field] for field in ("name", "author", "quote", "own", "url")} == (
             author | {"quote": work, "own": False, "url": DOCUMENT["url"]})
         assert project["participant_orgs"] == [] and project["participation"] is None
+
+
+def test_own_lead_also_performing_the_work(tmp_path, profile):
+    lead = {"name": "가온소프트", "role": "주관"}
+    maker = {"name": "가온소프트", "author": False}
+    role, work = "주관기관: 가온소프트", "가온소프트가 제품 개발을 수행한다."
+    [project] = role_projects(tmp_path, profile, FORMAL, ("participant_org", lead, role), ("performer", maker, work),
+                              own_names=["가온소프트"])
+    assert project["participant_orgs"] == [shown(DOCUMENT, **lead, quote=role) | {"own": True}]
+    assert project["participation"] == "lead"
+    assert project["performers"] == [shown(DOCUMENT, **maker, quote=work) | {"own": True}]
+    participant = next(line for line in claims.PROMPT.splitlines() if line.startswith("- participant_org:"))
+    assert "always" in participant and "even if it performs or supplies" in participant
+
+
+def test_supply_alone_only_names_a_performer(tmp_path, profile):
+    maker = {"name": "가온소프트", "author": False}
+    supply = "가온소프트가 솔루션을 공급한다"
+    [project] = role_projects(tmp_path, profile, FORMAL, ("performer", maker, supply), own_names=["가온소프트"])
+    assert project["performers"] == [shown(DOCUMENT, **maker, quote=supply) | {"own": True}]
+    assert project["participant_orgs"] == [] and project["participation"] is None
+    performer = next(line for line in claims.PROMPT.splitlines() if line.startswith("- performer:"))
+    assert "only" in performer and "never replaces participant_org" in performer
+
+
+@pytest.mark.parametrize("role", ["주관", "공동", "위탁", "수요처", "협력", "참여"])
+def test_reread_keeps_own_role_when_the_reply_misnumbers_its_chunk(role):
+    quote = f"{role} | 가온소프트"
+    value = {"name": "가온소프트", "role": role}
+    texts = [FORMAL, quote]
+    assert kept_in(texts, "participant_org", value, quote, chunk=2) == value
+    assert kept_in(texts, "participant_org", value, quote, chunk=1) == value
+
+
+def test_a_quote_outside_its_chunk_must_identify_one_other_chunk_of_the_window():
+    quote = "가온소프트가 솔루션을 공급한다"
+    row = ("performer", {"name": "가온소프트", "author": False}, quote)
+    assert claim_in([FORMAL, "나래랩"], *row) is None
+    assert claim_in([FORMAL, quote, quote], *row) is None
+    kept = claim_in([quote, quote], *row)
+    assert kept and kept.chunk_id == "chunk-1"
+
+
+def test_performer_is_attributed_to_the_chunk_holding_the_quote():
+    quote = "가온소프트가 솔루션을 공급한다"
+    row = ("performer", {"name": "가온소프트", "author": False}, quote)
+    claim = claim_in([FORMAL, quote], *row)
+    assert claim and claim.chunk_id == "chunk-2"
 
 
 def test_past_work_heading_spares_the_following_prose():

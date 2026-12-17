@@ -62,9 +62,9 @@ A claim is one statement about one Project entity, taken from one chunk.
 
 A manager may work for the funder or a partner. Review keys compare both name and affiliation, so name-only reviews no longer match. Rechecking a stored reply drops a string-valued manager. A manager object with a supported name and no stated affiliation keeps `org: null`.
 
-Use `performers` for organizations that do or supply the work. A participant list alone establishes no delivery role. For first-person claims such as `당사가 PoC를 수행한다`, verify the author against the source before assigning a supplier. The key includes a digest of the source ID so that two sources saying “we” stay distinct.
+Always report a stated participant role as `participant_org`, even for the organization doing or supplying the work. Add a separate `performer` row only when the source explicitly states performance or supply. Neither role implies the other. For first-person claims such as `당사가 PoC를 수행한다`, verify the author against the source before assigning a supplier. The key includes a digest of the source ID so that two sources saying “we” stay distinct.
 
-Local checks match the quote against its chunk and look for the required words and values. The model decides who supplies whom, whether an obligation remains open and whether a heading elsewhere in the same window applies to a row.
+Local checks require a valid chunk number in the window and look for the required words and values in the quote. A quote that is not in the chunk the reply names but is in exactly one other chunk of the window is attributed to that chunk. The model decides who supplies whom, whether an obligation remains open and whether a heading elsewhere in the same window applies to a row.
 
 | Field | Meaning |
 |---|---|
@@ -98,7 +98,7 @@ A claim is kept only when all of these hold. Otherwise the engine drops it and c
 
 | Check | Rule |
 |---|---|
-| Quote | After NFKC normalization, which folds full-width characters, and collapsing whitespace, the quote is a substring of the chunk's text and holds at least 8 characters (7 for `manager` as in `PM: 홍가온`, 4 for `kind` as in `지원사업`). The claim keeps the quote and its names in that form. A table row's cells, which a document's text separates with tabs, are then separated by single spaces. An amount claim's `unit_quote`, unless it is empty, is a substring of a chunk of the same window in the same form; other claims drop it. An empty string counts as null in every field. |
+| Quote | After NFKC normalization, which folds full-width characters, and collapsing whitespace, the quote is a substring of the chunk the reply names, or else of exactly one other chunk in the window, which the claim then takes, and holds at least 8 characters (7 for `manager` as in `PM: 홍가온`, 4 for `kind` as in `지원사업`). The claim keeps the quote and its names in that form. A table row's cells, which a document's text separates with tabs, are then separated by single spaces. An amount claim's `unit_quote`, unless it is empty, is a substring of a chunk of the same window in the same form; other claims drop it. An empty string counts as null in every field. |
 | Project | `project` is one of the names the request listed, compared as Grouping compares names but without folding case or removing a suffix, and the claim keeps the listed name. |
 | Value | The value has the shape its attribute's row gives, and passes the row's rules. |
 | Period rule | The start's year and month, and the end's year and month, each appear in the quote as a year followed by that month, after `.`, `-` or `/` (`2026.04`, `2026-4`, `2026/04`) or between `년` and `월` (`2026년 4월`), with a year from 1900 so that the amount `1500.5` is no year and month, or in a date as the date rule reads it, whose year two digits can write (`26.04.01~28.12.31`, `'26.4.1~'28.12.31`), and start is not after end. An end written as a month and day after a dated start, and `~`, takes the start's year (`2026.04.01~12.31`, `2026. 4. 1. ~ 12. 31.`). A year and a month standing apart do not count, since a sentence such as "2026년 4개 기관이 2028년 12개 과제를 완료한다" holds every number of a period it does not state. |
