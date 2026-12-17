@@ -1193,9 +1193,9 @@ def test_a_batch_of_unchanged_records_writes_progress_with_the_generations_sourc
     run("build-batch", "generation-1", batch)
     monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
     run("build-batch", "generation-2", batch | {"previous": str(tmp_path / "generations" / "generation-1")})
-    assert seen == [(0, None), (0, {"completed_sources": 2, "total_sources": 2, "model_calls": 1, "rechecked_sources": 0})]
-    assert json.loads((index / "progress.json").read_text()) == {
-        "completed_sources": 2, "total_sources": 2, "model_calls": 2, "rechecked_sources": 0}
+    progress = {"completed_sources": 2, "total_sources": 2, "rechecked_sources": 2}
+    assert seen == [(0, progress | {"model_calls": 0}), (0, progress | {"model_calls": 1})]
+    assert json.loads((index / "progress.json").read_text()) == progress | {"model_calls": 2}
 
 
 class Stopped(BaseException):
@@ -3696,3 +3696,71 @@ def test_author_claims_from_different_sources_do_not_identify_the_same_organizat
     value = {"name": None, "author": True}
     claim = claims.Claim("first", "chunk", FORMAL, "performer", value, "당사가 PoC를 수행한다.")
     assert claims.filing(claim).key != claims.filing(claim._replace(source_id="second")).key
+
+
+def test_older_read_drops_a_string_manager_while_waiting_for_a_reread(tmp_path, profile, monkeypatch):
+    quote = "사업책임자 홍가온"
+    document = DOCUMENT | {"text": f"{NAMED} {quote}"}
+    models, _ = chat(stating(FUNDED, (FORMAL, "manager", "홍가온", quote)))
+    first, _ = build(tmp_path, "generation-1", [document], models, profile)
+    store = tmp_path / graph.CLAIM_STORE
+    held = claims.load(store)
+    entry = held["entries"][document["source_id"]]
+    entry["claims"].append(entry["claims"][0] | {"attribute": "manager", "value": "홍가온", "quote": quote})
+    claims.rewrite(store, held)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    models, _ = chat(unreachable)
+    second, built = build(tmp_path, "generation-2", [document], models, profile, previous=first)
+    reply = listed(second, models, profile)
+    assert (built["claims_remaining"], reply["pending_sources"]) == (1, 1)
+    assert reply["projects"][0]["manager"] is None
+    checked = claims.load(store)["entries"][document["source_id"]]
+    assert (checked["read"], checked["stage"]) == (entry["read"], stage())
+    assert [claim["attribute"] for claim in checked["claims"]] == ["participant_org"]
+
+
+@pytest.mark.parametrize("heading", ["| 수행 실적 |", "수행 실적\n"])
+def test_history_table_ends_at_the_next_paragraph(heading):
+    old = "| 가온 실증 과제 | 나래소프트 |"
+    current = "| 가온 구축 사업 | 가온진흥원 |"
+    source = f"{heading}\n| 사업명 | 발주처 |\n{old}\n\n이번 사업의 발주처는 다음과 같다.\n{current}"
+    assert kept_in([source], "client", "가온진흥원", current) == "가온진흥원"
+    assert kept_in([source], "client", "나래소프트", old) is None
+
+
+@pytest.mark.parametrize(("quote", "what", "due"), [
+    ("설문 제출 완료일: 2027-03-31", "설문", False),
+    ("시상식 종료일: 2027-03-31", "시상식", False),
+    ("행사 종료일: 2027-03-31", "행사", False),
+    ("설문 제출 회신일: 2027-03-31", "설문", False),
+    ("중간보고서를 제출했고 최종보고서 제출기한은 2027-03-31", "최종보고서", True),
+    ("중간보고서를 제출했으며 최종보고서 제출기한은 2027. 3. 31.", "최종보고서", True),
+    ("설문을 제출했습니다. 2027-03-31까지 최종보고서 제출", "최종보고서", True),
+    ("최종보고서는 2027. 3. 31.까지", "최종보고서", True),
+    ("설문을 제출했습니다. 사업 종료일은 2027년 3월 31일", "사업", True),
+    ("설문을 제출했고, 협약 종료일은 2027-03-31", "협약", True),
+    ("제출기한은 2027-03-30, 설문 회신일은 2027-03-31", "설문", False),
+    ("중간보고서를 제출했습니다 and 최종보고서 제출기한은 2027-03-31", "최종보고서", True),
+])
+def test_deadline_clause(quote, what, due):
+    value = {"date": "2027-03-31", "what": what}
+    assert kept("deadline", value, quote) == (value if due else None)
+
+
+@pytest.mark.parametrize("subject", ["당사는", "나래랩은"])
+@pytest.mark.parametrize("action", ["솔루션을 공급받는다", "장비를 납품받는다", "수행 결과를 제공받는다", "수행을 의뢰한다", "수행을 위탁한다"])
+def test_receiving_work_does_not_make_a_performer(subject, action):
+    value = {"author": subject == "당사는", "name": None if subject == "당사는" else "나래랩"}
+    assert kept("performer", value, f"{subject} 가온소프트로부터 {action}") is None
+
+
+@pytest.mark.parametrize(("quote", "expected"), [
+    ("가온 실증 사업 참여연구원 모집", None),
+    ("가온 실증 사업 인력 모집 공고", None),
+    ("가온 실증 과제 인턴 채용 공고", None),
+    ("가온 실증 대상 모집 안내", None),
+    ("2027년 가온 실증 과제 모집 공고", "call"),
+    ("2027년 가온 실증 참여기업 추가 모집", "call"),
+])
+def test_call_recruitment(quote, expected):
+    assert kept("kind", "call", quote) == expected

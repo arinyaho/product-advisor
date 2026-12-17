@@ -76,17 +76,21 @@ YEAR = re.compile(r"(?<![0-9])20[0-9]{2}(?![0-9])")
 SCALES = {"": 1, "십": 10, "백": 100, "천": 1_000, "만": 10_000, "억": 100_000_000, "조": 10**12}
 AMOUNTS = ("total_budget", "org_budget", "annual_budget")
 SECTORS, KINDS = ("public", "private"), ("rnd", "service", "sale")
+CALL_TARGET = r"(?:과제|사업|기관|수요\s*기업|참여\s*기업)"
+HIRING = re.compile(r"연구원|인력|채용|인턴")
 FUNDING_KINDS = {
     "programme": re.compile(r"지원\s*사업|예타\s*사업|예비\s*타당성\s*(?:조사\s*)?사업|지원\s*프로그램|기금\s*사업|\bprogram(?:me)?\b", re.I),
-    "call": re.compile(r"공고|공모|모집|제안\s*요청|\b(?:call for proposals|rfp|announcement)\b", re.I),
+    "call": re.compile(rf"공고|공모|제안\s*요청|{CALL_TARGET}.{{0,5}}모집|모집.{{0,5}}{CALL_TARGET}"),
 }
 # Only explicit labels can be checked locally. A heading in another chunk is for the model to read.
 HISTORY = re.compile(r"수행\s*실적|납품\s*실적|주요\s*경력")
 EXCLUDED = re.compile(rf"(?:{HISTORY.pattern})(?=\s*[|:：]|\s+표)|작성\s*예시|(?:매뉴얼|서식)\s*예(?:시|제)"
                       r"|논문\s*사사|특허\s*지원\s*과제\s*표기")
-DUE = re.compile(r"기한|마감|까지|제출|납품|납부|지급|결제|종료|완료일|제한일|\b(?:due|deadline|by)\b", re.I)
-COMPLETED = re.compile(r"(?:제출|납품|납부|지급|결제|종료|회신)\s*(?:했|하였|됐|되었|함\b)")
+DUE = re.compile(r"기한|마감|까지|제출|납품|납부|지급|결제|종료|제한일|\b(?:due|deadline|by)\b", re.I)
+CLAUSE_BREAK = re.compile(r",|[!?。]|(?<!\d)\.|\.(?!\s*(?:\d|까지))|(?<=[가-힣])[고며](?=\s)|\band\b", re.I)
+COMPLETED = re.compile(r"완료일|회신일|시상식|행사|(?:제출|납품|납부|지급|결제|종료|회신)\s*(?:했|하였|됐|되었|함\b)")
 PERFORMS = re.compile(r"수행|공급|납품|협력사|협력\s*업체|\b(?:supplier|contractor|performs?|supplies)\b", re.I)
+RECEIVES = re.compile(r"(?:공급|납품|제공)\s*받|의뢰|위탁\s*(?:하|한|합|했)")
 AUTHOR = re.compile(r"(?<!\w)(?:당사|우리|저희)(?:가|는|의|에서|도|측)?(?!\w)")
 LEAD_ROLES = ("주관", "총괄")
 ORGANIZATION_ROLES, RESEARCHER_ROLES = (*LEAD_ROLES, "공동", "위탁", "수요처", "협력", "참여"), ("책임", "참여")
@@ -256,7 +260,11 @@ def parsed(function):
 
 def stage(config):
     """A new list file format is a new stage, so Bizmap builds again and the build writes the file the list reads."""
-    return context.digest({"read": read_stage(config), "code": CODE, "evidence": EVIDENCE_FORMAT})
+    return stage_for_read(read_stage(config))
+
+
+def stage_for_read(read):
+    return context.digest({"read": read, "code": CODE, "evidence": EVIDENCE_FORMAT})
 
 
 def normal(text):
@@ -426,11 +434,12 @@ def save(store, read, failed, requested):
 
 
 async def extract(corpus, rag, models, nodes, store, requested, parallelism, report, build) -> tuple[Claims, dict, dict | None]:
-    """Checks again the stored replies of every source whose replies are current but whose claims are not, and reads the
+    """Checks again the stored replies of every source whose claims are stale, and reads the
     sources whose replies are not current. `build` is the caller's id for the build, the same in each of its batches, so a
     source that failed in itself is not asked again in that build and counts one failed read. Returns the claims, the reply's
     counts, and, when `claims_error` is set, what the failure log records of it."""
-    reading, current = read_stage(models.config), stage(models.config)
+    reading = read_stage(models.config)
+    current = stage_for_read(reading)
     named = await project_names(corpus, rag, nodes)
     basis = {source: {"documents": [corpus.document_ids[source]], "names": names} for source, names in named.items()}
 
@@ -467,7 +476,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
 
     # Each entry checked again is journaled and counted as a finished read is, so a stopped batch keeps it and a caller sees
     # the stage move while it sends no call.
-    # An entry written here for names that changed, or changed back, keeps its source's failure until the source is read,
+    # A recheck or a change of names keeps the failure of a pending read until the source is read,
     # since the journal and the last save end the failures of every source whose entry they take.
     read, kept = {}, {}
     for source, entry in entries.items():
@@ -477,7 +486,9 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
                 {"names_changed_at": datetime.now(timezone.utc).isoformat()} if changed(source) else {})
         if source in held["failures"] and (changed(source) or marked):
             kept[source] = held["failures"][source]
-        if entry.get("read") == reading and entry["stage"] != current:
+        if entry["stage"] != current:
+            if source in failures:
+                kept[source] = failures[source]
             read[source] = check(entry, source)
             try_write(record, store, {source: read[source]}, {source: kept[source]} if source in kept else {})
             rechecked += 1
@@ -590,11 +601,13 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     save(store, read, kept | failed, requested)  # Also when the stage read none, so the sources the request no longer holds leave.
     entries |= read
     failing = failures | failed
+    # The store tracks the latest check. Published claims also depend on the read that supplied the reply.
     checked_now = {source: {field: value for field, value in entries[source].items() if field not in ("replies", "names_changed_at")}
-                   | {"claims": [claim for claim in entries[source]["claims"] if claim["project"] in named[source]]}
+                   | {"stage": stage_for_read(entries[source].get("read")),
+                      "claims": [claim for claim in entries[source]["claims"] if claim["project"] in named[source]]}
                    for source in named if source in entries}
     return {"stage": current, "sources": checked_now,
-            "failures": {source: failing[source] for source in named if source in failing and (source not in read or source in kept)}}, {
+            "failures": {source: failing[source] for source in named if source in failing and (source not in read or source in kept or source in failed)}}, {
         "claims_dropped": dropped,
         "claims_remaining": sum(waiting(source, failing) for source in named),
         "claims_error": error, **refused}, {"claims_error": error, **logged} if error else None
@@ -658,11 +671,13 @@ def past_row(chunk, quote):
         return False
     history = False
     for line in chunk.splitlines():
-        if "|" in line or "\t" in line:
+        if HISTORY.search(line):
+            history = True
+        elif "|" in line or "\t" in line:
             if history and quote in normal(line):
                 return True
-        else:
-            history = bool(HISTORY.search(line))
+        elif line.strip():
+            history = False
     return False
 
 
@@ -983,19 +998,25 @@ def fields(value, quote, **checks):
 
 
 def project_kind(value, quote):
+    if value == "call" and HIRING.search(quote.text):
+        raise Unstated
     if value in KINDS or isinstance(value, str) and value in FUNDING_KINDS and FUNDING_KINDS[value].search(quote.text):
         return value
     raise Unstated
 
 
 def deadline(value, quote):
-    if not DUE.search(quote.text) or COMPLETED.search(quote.text):
+    result = fields(value, quote, date=lambda value, quote: day(value, quote, due=True), what=text)
+    stated = date.fromisoformat(result["date"])
+    target = (stated.year, stated.month, stated.day)
+    clause = next((part for part in CLAUSE_BREAK.split(quote.text) if target in dates(part)), quote.text)
+    if not DUE.search(clause) or COMPLETED.search(clause):
         raise Unstated
-    return fields(value, quote, date=lambda value, quote: day(value, quote, due=True), what=text)
+    return result
 
 
 def performer(value, quote):
-    if not isinstance(value, dict) or not PERFORMS.search(quote.text):
+    if not isinstance(value, dict) or not PERFORMS.search(quote.text) or RECEIVES.search(quote.text):
         raise Unstated
     if value.get("author") is True and value.get("name") is None and AUTHOR.search(quote.text):
         return {"name": None, "author": True}
