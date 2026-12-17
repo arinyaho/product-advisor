@@ -620,7 +620,8 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         read[source] = check({"read": reading, **basis[source], "replies": [
             {"window": window, "reply": reply} for window, texts in zip(asks[source], answered) for reply in texts]}, source)
         kept.pop(source, None)
-        try_write(record, store, {source: read[source]}, {})
+        if not older:  # A sample's reads are saved only with its report, so a stopped sample is sampled again in full.
+            try_write(record, store, {source: read[source]}, {})
 
     async def answer(source, number):
         replies[source][number] = await ask(source, asks[source][number])

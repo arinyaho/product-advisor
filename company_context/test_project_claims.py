@@ -3926,6 +3926,27 @@ def test_canary_compares_only_top_200_by_previous_reading_and_rechecks_the_rest(
         assert rows["manager"] == {"before": 0, "after": 0, "lost_sources": []}
 
 
+def test_a_sample_stopped_before_its_report_is_saved_is_sampled_again_in_full(tmp_path, monkeypatch):
+    records = {"first": DOCUMENT, "second": DOCUMENT}
+    models, _ = chat(JOINED)
+    claim_queue(tmp_path, records, models)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    asked = []
+
+    def stop_at_the_second(prompt, system):
+        asked.append(prompt)
+        if len(asked) == 2:
+            raise Stopped
+        return JOINED(prompt, system)
+
+    stopping, _ = chat(stop_at_the_second)
+    with pytest.raises(Stopped):
+        claim_queue(tmp_path, records, stopping)
+    models, sent = chat(JOINED)
+    reply = claim_queue(tmp_path, records, models)
+    assert (reply["claims_status"], reply["claims_canary"]["sampled_sources"], len(sent["claims"])) == ("canary", 2, 2)
+
+
 def test_first_build_has_no_claim_canary(tmp_path, profile, monkeypatch):
     monkeypatch.setattr(claims, "CANARY_SOURCES", 1)
     models, sent = chat(JOINED)
