@@ -3712,7 +3712,7 @@ def test_supply_alone_only_names_a_performer(tmp_path, profile):
 
 
 @pytest.mark.parametrize("role", ["주관", "공동", "위탁", "수요처", "협력", "참여"])
-def test_reread_keeps_own_role_when_the_reply_misnumbers_its_chunk(role):
+def test_a_participant_role_keeps_its_claim_when_the_reply_misnumbers_its_chunk(role):
     quote = f"{role} | 가온소프트"
     value = {"name": "가온소프트", "role": role}
     texts = [FORMAL, quote]
