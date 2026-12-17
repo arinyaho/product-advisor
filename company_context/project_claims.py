@@ -88,10 +88,10 @@ HISTORY = re.compile(r"수행\s*실적|납품\s*실적|주요\s*경력")
 EXCLUDED = re.compile(rf"(?:{HISTORY.pattern})(?=\s*[|:：]|\s+표)|작성\s*예시|(?:매뉴얼|서식)\s*예(?:시|제)"
                       r"|논문\s*사사|특허\s*지원\s*과제\s*표기")
 DUE = re.compile(r"기한|마감|까지|제출|납품|납부|지급|결제|종료|제한일|\b(?:due|deadline|by)\b", re.I)
-CLAUSE_BREAK = re.compile(r",|[!?。]|(?<!\d)\.|\.(?!\s*(?:\d|(?:\([^()]*\)\s*)?까지))|(?<=[가-힣])[고며](?=\s)|\band\b", re.I)
+CLAUSE_BREAK = re.compile(r",|[!?。]|(?<!\d)\.|\.(?!\s*(?:\d|(?:\([^()]*\)\s*)?까지))|(?<=[하했되됐있없이였으])[고며](?=\s)|\band\b", re.I)
 COMPLETED = re.compile(r"완료일|회신일|시상식|행사|(?:제출|납품|납부|지급|결제|종료|회신)\s*(?:했|하였|됐|되었|함\b|완료\b)")
 PERFORMS = re.compile(r"수행|공급|납품|협력사|협력\s*업체|\b(?:supplier|contractor|performs?|supplies)\b", re.I)
-RECEIVES = re.compile(r"(?:공급|납품|제공)\s*받|(?:의뢰|위탁)\s*(?:하|한|합|했)")
+RECEIVES = re.compile(r"(?:공급|납품|제공)\s*받|(?:의뢰|위탁)\s*(?:하|한|합|했|드)")
 AUTHOR = re.compile(r"(?<!\w)(?:당사|우리|저희)(?:가|는|의|에서|도|측)?(?!\w)")
 LEAD_ROLES = ("주관", "총괄")
 ORGANIZATION_ROLES, RESEARCHER_ROLES = (*LEAD_ROLES, "공동", "위탁", "수요처", "협력", "참여"), ("책임", "참여")
@@ -1012,11 +1012,18 @@ def deadline(value, quote):
     if not isinstance(value, dict):
         raise Unstated
     what = text(value.get("what"), quote)
-    for clause in CLAUSE_BREAK.split(quote.text):
-        if what in clause and DUE.search(clause) and not COMPLETED.search(clause):
-            with suppress(Unstated):
-                return {"date": day(value.get("date"), quote._replace(text=clause), due=True), "what": what}
-    raise Unstated
+    stated = day(value.get("date"), quote, due=True)
+    if not any(what in clause and DUE.search(clause) and not COMPLETED.search(clause) and writes(clause, date.fromisoformat(stated))
+               for clause in CLAUSE_BREAK.split(quote.text)):
+        raise Unstated
+    return {"date": stated, "what": what}
+
+
+def writes(clause, stated):
+    """The year can stand in another clause, so the clause need only write the month and day or the month's end."""
+    ends = month_ends(clause)
+    return ((stated.year, stated.month, stated.day) in dates(clause) or (stated.month, stated.day) in yearless(clause)
+            or stated == last_day(stated.year, stated.month) and bool({(stated.year, stated.month), (None, stated.month)} & ends))
 
 
 def performer(value, quote):

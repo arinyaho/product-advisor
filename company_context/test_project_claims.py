@@ -2888,6 +2888,11 @@ def test_a_months_end_keeps_only_the_year_its_quote_writes(source_type, quote, c
     assert deadline(source_type, quote, claimed, "2025-11-10T09:00:00+09:00") == date
 
 
+def test_a_clause_without_its_year_takes_the_year_the_quote_writes():
+    quote = "2028년 사업 일정, 중간보고서 제출기한은 6월 30일"
+    assert deadline("slack", quote, "2028-06-30", "2026-07-10T09:00:00+09:00") == "2028-06-30"
+
+
 def deadline(source_type, quote, claimed, written):
     corpus = SimpleNamespace(people={}, chunks={"chunk": {"text": f"{FORMAL} {quote}"}}, records={
         "source": {"source_type": source_type, "occurred_at": written, "updated_at": None}})
@@ -3746,6 +3751,7 @@ def test_history_table_ends_at_the_next_paragraph(heading):
     ("설문을 제출했고, 협약 종료일은 2027-03-31", "협약", True),
     ("제출기한은 2027-03-30, 설문 회신일은 2027-03-31", "설문", False),
     ("중간보고서를 제출했습니다 and 최종보고서 제출기한은 2027-03-31", "최종보고서", True),
+    ("중간보고 제출기한은 2027-03-31", "중간보고", True),
 ])
 def test_deadline_clause(quote, what, due):
     value = {"date": "2027-03-31", "what": what}
@@ -3809,6 +3815,7 @@ def test_history_heading_and_data_share_a_row():
     ("가온소프트가 공급하고 당사가 공급받는다", None, False),
     ("당사는 가온소프트로부터 솔루션을 공급받는다", None, False),
     ("가온소프트가 공급하고 당사는 검토한다", None, False),
+    ("당사는 가온소프트에 PoC 수행을 의뢰드립니다", None, False),
 ])
 def test_performer_clause(quote, name, performs):
     value = {"author": name is None, "name": name}
