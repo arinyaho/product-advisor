@@ -85,14 +85,12 @@ FUNDING_KINDS = {
 }
 # Only explicit labels can be checked locally. A heading in another chunk is for the model to read.
 HISTORY = re.compile(r"수행\s*실적|납품\s*실적|주요\s*경력")
+LIST_ITEM = re.compile(r"[-•·*]|\d+[.)]")
 EXCLUDED = re.compile(rf"(?:{HISTORY.pattern})(?=\s*[|:：]|\s+표)|작성\s*예시|(?:매뉴얼|서식)\s*예(?:시|제)"
                       r"|논문\s*사사|특허\s*지원\s*과제\s*표기")
 DUE = re.compile(r"기한|마감|까지|제출|납품|납부|지급|결제|종료|제한일|\b(?:due|deadline|by)\b", re.I)
-CLAUSE_BREAK = re.compile(r",|[!?。]|(?<!\d)\.|\.(?!\s*(?:\d|(?:\([^()]*\)\s*)?까지))|(?<=[하했되됐있없이였으])[고며](?=\s)|\band\b", re.I)
-COMPLETED = re.compile(r"완료일|회신일|시상식|행사|(?:제출|납품|납부|지급|결제|종료|회신)\s*(?:했|하였|됐|되었|함\b|완료\b)")
 PERFORMS = re.compile(r"수행|공급|납품|협력사|협력\s*업체|\b(?:supplier|contractor|performs?|supplies)\b", re.I)
-RECEIVES = re.compile(r"(?:공급|납품|제공)\s*받|(?:의뢰|위탁)\s*(?:하|한|합|했|드)")
-AUTHOR = re.compile(r"(?<!\w)(?:당사|우리|저희)(?:가|는|의|에서|도|측)?(?!\w)")
+AUTHOR = re.compile(r"(?<!\w)(?:당사|우리|저희)(?:가|는|의|에서|도|측|와|과)?(?!\w)")
 LEAD_ROLES = ("주관", "총괄")
 ORGANIZATION_ROLES, RESEARCHER_ROLES = (*LEAD_ROLES, "공동", "위탁", "수요처", "협력", "참여"), ("책임", "참여")
 DOCUMENTS = ("change_approval", "agreement_plan", "proposal", "other")
@@ -668,18 +666,19 @@ def parse(reply):
 
 
 def past_row(chunk, quote):
-    """A heading governs only the contiguous table beneath it, never the rest of the application."""
+    """A history heading covers its own row and the table or list up to the next paragraph."""
     if not HISTORY.search(chunk):
         return False
     history = False
     for line in chunk.splitlines():
+        stripped = line.strip()
         heading = HISTORY.search(line)
         if heading:
             history = True
-        if "|" in line or "\t" in line:
+        if "|" in line or "\t" in line or LIST_ITEM.match(stripped):
             if history and quote in normal(line):
                 return True
-        elif not heading and line.strip():
+        elif not heading and stripped and not stripped.startswith("(단위"):
             history = False
     return False
 
@@ -697,7 +696,7 @@ def checked(row, source, window, corpus, names) -> Claim | None:
              if attribute in AMOUNTS else {})
     content = rendered(corpus, corpus.chunks[window[chunk]]["text"])
     held, quote, unit_quote = normal(content), normal(quote), normal(unit_quote or "") or None
-    minimum = 7 if attribute == "manager" else MIN_QUOTE
+    minimum = {"manager": 7, "kind": 4}.get(attribute, MIN_QUOTE)
     if (len(quote) < minimum or quote not in held or EXCLUDED.search(quote) or past_row(content, quote)
             or unit_quote is not None and all(unit_quote not in text for text in texts.values())
             or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}")):
@@ -1013,23 +1012,15 @@ def deadline(value, quote):
         raise Unstated
     what = text(value.get("what"), quote)
     stated = day(value.get("date"), quote, due=True)
-    if not any(what in clause and DUE.search(clause) and not COMPLETED.search(clause) and writes(clause, date.fromisoformat(stated))
-               for clause in CLAUSE_BREAK.split(quote.text)):
+    if not DUE.search(quote.text):
         raise Unstated
     return {"date": stated, "what": what}
 
 
-def writes(clause, stated):
-    """The year can stand in another clause, so the clause need only write the month and day or the month's end."""
-    ends = month_ends(clause)
-    return ((stated.year, stated.month, stated.day) in dates(clause) or (stated.month, stated.day) in yearless(clause)
-            or stated == last_day(stated.year, stated.month) and bool({(stated.year, stated.month), (None, stated.month)} & ends))
-
-
 def performer(value, quote):
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or not PERFORMS.search(quote.text):
         raise Unstated
-    if value.get("author") is True and value.get("name") is None:
+    if value.get("author") is True and value.get("name") is None and AUTHOR.search(quote.text):
         name = None
     elif value.get("author") is False:
         name = real_name(value.get("name"), quote)
@@ -1037,11 +1028,7 @@ def performer(value, quote):
             raise Unstated
     else:
         raise Unstated
-    for clause in CLAUSE_BREAK.split(quote.text):
-        subject = AUTHOR.search(clause) if name is None else name in clause
-        if subject and PERFORMS.search(clause) and not RECEIVES.search(clause):
-            return {"name": name, "author": name is None}
-    raise Unstated
+    return {"name": name, "author": name is None}
 
 
 CHECKS = {

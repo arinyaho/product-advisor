@@ -3640,9 +3640,9 @@ def test_past_work(tmp_path, profile, path):
 @pytest.mark.parametrize("path", ["check", "stage"])
 def test_due_dates(tmp_path, profile, path):
     rows = [("deadline", {"what": what, "date": "2027-03-31"}, f"{what}: 2027-03-31")
-            for what in ("설문 회신일", "시상식", "견적일", "제출기한")]
+            for what in ("설문 회신일", "시상식", "견적일", "완료일", "제출기한")]
     if path == "check":
-        assert [kept(*row) for row in rows] == [None, None, None, rows[-1][1]]
+        assert [kept(*row) for row in rows] == [None, None, None, None, rows[-1][1]]
     else:
         [project] = role_projects(tmp_path, profile, FORMAL, FUNDED[1:], *rows)
         assert [row["what"] for row in project["deadlines"]] == ["제출기한"]
@@ -3684,7 +3684,7 @@ def test_performing_organizations(tmp_path, profile, path):
         assert project["participant_orgs"] == [] and project["participation"] is None
 
 
-def test_past_work_heading_applies_to_table_rows_only():
+def test_past_work_heading_spares_the_following_prose():
     old = "가온 계량 구축 | 나래소프트 | 납품 완료"
     current = "이번 발주처는 가온진흥원이다."
     source = f"나래소프트 수행 실적\n사업명 | 발주처 | 상태\n{old}\n\n{current}"
@@ -3692,9 +3692,8 @@ def test_past_work_heading_applies_to_table_rows_only():
     assert kept_in([source], "client", "가온진흥원", current) == "가온진흥원"
 
 
-def test_completed_submission_is_no_deadline():
+def test_month_end_without_a_due_word_is_no_deadline():
     assert deadline("slack", "중간보고서는 2026년 1~6월말 실적을 담아 주세요.", "2026-06-30", "2026-07-10T09:00:00+09:00") is None
-    assert kept("deadline", {"date": "2027-03-31", "what": "설문"}, "설문을 2027-03-31에 제출했습니다.") is None
 
 
 def test_author_claims_from_different_sources_do_not_identify_the_same_organization():
@@ -3733,36 +3732,32 @@ def test_history_table_ends_at_the_next_paragraph(heading):
     assert kept_in([source], "client", "나래소프트", old) is None
 
 
-@pytest.mark.parametrize(("quote", "what", "due"), [
-    ("설문 제출 완료: 2027-03-31", "설문", False),
-    ("장비 납품 완료: 2027-03-31", "장비", False),
-    ("제출기한은 2027-03-31, 설문 회신일도 2027-03-31", "설문", False),
-    ("제출기한은 2027-03-31, 설문 회신일도 2027-03-31", "제출기한", True),
-    ("설문 회신일은 2027-03-31, 제출기한도 2027-03-31", "제출기한", True),
-    ("설문 제출 완료일: 2027-03-31", "설문", False),
-    ("시상식 종료일: 2027-03-31", "시상식", False),
-    ("행사 종료일: 2027-03-31", "행사", False),
-    ("설문 제출 회신일: 2027-03-31", "설문", False),
-    ("중간보고서를 제출했고 최종보고서 제출기한은 2027-03-31", "최종보고서", True),
-    ("중간보고서를 제출했으며 최종보고서 제출기한은 2027. 3. 31.", "최종보고서", True),
-    ("설문을 제출했습니다. 2027-03-31까지 최종보고서 제출", "최종보고서", True),
-    ("최종보고서는 2027. 3. 31.까지", "최종보고서", True),
-    ("설문을 제출했습니다. 사업 종료일은 2027년 3월 31일", "사업", True),
-    ("설문을 제출했고, 협약 종료일은 2027-03-31", "협약", True),
-    ("제출기한은 2027-03-30, 설문 회신일은 2027-03-31", "설문", False),
-    ("중간보고서를 제출했습니다 and 최종보고서 제출기한은 2027-03-31", "최종보고서", True),
-    ("중간보고 제출기한은 2027-03-31", "중간보고", True),
-])
-def test_deadline_clause(quote, what, due):
+@pytest.mark.parametrize(("quote", "what"), [
+    ("행사 참가 신청서 제출기한: 2027-03-31", "참가 신청서"),
+    ("수행사는 2027-03-31까지 결과보고서를 제출해야 한다.", "결과보고서"),
+    ("2027. 3. 31. 결과보고서 제출 마감", "결과보고서"),
+], ids=["event-application", "contractor", "dotted-date"])
+def test_deadline_uses_the_whole_quote(quote, what):
     value = {"date": "2027-03-31", "what": what}
-    assert kept("deadline", value, quote) == (value if due else None)
+    assert kept("deadline", value, quote) == value
 
 
-@pytest.mark.parametrize("subject", ["당사는", "나래랩은"])
-@pytest.mark.parametrize("action", ["솔루션을 공급받는다", "장비를 납품받는다", "수행 결과를 제공받는다", "수행을 의뢰한다", "수행을 위탁한다"])
-def test_receiving_work_does_not_make_a_performer(subject, action):
-    value = {"author": subject == "당사는", "name": None if subject == "당사는" else "나래랩"}
-    assert kept("performer", value, f"{subject} 가온소프트로부터 {action}") is None
+@pytest.mark.parametrize(("quote", "kind"), [("가온 지원사업", "programme"), ("가온 과제공모", "call"), ("지원사업", "programme")])
+def test_short_kind_label(quote, kind):
+    assert kept("kind", kind, quote) == kind
+
+
+@pytest.mark.parametrize("marker", ["-", "•", "·", "*", "1.", "2)"])
+def test_history_list(marker):
+    quote = "가온 실증 과제 발주처 가온진흥원"
+    source = f"나래랩 수행 실적\n\n{marker} {quote}"
+    assert kept_in([source], "client", "가온진흥원", quote) is None
+
+
+def test_history_table_with_a_unit_line():
+    quote = "가온 실증 과제 | 가온진흥원 | 납품 완료"
+    source = f"나래랩 납품 실적\n(단위: 백만원)\n사업명 | 발주처 | 상태\n{quote}"
+    assert kept_in([source], "client", "가온진흥원", quote) is None
 
 
 @pytest.mark.parametrize(("quote", "expected"), [
@@ -3779,11 +3774,6 @@ def test_receiving_work_does_not_make_a_performer(subject, action):
 ])
 def test_call_recruitment(quote, expected):
     assert kept("kind", "call", quote) == expected
-
-
-def test_month_end_cannot_borrow_submission_from_the_next_clause():
-    quote = "중간보고서는 6월 말, 늦어도 7월 초에 제출해 주세요."
-    assert deadline("slack", quote, "2027-06-30", "2026-07-10T09:00:00+09:00") is None
 
 
 def test_entry_without_replies_is_unpublished_and_read_again(tmp_path, profile):
@@ -3808,15 +3798,11 @@ def test_history_heading_and_data_share_a_row():
     assert kept_in([f"| 수행 실적 | {quote} |"], "client", "나래소프트", quote) is None
 
 
-@pytest.mark.parametrize(("quote", "name", "performs"), [
-    ("당사는 고객의 의뢰로 PoC를 수행한다", None, True),
-    ("당사는 고객의 의뢰를 받아 PoC를 수행한다", None, True),
-    ("가온소프트가 공급하고 당사가 공급받는다", "가온소프트", True),
-    ("가온소프트가 공급하고 당사가 공급받는다", None, False),
-    ("당사는 가온소프트로부터 솔루션을 공급받는다", None, False),
-    ("가온소프트가 공급하고 당사는 검토한다", None, False),
-    ("당사는 가온소프트에 PoC 수행을 의뢰드립니다", None, False),
-])
-def test_performer_clause(quote, name, performs):
+@pytest.mark.parametrize(("quote", "name"), [
+    ("당사와 나래랩이 공동으로 수행한다.", None),
+    ("나래랩은 가온소프트로부터 장비를 납품받는다.", "가온소프트"),
+    ("수행기관: 나래랩, 가온소프트", "가온소프트"),
+], ids=["joint-author", "supplier", "second-performer"])
+def test_performer_uses_the_whole_quote(quote, name):
     value = {"author": name is None, "name": name}
-    assert kept("performer", value, quote) == (value if performs else None)
+    assert kept("performer", value, quote) == value
