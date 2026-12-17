@@ -391,18 +391,20 @@ def load(store) -> Store:
         held = json.loads(store.read_text())
         held = {"entries": dict(held["entries"]), "failures": dict(held["failures"]),
                 "canary": held.get("canary"), "accepted": held.get("accepted"), "folded": list(held.get("folded", []))}
-    except (OSError, ValueError, TypeError, KeyError):
+    except (FileNotFoundError, ValueError, TypeError, KeyError):
         held = {"entries": {}, "failures": {}, "canary": None, "accepted": None, "folded": []}
     try:
         lines = journal(store).read_bytes().splitlines()
-    except OSError:
+    except FileNotFoundError:
         lines = []
     folded, runs = set(held["folded"]), set()
     for line in lines:
         try:
             change = json.loads(line)
-            runs.add(change["run"])
-            if change["run"] not in folded:
+            run = change.get("run")
+            if isinstance(run, str):
+                runs.add(run)
+            if run not in folded:
                 held = merged(held, dict(change["entries"]), dict(change["failures"]))
         except (ValueError, TypeError, KeyError, AttributeError):
             continue  # A line that a crash or a full disk cut off.
@@ -439,7 +441,9 @@ def save(store, read, failed, requested, *, canary=None, accepted=None):
         if canary:
             held["canary"] = canary
         elif accepted:
-            held.update(canary=None, accepted=accepted)
+            held["accepted"] = accepted
+            if held["canary"] and held["canary"]["reading"] == accepted:
+                held["canary"] = None
         for part in ("entries", "failures"):
             held[part] = {source: value for source, value in held[part].items() if source in requested}
         rewrite(store, held)
@@ -539,6 +543,8 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         elif marked:
             read[source] = entry
             try_write(record, store, {source: entry}, {source: kept[source]} if source in kept else {}, run)
+
+    baseline = entries | read
 
     def order(source):
         return (failures.get(source, {}).get("failed_at", ""), priority(corpus.records[source], named[source]),
@@ -653,7 +659,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     if older:
         sampled = [source for source in chosen if read.get(source, {}).get("read") == reading]
         if sampled:
-            pending = canary_report(reading, sampled, entries, read)
+            pending = canary_report(reading, sampled, baseline, read)
             pending["failed_sources"] = list(failed)
     save(store, read, kept | failed, requested, canary=pending, accepted=accept_canary)
     entries |= read

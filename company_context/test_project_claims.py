@@ -3877,7 +3877,7 @@ def test_performer_uses_the_whole_quote(quote, name):
     assert kept("performer", value, quote) == value
 
 
-def claim_queue(tmp_path, records, models):
+def claim_queue(tmp_path, records, models, accept_canary=None):
     corpus = SimpleNamespace(records=records, people={}, document_ids={key: key for key in records},
                              source_chunks={key: [key] for key in records},
                              chunks={key: {"text": key + "\n" + row["text"]} for key, row in records.items()})
@@ -3886,7 +3886,7 @@ def claim_queue(tmp_path, records, models):
     rag = SimpleNamespace(full_entities=SimpleNamespace(get_by_ids=entities))
     nodes = [{"id": name, "entity_type": claims.PROJECT} for name in (SHORT, FORMAL)]
     return asyncio.run(claims.extract(corpus, rag, models(), nodes, tmp_path / graph.CLAIM_STORE,
-                                      set(records), 1, lambda *args: None, "build"))[1]
+                                      set(records), 1, lambda *args: None, "build", accept_canary))[1]
 
 
 def test_claim_priority_uses_type_binding_title_and_listed_names(tmp_path, monkeypatch):
@@ -3962,6 +3962,70 @@ def test_a_journal_a_crash_left_after_the_sample_was_saved_does_not_bring_back_o
     held = claims.load(store)
     assert held["canary"] == reply["claims_canary"]
     assert {entry["read"] for entry in held["entries"].values()} == {reply["claims_canary"]["reading"]}
+
+
+def test_a_journal_line_without_a_run_id_is_applied(tmp_path):
+    store = tmp_path / graph.CLAIM_STORE
+    claims.journal(store).write_text(json.dumps({"entries": {"a": {"read": "x"}}, "failures": {}}) + "\n")
+    assert claims.load(store)["entries"] == {"a": {"read": "x"}}
+
+
+def test_accepting_the_accepted_reading_again_keeps_another_readings_pending_sample(tmp_path, monkeypatch):
+    base, records = claims.PROMPT, {"a": DOCUMENT, "b": DOCUMENT}
+
+    def queue(version, accept=None):
+        monkeypatch.setattr(claims, "PROMPT", base + "\n" * version)
+        models, sent = chat(JOINED)
+        return claim_queue(tmp_path, records, models, accept), sent["claims"]
+
+    queue(0)
+    first = queue(1)[0]["claims_canary"]["reading"]
+    queue(1, first)
+    monkeypatch.setattr(claims, "CANARY_SOURCES", 1)
+    pending, _ = queue(2)
+    queue(1, first)
+    again, sent = queue(2)
+    assert (again["claims_canary"], sent) == (pending["claims_canary"], [])
+
+
+def test_an_unreadable_store_fails_the_stage_before_any_claim_call(tmp_path, monkeypatch):
+    models, _ = chat(JOINED)
+    claim_queue(tmp_path, {"a": DOCUMENT}, models)
+    store, read_text = tmp_path / graph.CLAIM_STORE, Path.read_text
+
+    def refused(path, *args, **kwargs):
+        if path == store:
+            raise PermissionError(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", refused)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    models, sent = chat(JOINED)
+    with pytest.raises(PermissionError):
+        claim_queue(tmp_path, {"a": DOCUMENT}, models)
+    assert sent["claims"] == []
+
+
+def test_a_sample_stopped_and_resumed_reports_what_an_uninterrupted_one_does(tmp_path, monkeypatch):
+    base, records, reports = claims.PROMPT, {"a": DOCUMENT, "b": DOCUMENT}, []
+    for stopped in (False, True):
+        root = tmp_path / str(stopped)
+        root.mkdir()
+        monkeypatch.setattr(claims, "PROMPT", base)
+        monkeypatch.setattr(claims, "MIN_QUOTE", 8)
+        claim_queue(root, records, chat(JOINED)[0])
+        monkeypatch.setattr(claims, "PROMPT", base + "\n")
+        monkeypatch.setattr(claims, "MIN_QUOTE", 100)
+        if stopped:
+            def stop_at_b(prompt, system):
+                if prompt.splitlines()[1] == "b":
+                    raise Stopped
+                return JOINED(prompt, system)
+
+            with pytest.raises(Stopped):
+                claim_queue(root, records, chat(stop_at_b)[0])
+        reports.append(claim_queue(root, records, chat(JOINED)[0])["claims_canary"]["previous"])
+    assert reports[0] == reports[1]
 
 
 def test_first_build_has_no_claim_canary(tmp_path, profile, monkeypatch):
