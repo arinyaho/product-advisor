@@ -614,8 +614,7 @@ async def build_batch(root, request, *, profile=None, parallelism=1, workspace_s
 
         claimed, counts, failure = await project_claims.extract(corpus, rag, models, nodes, store, requested, parallelism,
                                                                 report, build_id, accept_canary)
-        if not counts["claims_status"]:
-            private_textbooks.write(root / CLAIMS, claimed)
+        private_textbooks.write(root / CLAIMS, claimed)
         if failure:
             record_failure(root, "build-batch", json.dumps(failure))
         return {"claim_stage": claimed["stage"], **counts}
@@ -648,7 +647,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         raise ValueError("Candidate already exists")
     temporary = root / (".ready-" + uuid4().hex)
     config_file = root / "model-config.json"
-    completed = False
+    published = False
     models = None
     try:
         if profile is None:
@@ -677,9 +676,6 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
                 if claim is not None:
                     with context.stage("claims"):
                         counts.update(await claim(corpus, rag, models, nodes))
-                if counts.get("claims_status"):
-                    completed = True
-                    return counts
                 # The Projects list fails alone, so search still gets the new generation; its list answers
                 # project_evidence_missing and the failure log beside the generation says why.
                 try:
@@ -694,7 +690,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
         with temporary.open("x", encoding="utf-8") as stream:
             json.dump(counts, stream)
         temporary.replace(root / "ready.json")
-        completed = True
+        published = True
         return counts
     except (ModelSettingsFailure, BuildProcessRestart, project_claims.InvalidCanary):
         raise
@@ -704,7 +700,7 @@ async def build_generation(root, revision, source, *, previous=None, profile=Non
                            "" if detail else failure_frames(error)) from None
     finally:
         temporary.unlink(missing_ok=True)
-        if not completed:
+        if not published:
             shutil.rmtree(index, ignore_errors=True)
             (root / CLAIMS).unlink(missing_ok=True)
             (root / PROJECT_EVIDENCE).unlink(missing_ok=True)
@@ -894,14 +890,8 @@ async def serve_builds(folder, settings_root, parallelism, workspace_sources, re
                     raise BuildProcessRestart("previous_not_last_completed")
                 root = private_root(Path(value))
                 profile = configured_profile(settings_root) if settings_root is not None else None
-                result = await build_batch(root, request, profile=profile, parallelism=parallelism,
-                                           workspace_sources=workspace_sources, kept=kept)
-                reply(result)
-                if result.get("claims_status"):
-                    if kept.rag:
-                        await context.stop_model_calls(kept.rag)
-                    kept, last = context.KeptEngine(), None
-                    continue
+                reply(await build_batch(root, request, profile=profile, parallelism=parallelism,
+                                        workspace_sources=workspace_sources, kept=kept))
                 last, kept.changed = root, False
             except Exception as error:
                 reply(failure(root, "build-batch", error))
