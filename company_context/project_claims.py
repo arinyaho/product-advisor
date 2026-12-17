@@ -165,7 +165,7 @@ Write an amount as a whole number of 원, converting 천원, 만원, 백만원 o
 - annual_budget: one year's budget, one per year (연차), as {"year": N, "start": date or null, "end": date or null, "amount": amount}, only when the quote states the year as N차년도 or N년차, or a calendar year with its 연차 as 2027(2차), 2026년도(1차) or 1차(2026), and no other year.
 - deadline: a date by which something for the project must still be done as of the source (submission, report, delivery, payment or end), as {"date": date, "what": the obligation as written}. 제출기한: 2027-03-31 gives "제출기한". Never report an event that happened, a survey reply (설문 회신일), ceremony (시상식) or quotation date (견적일).
 - participant_org: always report each organization with a stated participant role, even if it performs or supplies the work. Give {"name": name, "role": role} with 주관, 공동, 위탁, 수요처, 협력 (협력기관) or 참여 (참여기관). Read each value by its column. A category cell (구분, 항목, 비목) is never an organization. 수요처 uses or buys the result. A supplier or vendor the company buys from (공급사, 견적 업체) is never 수요처.
-- performer: add a row only for explicit performance or supply (수행기관, 공급사, 협력사). It never replaces participant_org. Quote the action and subject. For 가온소프트가 솔루션을 공급한다 give {"name": "가온소프트", "author": false}. For first-person work (당사, 우리, 저희, as in 당사가 PoC를 수행한다) give {"name": null, "author": true}. Never guess the author's name.
+- performer: add a row only for explicit performance or supply (수행기관, 공급사, 협력사). It never replaces participant_org. Quote the role or action and its subject. For 가온소프트가 솔루션을 공급한다 give {"name": "가온소프트", "author": false}. For first-person work (당사, 우리, 저희, as in 당사가 PoC를 수행한다) give {"name": null, "author": true}. Never guess the author's name.
 - researcher: one row of a researcher table (참여연구원), as {"name": name, "org": the organization (소속기관) or null, "role": "책임" for a 연구책임자, 공동연구책임자 or 위탁연구책임자 and "참여" for any other researcher, "rate": the participation rate in percent (30 for 0.30 where no % is written) or null, "start": date or null, "end": date or null}.
 - manager: the project lead as {"name": name without title, "org": their organization as written in the same quote or null}. Include leads from other organizations. (PM) 가온진흥원 사업기획팀 홍가온 연구원 gives {"name": "홍가온", "org": "가온진흥원"}. Require an explicit lead role (PM, PL, 사업책임자), never a contact or task owner alone. After a handover report the new PM.
 - document: what this source is, as {"kind": "proposal", "agreement_plan" (협약서 or 협약 사업계획서), "change_approval" (변경 승인) or "other", "date": the document's date or null}, quoting the sentence that names the kind (제안서, 신청서, 협약, 사업계획서, 변경 승인, 변경 협약), with the date when it states one; when the date stands on another line, as on a cover page, add a second document claim with the same kind that quotes the date's line.
@@ -688,15 +688,18 @@ def checked(row, source, window, corpus, names) -> Claim | None:
     minimum = {"manager": 7, "kind": 4}.get(attribute, MIN_QUOTE)
     if len(quote) < minimum or EXCLUDED.search(quote):
         return None
-    contents = {number: rendered(corpus, corpus.chunks[chunk_id]["text"]) for number, chunk_id in window.items()}
-    texts = {number: normal(content) for number, content in contents.items()}
-    if quote not in texts[chunk]:
-        matches = [number for number, text in texts.items() if quote in text]
-        if len(matches) != 1:
+    content = rendered(corpus, corpus.chunks[window[chunk]]["text"])
+    if quote not in normal(content):
+        others = [number for number in window if number != chunk
+                  and quote in normal(rendered(corpus, corpus.chunks[window[number]]["text"]))]
+        if len(others) != 1:
             return None
-        chunk = matches[0]
-    held = texts[chunk]
-    if (past_row(contents[chunk], quote)
+        chunk = others[0]
+        content = rendered(corpus, corpus.chunks[window[chunk]]["text"])
+    held = normal(content)
+    texts = ({number: normal(rendered(corpus, corpus.chunks[chunk_id]["text"])) for number, chunk_id in window.items()}
+             if attribute in AMOUNTS else {})
+    if (past_row(content, quote)
             or unit_quote is not None and all(unit_quote not in text for text in texts.values())
             or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}")):
         return None
