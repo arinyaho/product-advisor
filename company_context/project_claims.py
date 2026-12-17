@@ -1233,10 +1233,6 @@ class Filed(NamedTuple):
 
 def filing(claim: Claim) -> Filed:
     attribute, value = claim.attribute, claim.value
-    # Earlier entries remain visible while the new prompt rereads sources in batches.
-    if attribute == "manager" and isinstance(value, str):
-        value = {"name": value, "org": None}
-        claim = claim._replace(value=value)
     if attribute in ("participant_org", "org_budget", "performer"):
         own = own_key(value["name"]) if value["name"] else None
     else:

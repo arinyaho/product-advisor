@@ -3615,7 +3615,6 @@ def test_manager_affiliation(tmp_path, profile, path):
         assert kept("manager", pm, quote) == pm
         assert kept("manager", pm, "PM: 홍가온") == pm | {"org": None}
         assert kept("manager", pm, "담당자 가온진흥원 홍가온") is None
-        assert claims.filing(claims.Claim("s", "c", FORMAL, "manager", "홍가온", quote)).value == pm | {"org": None}
     else:
         earlier = {"name": "이나래", "org": "나래소프트"}
         [project] = role_projects(tmp_path, profile, FORMAL, FUNDED[1:], ("manager", earlier, "PM 나래소프트 이나래"),
