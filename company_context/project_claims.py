@@ -436,7 +436,7 @@ def rewrite(store, held):
     journal(store).unlink(missing_ok=True)
 
 
-def save(store, read, failed, requested, *, canary=None, accepted=None):
+def save(store, read, failed, requested, *, canary=None, accepted=None, discarded=None):
     with locked(store):
         held = merged(load(store), read, failed)
         if canary:
@@ -445,6 +445,8 @@ def save(store, read, failed, requested, *, canary=None, accepted=None):
             held["accepted"] = accepted
             if held["canary"] and held["canary"]["reading"] == accepted:
                 held["canary"] = None
+        elif discarded is not None and held["canary"] == discarded:
+            held["canary"] = None
         for part in ("entries", "failures"):
             held[part] = {source: value for source, value in held[part].items() if source in requested}
         rewrite(store, held)
@@ -552,10 +554,14 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             try_write(record, store, {source: entry}, {source: kept[source]} if source in kept else {}, run)
 
     baseline = entries | read
+    discarded = None
     if pending and pending["stage"] != current:
         before = {source: sample for source, sample in pending["before"].items()
                   if baseline.get(source, {}).get("read") == reading}
-        pending = canary_report(reading, before, baseline, pending["failed_sources"]) if before else None
+        if before:
+            pending = canary_report(reading, before, baseline, pending["failed_sources"])
+        else:
+            discarded, pending = pending, None
 
     def order(source):
         return (failures.get(source, {}).get("failed_at", ""), priority(corpus.records[source], named[source]),
@@ -676,7 +682,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
                                "counts": Counter(claim["attribute"] for claim in baseline[source]["claims"])}
                       for source in sampled}
             pending = canary_report(reading, before, read, failed)
-    save(store, read, kept | failed, requested, canary=pending, accepted=accept_canary)
+    save(store, read, kept | failed, requested, canary=pending, accepted=accept_canary, discarded=discarded)
     entries |= read
     failing = failures | failed
     checked_now = {source: {field: value for field, value in entries[source].items() if field not in ("replies", "names_changed_at")}

@@ -3977,6 +3977,35 @@ def test_old_pending_sample_is_replaced(tmp_path, monkeypatch):
     assert fresh["unreadable_sources"] == []
 
 
+def test_stage_recheck_discards_a_pending_sample_even_when_its_source_returns(tmp_path, monkeypatch):
+    records = {"doc": DOCUMENT}
+    models, _ = chat(JOINED)
+    claim_queue(tmp_path, records, models)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    assert claim_queue(tmp_path, records, models)["claims_canary"]["sampled_sources"] == 1
+
+    monkeypatch.setattr(claims, "CODE", "changed")
+    unnamed = {"doc": DOCUMENT | {"text": "No project names"}}
+    assert claim_queue(tmp_path, unnamed, models)["claims_canary"] is None
+    assert claim_queue(tmp_path, records, models)["claims_canary"] is None
+    assert claims.load(tmp_path / graph.CLAIM_STORE)["canary"] is None
+
+
+def test_discarding_a_sample_preserves_another_readings_replacement(tmp_path, monkeypatch):
+    records = {"doc": DOCUMENT}
+    models, _ = chat(JOINED)
+    claim_queue(tmp_path, records, models)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    discarded = claim_queue(tmp_path, records, models)["claims_canary"]
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    replacement = claim_queue(tmp_path, records, models)["claims_canary"]
+    assert replacement["reading"] != discarded["reading"]
+
+    store = tmp_path / graph.CLAIM_STORE
+    claims.save(store, {}, {}, set(records), discarded=discarded)
+    assert claims.load(store)["canary"] == replacement
+
+
 def test_pending_sample_rechecks_counts_without_calls(tmp_path, monkeypatch):
     records = {"doc": DOCUMENT}
     models, sent = chat(JOINED)
