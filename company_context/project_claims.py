@@ -58,6 +58,14 @@ MONTH_END = re.compile(r"(?<![0-9])(?:" + WRITTEN_YEAR + r"\s*(?:년도?|[./-])\
 ORDINAL = re.compile(r"(?<![0-9])([0-9]{1,2})\s*(?:차\s*[연년]도|년차|년\s+차" + WORD_END + r")"
                      r"|(?<![0-9])[0-9]{4}\s*(?:년도?)?\s*\(\s*([0-9]{1,2})\s*차"
                      r"|(?<![0-9])([0-9]{1,2})\s*차\s*\(\s*[0-9]{4}\s*(?:년도?)?\s*\)")
+UNIT_HEADER_YEAR = re.compile(
+    r"(?<![0-9])(?:"
+    r"[0-9]{1,2}\s*(?:차\s*[연년]도|년차|년\s+차" + WORD_END + r")"
+    r"|(?:19|20)[0-9]{2}\s*(?:년도\s*)?\(\s*[0-9]{1,2}\s*차\s*\)"
+    r"|(?:19|20)[0-9]{2}\s*년도\s*\(\s*[0-9]{1,2}\s*차\s*년도\s*\)"
+    r"|[0-9]{1,2}\s*차\s*\(\s*(?:19|20)[0-9]{2}\s*(?:년도\s*)?\)"
+    r")"
+)
 # A quote about one year: one that states a 연차, or 당해연도 or 연차, but not 연차별 협약, 연차평가, 연차보고서, 연차점검 or
 # 연차 실적, which recur each year of a whole period.
 ANNUAL = re.compile(ORDINAL.pattern + r"|당해\s*[연년]도|연차(?!\s*(?:별|평가|보고|점검|실적))")
@@ -271,8 +279,42 @@ def stage_for_read(read):
     return context.digest({"read": read, "code": CODE, "evidence": EVIDENCE_FORMAT})
 
 
+def fold_breaks(text):
+    return re.sub(r"<br\s*/?>", " ", unicodedata.normalize("NFKC", text), flags=re.I)
+
+
 def normal(text):
-    return " ".join(unicodedata.normalize("NFKC", text).split())
+    return " ".join(fold_breaks(text).split())
+
+
+def exact_text(text):
+    lines = [line for line in fold_breaks(text).splitlines() if line.strip()]
+    inner_pipes = [
+        None if "\t" in line or line.strip().startswith("|") or line.strip().endswith("|") else line.count("|")
+        for line in lines
+    ]
+    parts = []
+    previous_table = False
+    for index, line in enumerate(lines):
+        folded = " ".join(line.split())
+        count = inner_pipes[index]
+        table = count is None or (count > 0 and (
+            (index > 0 and inner_pipes[index - 1] == count)
+            or (index + 1 < len(lines) and inner_pipes[index + 1] == count)
+        ))
+        if parts:
+            parts.append("\n" if table or previous_table else " ")
+        parts.append(folded)
+        previous_table = table
+    return "".join(parts)
+
+
+def exact_matches(text, quote, *, whole=False):
+    """Find overlapping occurrences without cutting a number or its unit."""
+    left = r"(?<![0-9])(?<![0-9][.,])" if quote[:1].isdigit() else ""
+    right = rf"(?![0-9]|[.,][0-9]|[십백천만억조원]|(?= ){SPACED.pattern})" if quote[-1:].isdigit() else ""
+    end = r"(?:$|[\s|])" if whole else ""
+    return re.finditer(rf"{left}(?={re.escape(quote)}{right}{end})", exact_text(text))
 
 
 def cells(line):
@@ -281,8 +323,6 @@ def cells(line):
 
 
 def matching_lines(text, quote):
-    if len(quote.splitlines()) != 1:
-        return
     wanted = cells(quote)
     size = len(wanted)
     if size < 2:
@@ -296,7 +336,8 @@ def matching_lines(text, quote):
 
 
 def states(text, quote):
-    return normal(quote) in normal(text) or next(matching_lines(text, quote), None) is not None
+    quote = normal(quote)
+    return next(exact_matches(text, quote), None) is not None or next(matching_lines(text, quote), None) is not None
 
 
 def before_line(text, index):
@@ -845,12 +886,13 @@ def checked(row, source, window, corpus, names) -> Claim | None:
             return [chunk]
         return [number for number in window if number != chunk and matches(content(number))]
 
-    exact = matching_chunks(lambda text: quote in normal(text))
+    exact = matching_chunks(lambda text: next(exact_matches(text, quote), None) is not None)
     if exact:
         if len(exact) != 1:
             return None
         chunk = exact[0]
-        prefix = normal(content(chunk)).partition(quote)[0]
+        match = next(exact_matches(content(chunk), quote))
+        prefix = normal(match.string[:match.start()])
     else:
         relaxed = matching_chunks(lambda text: next(matching_lines(text, original), None) is not None)
         if len(relaxed) != 1:
@@ -862,10 +904,15 @@ def checked(row, source, window, corpus, names) -> Claim | None:
         quote = " | ".join(cells(original))
         line, earlier = lines[0]
         prefix = normal(f"{before_line(content(chunk), line)} {earlier}")
-    if (past_row(content(chunk), quote)
-            or unit_quote is not None and not any(states(content(number), unit) for number in window)
-            or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}")):
+    if past_row(content(chunk), quote) or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}"):
         return None
+    if unit_quote:
+        number = value.get("amount") if isinstance(value, dict) else value
+        said = attached(undated(UNIT_HEADER_YEAR.sub(" ", quote)))
+        if type(number) is int and number in written_amounts(said) and not unitless_numbers(said):
+            unit_quote = None
+        elif not any(states(content(number), unit) for number in window):
+            return None
     try:
         scale = 1
         if attribute in AMOUNTS:
@@ -1026,13 +1073,21 @@ def won(expression):
     return sum(value * scale for value, scale in parts)
 
 
+def written_amounts(said):
+    return {won(expression) for expression in AMOUNT.findall(said)}
+
+
+def unitless_numbers(said):
+    return UNITLESS.findall(AMOUNT.sub(" ", said))
+
+
 def amount(value, quote):
     said = attached(undated(quote.text))
     if FOREIGN_CURRENCY.search(said):
         raise Unstated
-    stated = {won(expression) for expression in AMOUNT.findall(said)}
+    stated = written_amounts(said)
     if quote.scale is not None:
-        stated |= {Decimal(number.replace(",", "")) * quote.scale for number in UNITLESS.findall(AMOUNT.sub(" ", said))}
+        stated |= {Decimal(number.replace(",", "")) * quote.scale for number in unitless_numbers(said)}
     if type(value) is not int or value <= 0 or value not in stated:
         raise Unstated
     return value
@@ -1457,7 +1512,7 @@ class Evidence(NamedTuple):
 
 def place(corpus, claim):
     content = rendered(corpus, corpus.chunks[claim.chunk_id]["text"])
-    exact = re.finditer(rf"(?={re.escape(claim.quote)}(?:$|[\s|]))", normal(content))
+    exact = exact_matches(content, claim.quote, whole=True)
     offset = max((match.start() for match in exact), default=-1)
     last = max((line for line, _ in matching_lines(content, claim.quote)), default=None)
     if last is not None:
