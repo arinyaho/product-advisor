@@ -4380,7 +4380,7 @@ def test_a_cell_break_matches_whitespace(tag, space):
 
 @pytest.mark.parametrize("boundary", [" |\n| ", "\n"])
 def test_an_exact_quote_cannot_join_two_source_rows(boundary):
-    source = f"가온소프트 | 100만원{boundary}나래소프트 | 200만원"
+    source = f"| 가온소프트 | 100만원{boundary}나래소프트 | 200만원 |"
     quote = f"100만원{boundary}나래소프트"
     assert kept_in([source], "org_budget", {"name": "나래소프트", "amount": 1_000_000}, quote) is None
 
@@ -4582,3 +4582,68 @@ def test_two_matches_on_one_line_identify_one_budget_row():
 def test_an_ellipsis_in_an_unused_unit_quote_also_invalidates_the_claim():
     quote = "발주처 | 가온진흥원"
     assert kept_in([quote], "client", "가온진흥원", quote, "⋯") is None
+
+
+@pytest.mark.parametrize(("text", "quote"), [
+    ("가온소프트\t100만원\n나래소프트\t200만원", "100만원 나래소프트"),
+    ("｜가온소프트｜100만원｜\n｜나래소프트｜200만원｜", "100만원| |나래소프트"),
+], ids=["tabs", "full-width-pipes"])
+def test_exact_budget_cannot_cross_extracted_rows(text, quote):
+    assert claim_in([text], "org_budget", {"name": "나래소프트", "amount": 1_000_000}, quote) is None
+
+
+def test_an_internal_pipe_allows_multiline_prose():
+    source = "사업명: 가온 Alpha|Beta\n플랫폼 개발"
+    name = "가온 Alpha|Beta 플랫폼 개발"
+    assert kept_in([source], "formal_name", name, f"사업명: {name}") == name
+
+
+@pytest.mark.parametrize("suffix", ["만원", " 천원", "0", ",000", ".5"])
+def test_exact_budget_cannot_end_inside_an_amount(suffix):
+    quote = "총사업비 합계 | 1,500"
+    source = f"| {quote}{suffix} |"
+    assert claim_in([source], "total_budget", 1500, quote) is None
+    assert not claims.states(source, quote)
+
+
+@pytest.mark.parametrize("prefix", ["1", "1,", "1."])
+def test_exact_budget_cannot_start_inside_an_amount(prefix):
+    quote = "500원 | 총사업비 합계"
+    assert claim_in([f"| {prefix}{quote} |"], "total_budget", 500, quote) is None
+
+
+def test_explicit_amount_still_rejects_a_bid_header():
+    header = "투찰금액(원)"
+    quote = "가온소프트 | 1,350,000원"
+    assert claim_in([f"{header}\n| {quote} |"], "org_budget", {"name": "가온소프트", "amount": 1_350_000}, quote, header) is None
+
+
+def test_another_explicit_amount_cannot_excuse_an_unstated_header():
+    quote = "나래랩 | 100 | 가온소프트 | 100만원"
+    source = f"(단위: 천원)\n| {quote} |"
+    assert claim_in([source], "org_budget", {"name": "나래랩", "amount": 1_000_000}, quote, "(단위: 만원)") is None
+
+
+def test_a_cross_row_repeat_cannot_outrank_a_manager_handover():
+    first = "PM | 홍가온 | 가온소프트"
+    last = "| PM | | 홍가온 | 나래랩 |"
+    text = f"| 담당자 |\n\n| {first} |\n\n{last}\n| PM | 홍가온 |\n가온소프트 |"
+    corpus = SimpleNamespace(people={}, source_chunks={"source": ["chunk-1"]}, chunks={"chunk-1": {"text": text}},
+                             records={"source": {"occurred_at": None, "updated_at": None}})
+    managers = [claim_in([text], "manager", {"name": "홍가온", "org": org}, f"PM | 홍가온 | {org}")
+                for org in ("가온소프트", "나래랩")]
+    assert max(managers, key=lambda claim: claims.place(corpus, claim)).value["org"] == "나래랩"
+    assert claims.place(corpus, managers[0])[2] == claims.normal(text).index(first)
+    assert claims.place(corpus, managers[1])[2] == claims.normal(text).index(last)
+
+
+def test_a_cut_number_does_not_set_the_prefix_for_a_later_valid_match():
+    quote = "총사업비 합계 | 1,500"
+    source = f"(단위: 원)\n| {quote}만원 |\n(단위: 천원)\n| {quote} |"
+    assert kept_in([source], "total_budget", 1_500_000, quote, "(단위: 천원)") == 1_500_000
+
+
+def test_a_date_leaves_an_explicit_amount_independent_of_the_header():
+    quote = "2026년 4월 1일 | 총사업비 | 100만원"
+    claim = claim_in([quote], "total_budget", 1_000_000, quote, "(단위: 천원)")
+    assert claim is not None and claim.unit_quote is None

@@ -276,8 +276,27 @@ def normal(text):
 
 
 def exact_text(text):
-    blocks = groupby(text.splitlines(), key=lambda line: "|" in line)
-    return "\n".join("\n".join(map(normal, lines)) if table else normal(" ".join(lines)) for table, lines in blocks)
+    parts = []
+    previous_table = False
+    for line in unicodedata.normalize("NFKC", text).splitlines():
+        folded = normal(line)
+        if not folded:
+            continue
+        table = "\t" in line or line.strip().startswith("|") or line.strip().endswith("|")
+        if parts:
+            # Keep offsets aligned with normal(text), including across blank lines.
+            parts.append("\n" if table or previous_table else " ")
+        parts.append(folded)
+        previous_table = table
+    return "".join(parts)
+
+
+def exact_matches(text, quote, *, whole=False):
+    """Find overlapping occurrences without cutting a number or its unit."""
+    left = r"(?<![0-9])(?<![0-9][.,])" if quote[:1].isdigit() else ""
+    right = r"(?![0-9]|[.,][0-9]| *[십백천만억조원])" if quote[-1:].isdigit() else ""
+    end = r"(?:$|[\s|])" if whole else ""
+    return re.finditer(rf"{left}(?={re.escape(quote)}{right}{end})", exact_text(text))
 
 
 def cells(line):
@@ -300,7 +319,7 @@ def matching_lines(text, quote):
 
 def states(text, quote):
     quote = normal(quote)
-    return quote in exact_text(text) or next(matching_lines(text, quote), None) is not None
+    return next(exact_matches(text, quote), None) is not None or next(matching_lines(text, quote), None) is not None
 
 
 def before_line(text, index):
@@ -849,12 +868,13 @@ def checked(row, source, window, corpus, names) -> Claim | None:
             return [chunk]
         return [number for number in window if number != chunk and matches(content(number))]
 
-    exact = matching_chunks(lambda text: quote in exact_text(text))
+    exact = matching_chunks(lambda text: next(exact_matches(text, quote), None) is not None)
     if exact:
         if len(exact) != 1:
             return None
         chunk = exact[0]
-        prefix = normal(exact_text(content(chunk)).partition(quote)[0])
+        match = next(exact_matches(content(chunk), quote))
+        prefix = normal(match.string[:match.start()])
     else:
         relaxed = matching_chunks(lambda text: next(matching_lines(text, original), None) is not None)
         if len(relaxed) != 1:
@@ -866,14 +886,15 @@ def checked(row, source, window, corpus, names) -> Claim | None:
         quote = " | ".join(cells(original))
         line, earlier = lines[0]
         prefix = normal(f"{before_line(content(chunk), line)} {earlier}")
+    if past_row(content(chunk), quote) or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}"):
+        return None
     if unit_quote:
         number = value.get("amount") if isinstance(value, dict) else value
-        if type(number) is int and number in written_amounts(attached(undated(quote))):
+        said = attached(undated(quote))
+        if type(number) is int and number in written_amounts(said) and not unitless_numbers(said):
             unit_quote = None
-    if (past_row(content(chunk), quote)
-            or unit_quote is not None and not any(states(content(number), unit) for number in window)
-            or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}")):
-        return None
+        elif not any(states(content(number), unit) for number in window):
+            return None
     try:
         scale = 1
         if attribute in AMOUNTS:
@@ -1038,13 +1059,17 @@ def written_amounts(said):
     return {won(expression) for expression in AMOUNT.findall(said)}
 
 
+def unitless_numbers(said):
+    return UNITLESS.findall(AMOUNT.sub(" ", said))
+
+
 def amount(value, quote):
     said = attached(undated(quote.text))
     if FOREIGN_CURRENCY.search(said):
         raise Unstated
     stated = written_amounts(said)
     if quote.scale is not None:
-        stated |= {Decimal(number.replace(",", "")) * quote.scale for number in UNITLESS.findall(AMOUNT.sub(" ", said))}
+        stated |= {Decimal(number.replace(",", "")) * quote.scale for number in unitless_numbers(said)}
     if type(value) is not int or value <= 0 or value not in stated:
         raise Unstated
     return value
@@ -1469,7 +1494,7 @@ class Evidence(NamedTuple):
 
 def place(corpus, claim):
     content = rendered(corpus, corpus.chunks[claim.chunk_id]["text"])
-    exact = re.finditer(rf"(?={re.escape(claim.quote)}(?:$|[\s|]))", normal(content))
+    exact = exact_matches(content, claim.quote, whole=True)
     offset = max((match.start() for match in exact), default=-1)
     last = max((line for line, _ in matching_lines(content, claim.quote)), default=None)
     if last is not None:
