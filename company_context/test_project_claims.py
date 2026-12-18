@@ -1407,16 +1407,19 @@ def test_projects_counts_a_partly_readable_source(tmp_path, profile, monkeypatch
     assert listed(root, models, profile, exclude=[document["source_id"]])["unreadable_sources"] == 0
 
 
-BLANK_REPLIES = ["", " \t\n", "```\n\n```", "```json\n \t\n```"]
+UNREADABLE_REPLIES = [
+    '[{"value": NaN}]', '{}\n{"value": Infinity}', '{"value": -Infinity}',
+    "", " \t\n", "```\n\n```", "```json\n \t\n```",
+]
 
 
-@pytest.mark.parametrize("reply", BLANK_REPLIES)
-def test_parse_blank_reply_as_unreadable(reply):
+@pytest.mark.parametrize("reply", UNREADABLE_REPLIES)
+def test_parse_rejects_unreadable_replies(reply):
     assert claims.parse(reply) is None
 
 
-@pytest.mark.parametrize("reply", BLANK_REPLIES)
-def test_blank_reply_is_unreadable_after_one_retry(tmp_path, profile, reply):
+@pytest.mark.parametrize("reply", UNREADABLE_REPLIES)
+def test_unreadable_reply_remains_unreadable_after_one_retry(tmp_path, profile, reply):
     models, sent = chat(lambda window, system: reply)
     root, _ = build(tmp_path, "generation", [DOCUMENT], models, profile)
     assert len(sent["claims"]) == 2 and sent["claims"][0] == sent["claims"][1]
@@ -4002,18 +4005,22 @@ def test_old_pending_sample_is_replaced(tmp_path, monkeypatch):
     assert fresh["unreadable_sources"] == []
 
 
-def test_stage_recheck_discards_a_pending_sample_even_when_its_source_returns(tmp_path, monkeypatch):
+@pytest.mark.parametrize("code_change", [False, True])
+def test_canary_discards_a_missing_sample_and_reads_a_new_source(tmp_path, monkeypatch, code_change):
     records = {"doc": DOCUMENT}
-    models, _ = chat(JOINED)
+    models, sent = chat(JOINED)
     claim_queue(tmp_path, records, models)
     monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
     assert claim_queue(tmp_path, records, models)["claims_canary"]["sampled_sources"] == 1
 
-    monkeypatch.setattr(claims, "CODE", "changed")
-    unnamed = {"doc": DOCUMENT | {"text": "No project names"}}
+    if code_change:
+        monkeypatch.setattr(claims, "CODE", "changed")
+    unnamed = {"new": DOCUMENT, "doc": DOCUMENT | {"text": "No project names"}}
+    sent["claims"].clear()
     assert claim_queue(tmp_path, unnamed, models)["claims_canary"] is None
-    assert claim_queue(tmp_path, records, models)["claims_canary"] is None
     assert claims.load(tmp_path / graph.CLAIM_STORE)["canary"] is None
+    assert len(sent["claims"]) == 1 and "new" in sent["claims"][0]
+    assert claim_queue(tmp_path, records, models)["claims_canary"] is None
 
 
 def test_discarding_a_sample_preserves_another_readings_replacement(tmp_path, monkeypatch):
@@ -4118,7 +4125,7 @@ def test_a_journal_line_without_a_run_id_is_applied(tmp_path):
     assert claims.load(store)["entries"] == {"a": {"read": "x"}}
 
 
-def test_accepting_the_accepted_reading_again_keeps_another_readings_pending_sample(tmp_path, monkeypatch):
+def test_canary_resamples_on_return_after_the_accepted_reading_replaced_the_sample(tmp_path, monkeypatch):
     base, records = claims.PROMPT, {"a": DOCUMENT, "b": DOCUMENT}
 
     def queue(version, accept=None):
@@ -4132,8 +4139,13 @@ def test_accepting_the_accepted_reading_again_keeps_another_readings_pending_sam
     monkeypatch.setattr(claims, "CANARY_SOURCES", 1)
     pending, _ = queue(2)
     queue(1, first)
+    store = tmp_path / graph.CLAIM_STORE
+    held = claims.load(store)
+    assert held["canary"] == pending["claims_canary"]
+    assert all(entry["read"] == first for entry in held["entries"].values())
     again, sent = queue(2)
-    assert (again["claims_canary"], sent) == (pending["claims_canary"], [])
+    assert len(sent) == 1
+    assert again["claims_canary"] == claims.load(store)["canary"] == pending["claims_canary"]
 
 
 def test_an_unreadable_store_fails_the_stage_before_any_claim_call(tmp_path, monkeypatch):

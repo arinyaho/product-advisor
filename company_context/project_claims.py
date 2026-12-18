@@ -392,7 +392,7 @@ def load(store) -> Store:
                 "canary": held.get("canary"), "accepted": held.get("accepted"), "folded": list(held.get("folded", []))}
     except (FileNotFoundError, ValueError, TypeError, KeyError):
         held = {"entries": {}, "failures": {}, "canary": None, "accepted": None, "folded": []}
-    if held["canary"] and not {"before", "stage", "unreadable_sources"} <= held["canary"].keys():
+    if held["canary"] and not {"before", "unreadable_sources"} <= held["canary"].keys():
         held["canary"] = None
     try:
         lines = journal(store).read_bytes().splitlines()
@@ -476,7 +476,7 @@ def canary_report(reading, before, read, failed):
             counts["after"] += after[attribute]
             if count and not after[attribute]:
                 counts["lost_sources"].append(source)
-    return {"reading": reading, "stage": stage_for_read(reading), "sampled_sources": len(before), "before": before,
+    return {"reading": reading, "sampled_sources": len(before), "before": before,
             "sampled_sources_by_reading": dict(sampled),
             "failed_sources": list(failed), "unreadable_sources": unreadable, "previous": previous}
 
@@ -555,7 +555,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
 
     baseline = entries | read
     discarded = None
-    if pending and pending["stage"] != current:
+    if pending:
         before = {source: sample for source, sample in pending["before"].items()
                   if baseline.get(source, {}).get("read") == reading}
         if before:
@@ -740,6 +740,9 @@ def claims_of(corpus, source, names, replies):
 
 
 def parse(reply):
+    def reject_constant(value):
+        raise ValueError(value)
+
     text = reply.strip()
     opening, _, body = text.partition("\n")
     if opening.strip().lower() in ("```", "```json"):
@@ -753,10 +756,10 @@ def parse(reply):
         return []
     try:
         if text.startswith("["):
-            rows = json.loads(text)
+            rows = json.loads(text, parse_constant=reject_constant)
         else:
             # A quote can hold U+2028, which splitlines() splits at.
-            rows = [json.loads(line) for line in text.split("\n") if line.strip()]
+            rows = [json.loads(line, parse_constant=reject_constant) for line in text.split("\n") if line.strip()]
     except (ValueError, RecursionError):
         return None
     return rows if all(isinstance(row, dict) for row in rows) else None
