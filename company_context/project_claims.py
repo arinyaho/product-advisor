@@ -58,7 +58,6 @@ MONTH_END = re.compile(r"(?<![0-9])(?:" + WRITTEN_YEAR + r"\s*(?:년도?|[./-])\
 ORDINAL = re.compile(r"(?<![0-9])([0-9]{1,2})\s*(?:차\s*[연년]도|년차|년\s+차" + WORD_END + r")"
                      r"|(?<![0-9])[0-9]{4}\s*(?:년도?)?\s*\(\s*([0-9]{1,2})\s*차"
                      r"|(?<![0-9])([0-9]{1,2})\s*차\s*\(\s*[0-9]{4}\s*(?:년도?)?\s*\)")
-# Only complete project years can be ignored when deciding whether a unit header is needed.
 UNIT_HEADER_YEAR = re.compile(
     r"(?<![0-9])(?:"
     r"[0-9]{1,2}\s*(?:차\s*[연년]도|년차|년\s+차" + WORD_END + r")"
@@ -304,7 +303,6 @@ def exact_text(text):
             or (index + 1 < len(lines) and inner_pipes[index + 1] == count)
         ))
         if parts:
-            # Keep offsets aligned with normal(text), including across blank lines.
             parts.append("\n" if table or previous_table else " ")
         parts.append(folded)
         previous_table = table
