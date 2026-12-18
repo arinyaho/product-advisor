@@ -271,18 +271,22 @@ def stage_for_read(read):
     return context.digest({"read": read, "code": CODE, "evidence": EVIDENCE_FORMAT})
 
 
+def fold_breaks(text):
+    return re.sub(r"<br\s*/?>", " ", unicodedata.normalize("NFKC", text), flags=re.I)
+
+
 def normal(text):
-    return " ".join(re.sub(r"<br\s*/?>", " ", unicodedata.normalize("NFKC", text), flags=re.I).split())
+    return " ".join(fold_breaks(text).split())
 
 
 def exact_text(text):
+    lines = [line for line in fold_breaks(text).splitlines() if line.strip()]
     parts = []
     previous_table = False
-    for line in unicodedata.normalize("NFKC", text).splitlines():
-        folded = normal(line)
-        if not folded:
-            continue
-        table = "\t" in line or line.strip().startswith("|") or line.strip().endswith("|")
+    for index, line in enumerate(lines):
+        folded = " ".join(line.split())
+        adjacent_pipe = (index > 0 and "|" in lines[index - 1]) or (index + 1 < len(lines) and "|" in lines[index + 1])
+        table = "\t" in line or folded.startswith("|") or folded.endswith("|") or ("|" in line and adjacent_pipe)
         if parts:
             # Keep offsets aligned with normal(text), including across blank lines.
             parts.append("\n" if table or previous_table else " ")
@@ -294,7 +298,7 @@ def exact_text(text):
 def exact_matches(text, quote, *, whole=False):
     """Find overlapping occurrences without cutting a number or its unit."""
     left = r"(?<![0-9])(?<![0-9][.,])" if quote[:1].isdigit() else ""
-    right = r"(?![0-9]|[.,][0-9]| *[십백천만억조원])" if quote[-1:].isdigit() else ""
+    right = rf"(?![0-9]|[.,][0-9]|[십백천만억조원]|(?= ){SPACED.pattern})" if quote[-1:].isdigit() else ""
     end = r"(?:$|[\s|])" if whole else ""
     return re.finditer(rf"{left}(?={re.escape(quote)}{right}{end})", exact_text(text))
 
@@ -890,7 +894,7 @@ def checked(row, source, window, corpus, names) -> Claim | None:
         return None
     if unit_quote:
         number = value.get("amount") if isinstance(value, dict) else value
-        said = attached(undated(quote))
+        said = attached(undated(ORDINAL.sub(" ", quote)))
         if type(number) is int and number in written_amounts(said) and not unitless_numbers(said):
             unit_quote = None
         elif not any(states(content(number), unit) for number in window):

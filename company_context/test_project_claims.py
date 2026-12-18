@@ -4380,7 +4380,7 @@ def test_a_cell_break_matches_whitespace(tag, space):
 
 @pytest.mark.parametrize("boundary", [" |\n| ", "\n"])
 def test_an_exact_quote_cannot_join_two_source_rows(boundary):
-    source = f"| 가온소프트 | 100만원{boundary}나래소프트 | 200만원 |"
+    source = f"가온소프트 | 100만원{boundary}나래소프트 | 200만원"
     quote = f"100만원{boundary}나래소프트"
     assert kept_in([source], "org_budget", {"name": "나래소프트", "amount": 1_000_000}, quote) is None
 
@@ -4598,7 +4598,7 @@ def test_an_internal_pipe_allows_multiline_prose():
     assert kept_in([source], "formal_name", name, f"사업명: {name}") == name
 
 
-@pytest.mark.parametrize("suffix", ["만원", " 천원", "0", ",000", ".5"])
+@pytest.mark.parametrize("suffix", ["만원", "천", "원", " 천원", " 만원", " 만원으로", "0", ",000", ".5"])
 def test_exact_budget_cannot_end_inside_an_amount(suffix):
     quote = "총사업비 합계 | 1,500"
     source = f"| {quote}{suffix} |"
@@ -4647,3 +4647,31 @@ def test_a_date_leaves_an_explicit_amount_independent_of_the_header():
     quote = "2026년 4월 1일 | 총사업비 | 100만원"
     claim = claim_in([quote], "total_budget", 1_000_000, quote, "(단위: 천원)")
     assert claim is not None and claim.unit_quote is None
+
+
+@pytest.mark.parametrize("pipe", ["｜", "|"])
+def test_inner_pipes_separate_budget_rows(pipe):
+    source = f"가온소프트{pipe}100<br>만원\n나래랩{pipe}200만원"
+    value = {"name": "나래랩", "amount": 1_000_000}
+    assert kept_in([source], "org_budget", value, "100 만원 나래랩") is None
+
+
+@pytest.mark.parametrize("gap", ["\n \n", "\r\n<br />\r\n"])
+def test_inner_pipe_rows_keep_offsets_across_blank_lines(gap):
+    source = f"앞말\n가온소프트｜100{gap}나래랩｜200\n뒷말"
+    assert claims.exact_text(source) == "앞말\n가온소프트|100\n나래랩|200\n뒷말"
+    assert len(claims.exact_text(source)) == len(claims.normal(source))
+
+
+@pytest.mark.parametrize("marker", ["1차년도", "1년차", "2026년도(1차)", "1차(2026)"])
+def test_year_marker_leaves_an_explicit_amount_independent_of_the_header(marker):
+    quote = f"{marker} 연구개발비: 5억원"
+    value = {"year": 1, "start": None, "end": None, "amount": 500_000_000}
+    claim = claim_in([quote], "annual_budget", value, quote, "(단위: 천원)")
+    assert claim is not None and claim.value == value and claim.unit_quote is None
+
+
+@pytest.mark.parametrize("word", ["조정", "천안캠퍼스"])
+def test_a_spaced_word_after_a_number_is_not_a_unit(word):
+    quote = "총사업비 합계 1,500"
+    assert kept_in([f"{quote} {word}"], "total_budget", 1500, quote) == 1500
