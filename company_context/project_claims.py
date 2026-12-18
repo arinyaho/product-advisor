@@ -272,7 +272,12 @@ def stage_for_read(read):
 
 
 def normal(text):
-    return " ".join(unicodedata.normalize("NFKC", text).split())
+    return " ".join(re.sub(r"<br\s*/?>", " ", unicodedata.normalize("NFKC", text), flags=re.I).split())
+
+
+def exact_text(text):
+    blocks = groupby(text.splitlines(), key=lambda line: "|" in line)
+    return "\n".join("\n".join(map(normal, lines)) if table else normal(" ".join(lines)) for table, lines in blocks)
 
 
 def cells(line):
@@ -281,8 +286,6 @@ def cells(line):
 
 
 def matching_lines(text, quote):
-    if len(quote.splitlines()) != 1:
-        return
     wanted = cells(quote)
     size = len(wanted)
     if size < 2:
@@ -296,7 +299,8 @@ def matching_lines(text, quote):
 
 
 def states(text, quote):
-    return normal(quote) in normal(text) or next(matching_lines(text, quote), None) is not None
+    quote = normal(quote)
+    return quote in exact_text(text) or next(matching_lines(text, quote), None) is not None
 
 
 def before_line(text, index):
@@ -845,12 +849,12 @@ def checked(row, source, window, corpus, names) -> Claim | None:
             return [chunk]
         return [number for number in window if number != chunk and matches(content(number))]
 
-    exact = matching_chunks(lambda text: quote in normal(text))
+    exact = matching_chunks(lambda text: quote in exact_text(text))
     if exact:
         if len(exact) != 1:
             return None
         chunk = exact[0]
-        prefix = normal(content(chunk)).partition(quote)[0]
+        prefix = normal(exact_text(content(chunk)).partition(quote)[0])
     else:
         relaxed = matching_chunks(lambda text: next(matching_lines(text, original), None) is not None)
         if len(relaxed) != 1:
@@ -862,6 +866,10 @@ def checked(row, source, window, corpus, names) -> Claim | None:
         quote = " | ".join(cells(original))
         line, earlier = lines[0]
         prefix = normal(f"{before_line(content(chunk), line)} {earlier}")
+    if unit_quote:
+        number = value.get("amount") if isinstance(value, dict) else value
+        if type(number) is int and number in written_amounts(attached(undated(quote))):
+            unit_quote = None
     if (past_row(content(chunk), quote)
             or unit_quote is not None and not any(states(content(number), unit) for number in window)
             or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}")):
@@ -1026,11 +1034,15 @@ def won(expression):
     return sum(value * scale for value, scale in parts)
 
 
+def written_amounts(said):
+    return {won(expression) for expression in AMOUNT.findall(said)}
+
+
 def amount(value, quote):
     said = attached(undated(quote.text))
     if FOREIGN_CURRENCY.search(said):
         raise Unstated
-    stated = {won(expression) for expression in AMOUNT.findall(said)}
+    stated = written_amounts(said)
     if quote.scale is not None:
         stated |= {Decimal(number.replace(",", "")) * quote.scale for number in UNITLESS.findall(AMOUNT.sub(" ", said))}
     if type(value) is not int or value <= 0 or value not in stated:

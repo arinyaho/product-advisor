@@ -4364,10 +4364,34 @@ def test_a_merged_budget_row_takes_the_unit_of_its_merged_header():
     assert kept_in([text], "total_budget", 1500000, "총사업비 | 1,500", "예산 | (단위: 천원)") == 1500000
 
 
-def test_rechecking_a_stored_reply_recovers_a_merged_row_without_a_call(tmp_path):
-    records = {"doc": DOCUMENT | {"text": f"{FORMAL}\n{PARTICIPANT_ROW}"}}
-    reply = json.dumps({"chunk": 1, "project": FORMAL, "attribute": "participant_org", "value": JOINT,
-                        "quote": PARTICIPANT_QUOTE})
+def test_an_amount_with_its_own_unit_ignores_a_missing_header():
+    source = "| 5. 사 업 비 | o 총과제비 : 250,000 천원<br>- 정부출연금 : 200,000 천원 |"
+    claim = claim_in([source], "total_budget", 250_000_000, "o 총과제비 : 250,000 천원", "(단위: 천원)")
+    assert claim and claim.value == 250_000_000
+    assert claim.unit_quote is None
+
+
+@pytest.mark.parametrize(("tag", "space"), [("<br>", " "), ("<BR/>", "\n"), ("<Br />", " ")])
+def test_a_cell_break_matches_whitespace(tag, space):
+    row = f"| 12)공동연구기관{tag}(해당 시) | 가온소프트 | 홍가온 |"
+    quote = f"12)공동연구기관{space}(해당 시) | 가온소프트 | 홍가온"
+    assert kept_in([row], "participant_org", JOINT, quote) == JOINT
+
+
+@pytest.mark.parametrize("boundary", [" |\n| ", "\n"])
+def test_an_exact_quote_cannot_join_two_source_rows(boundary):
+    source = f"가온소프트 | 100만원{boundary}나래소프트 | 200만원"
+    quote = f"100만원{boundary}나래소프트"
+    assert kept_in([source], "org_budget", {"name": "나래소프트", "amount": 1_000_000}, quote) is None
+
+
+@pytest.mark.parametrize(("row", "quote"), [
+    (PARTICIPANT_ROW, PARTICIPANT_QUOTE),
+    ("| 12)공동연구기관<br>(해당 시) | | 가온소프트 | 홍가온 |", "12)공동연구기관\n(해당 시) | 가온소프트 | 홍가온"),
+])
+def test_rechecking_a_stored_reply_recovers_a_merged_row_without_a_call(tmp_path, row, quote):
+    records = {"doc": DOCUMENT | {"text": f"{FORMAL}\n{row}"}}
+    reply = json.dumps({"chunk": 1, "project": FORMAL, "attribute": "participant_org", "value": JOINT, "quote": quote})
     models, sent = chat(lambda window, system: reply)
     store = tmp_path / graph.CLAIM_STORE
     claim_queue(tmp_path, records, models)
