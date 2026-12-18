@@ -4055,7 +4055,7 @@ def test_pending_sample_rechecks_counts_without_calls(tmp_path, monkeypatch):
 
 
 def test_canary_compares_only_top_200_by_previous_reading_and_rechecks_the_rest(tmp_path, monkeypatch):
-    records = {"message": THREAD, **{str(i): DOCUMENT for i in range(200)}}
+    records = {str(i): DOCUMENT for i in range(201)}
     models, _ = chat(JOINED)
     claim_queue(tmp_path, records, models)
     store = tmp_path / graph.CLAIM_STORE
@@ -4068,7 +4068,7 @@ def test_canary_compares_only_top_200_by_previous_reading_and_rechecks_the_rest(
     models, sent = chat(stating((FORMAL, "total_period", WHOLE, PERIOD)))
     reply = claim_queue(tmp_path, records, models)
     assert len(sent["claims"]) == 200
-    assert claims.load(store)["entries"]["message"] == held["entries"]["message"] | {"stage": stage()}
+    assert claims.load(store)["entries"]["200"] == held["entries"]["200"] | {"stage": stage()}
     assert (reply["claims_status"], reply["claims_error"], reply["claims_remaining"]) == ("canary", None, 1)
     report = reply["claims_canary"]
     assert (report["reading"], report["sampled_sources"]) == (claims.read_stage(models.config), 200)
@@ -4334,3 +4334,79 @@ def test_build_serve_resumes_from_published_generation_after_canary(tmp_path, pr
     assert (tmp_path / "sample/ready.json").exists()
     assert accepted["claims_remaining"] == 0 and len(sent["claims"]) == 4
     assert (tmp_path / "accepted/ready.json").exists()
+
+
+PARTICIPANT_ROW = "| 12)공동연구기관 | 12)공동연구기관 | 12)공동연구기관 | 가온소프트 | 가온소프트 | 홍가온 | 팀장 | 팀장 | 팀장 |"
+PARTICIPANT_QUOTE = "12)공동연구기관 | 가온소프트 | 홍가온 | 팀장"
+JOINT = {"name": "가온소프트", "role": "공동"}
+
+
+@pytest.mark.parametrize("chunk", [1, 2])
+def test_a_participant_row_can_quote_each_merged_cell_once(chunk):
+    assert kept_in([PARTICIPANT_ROW, FORMAL], "participant_org", JOINT, PARTICIPANT_QUOTE, chunk=chunk) == JOINT
+
+
+@pytest.mark.parametrize("dots", ["...", "…"])
+def test_an_ellipsis_is_never_evidence_even_when_the_row_contains_it(dots):
+    quote = PARTICIPANT_QUOTE.replace("홍가온", dots)
+    assert kept_in([quote], "participant_org", JOINT, quote) is None
+    assert kept_in([PARTICIPANT_ROW], "participant_org", JOINT, quote) is None
+
+
+def test_a_table_quote_can_skip_only_empty_or_repeated_cells():
+    quote = "12)공동연구기관 | 가온소프트 | 팀장"
+    assert kept_in([PARTICIPANT_ROW], "participant_org", JOINT, quote) is None
+    assert kept_in([PARTICIPANT_ROW.replace("홍가온", " |  | ")], "participant_org", JOINT, quote) == JOINT
+
+
+def test_a_merged_budget_row_takes_the_unit_of_its_merged_header():
+    text = "| 예산 | 예산 |  | (단위: 천원) |\n| 총사업비 | 총사업비 |  | 1,500 | 1,500 |"
+    assert kept_in([text], "total_budget", 1500000, "총사업비 | 1,500", "예산 | (단위: 천원)") == 1500000
+
+
+def test_rechecking_a_stored_reply_recovers_a_merged_row_without_a_call(tmp_path):
+    records = {"doc": DOCUMENT | {"text": f"{FORMAL}\n{PARTICIPANT_ROW}"}}
+    reply = json.dumps({"chunk": 1, "project": FORMAL, "attribute": "participant_org", "value": JOINT,
+                        "quote": PARTICIPANT_QUOTE})
+    models, sent = chat(lambda window, system: reply)
+    store = tmp_path / graph.CLAIM_STORE
+    claim_queue(tmp_path, records, models)
+    held = claims.load(store)
+    held["entries"]["doc"].update(stage="old", claims=[])
+    claims.rewrite(store, held)
+    sent["claims"].clear()
+    claim_queue(tmp_path, records, models)
+    assert sent["claims"] == []
+    assert [row["value"] for row in claims.load(store)["entries"]["doc"]["claims"]] == [JOINT]
+
+
+def test_canary_keeps_each_sources_previous_values(tmp_path, monkeypatch):
+    records = {"doc": DOCUMENT, "page": DOCUMENT | {"text": f"{FORMAL} {PERIOD}"}}
+    claim_queue(tmp_path, records, chat(stating(FUNDED, (FORMAL, "total_period", WHOLE, PERIOD)))[0])
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    models, _ = chat(stating())
+    before = claim_queue(tmp_path, records, models)["claims_canary"]["before"]
+    period = {"attribute": "total_period", "value": WHOLE, "quote": PERIOD}
+    assert before["doc"]["claims"] == [{"attribute": "participant_org", "value": FUNDED[2], "quote": NAMED}, period]
+    assert before["page"]["claims"] == [period]
+    assert claim_queue(tmp_path, {"page": records["page"]}, models)["claims_canary"]["before"] == {"page": before["page"]}
+
+
+def test_load_drops_a_canary_missing_one_sources_previous_claims(tmp_path):
+    store = tmp_path / graph.CLAIM_STORE
+    held = claims.load(store)
+    sample = {"read": "old", "counts": {}}
+    held["canary"] = {"before": {"doc": sample | {"claims": []}, "page": sample}, "unreadable_sources": []}
+    claims.rewrite(store, held)
+    assert claims.load(store)["canary"] is None
+
+
+def test_canary_alternates_documents_and_slack_in_priority_order(tmp_path, monkeypatch):
+    records = {**{str(i): DOCUMENT for i in range(10)}, "first": THREAD, "second": THREAD,
+               "plan": DOCUMENT | {"title": "협약 사업계획서"}}
+    claim_queue(tmp_path, records, chat(JOINED)[0])
+    monkeypatch.setattr(claims, "CANARY_SOURCES", 5)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    models, sent = chat(stating())
+    claim_queue(tmp_path, records, models)
+    assert [prompt.splitlines()[1] for prompt in sent["claims"]] == ["plan", "first", "0", "second", "1"]
