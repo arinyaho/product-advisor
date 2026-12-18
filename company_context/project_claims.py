@@ -289,8 +289,10 @@ def matching_lines(text, quote):
         return
     for index, line in enumerate(text.splitlines()):
         row = cells(line)
-        if any(row[i:i + size] == wanted for i in range(len(row) - size + 1)):
-            yield index
+        for i in range(len(row) - size + 1):
+            if row[i:i + size] == wanted:
+                yield index, " | ".join(row[:i])
+                break
 
 
 def states(text, quote):
@@ -858,7 +860,8 @@ def checked(row, source, window, corpus, names) -> Claim | None:
         if attribute in AMOUNTS and len(lines) > 1:
             return None
         quote = " | ".join(cells(original))
-        prefix = before_line(content(chunk), lines[0])
+        line, earlier = lines[0]
+        prefix = normal(f"{before_line(content(chunk), line)} {earlier}")
     if (past_row(content(chunk), quote)
             or unit_quote is not None and not any(states(content(number), unit) for number in window)
             or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}")):
@@ -1454,12 +1457,12 @@ class Evidence(NamedTuple):
 
 def place(corpus, claim):
     content = rendered(corpus, corpus.chunks[claim.chunk_id]["text"])
-    offset = normal(content).rfind(claim.quote)
-    if offset < 0:
-        last = max(matching_lines(content, claim.quote), default=None)
-        if last is not None:
-            prefix = before_line(content, last)
-            offset = len(prefix) + 1 if prefix else 0
+    exact = re.finditer(rf"(?={re.escape(claim.quote)}(?:$|[\s|]))", normal(content))
+    offset = max((match.start() for match in exact), default=-1)
+    last = max((line for line, _ in matching_lines(content, claim.quote)), default=None)
+    if last is not None:
+        prefix = before_line(content, last)
+        offset = max(offset, len(prefix) + 1 if prefix else 0)
     times = written(corpus, claim.source_id, claim.chunk_id, claim.quote) or recorded(corpus.records[claim.source_id])
     return (max(times).isoformat() if times else None, corpus.source_chunks[claim.source_id].index(claim.chunk_id), offset)
 

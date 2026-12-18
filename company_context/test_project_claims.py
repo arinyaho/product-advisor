@@ -4466,6 +4466,19 @@ def test_a_relaxed_quote_counts_outer_pipes_toward_the_minimum():
     assert claim.quote == "갑 | 나래랩"
 
 
+@pytest.mark.parametrize(("before", "after", "expected"), (
+    ("PM | 홍가온 | 나래랩", "| PM | PM | | 홍가온 | 나래랩 |", "나래랩"),
+    ("| PM | | 홍가온 | 나래랩 |", "PM | 홍가온 | 나래랩(예정)", "가온소프트"),
+), ids=["later-merged-row", "longer-cell"])
+def test_manager_order_uses_the_last_whole_match(before, after, expected):
+    text = f"{before}\n| PM | 홍가온 | 가온소프트 |\n{after}"
+    corpus = SimpleNamespace(people={}, source_chunks={"source": ["chunk-1"]}, chunks={"chunk-1": {"text": text}},
+                             records={"source": {"occurred_at": None, "updated_at": None}})
+    managers = [claim_in([text], "manager", {"name": "홍가온", "org": org}, f"PM | 홍가온 | {org}")
+                for org in ("가온소프트", "나래랩")]
+    assert max(managers, key=lambda claim: claims.place(corpus, claim)).value["org"] == expected
+
+
 def test_a_relaxed_manager_follows_an_exact_manager_in_the_same_chunk():
     first = "| PM | 홍가온 | 가온소프트 |"
     last = "| PM | | 홍가온 | 나래랩 |"
@@ -4510,9 +4523,13 @@ def test_an_exact_amount_can_quote_a_merged_unit_header():
     assert kept_in([source], "total_budget", 1_500_000, "총사업비 | 1500", "예산 | (단위: 천원)") == 1_500_000
 
 
-def test_a_relaxed_amount_looks_for_units_above_its_row():
+@pytest.mark.parametrize(("unit", "amount", "expected"), (
+    ("(단위: 만원)", 15_000_000, 15_000_000),
+    ("(단위: 천원)", 1_500_000, None),
+), ids=["row-unit", "superseded-header"])
+def test_a_relaxed_amount_uses_the_nearest_unit_before_its_first_cell(unit, amount, expected):
     source = "(단위: 천원)\n| (단위: 만원) | 총사업비 | | 1500 |"
-    assert kept_in([source], "total_budget", 1_500_000, "총사업비 | 1500", "(단위: 천원)") == 1_500_000
+    assert kept_in([source], "total_budget", amount, "총사업비 | 1500", unit) == expected
 
 
 def test_a_merged_past_row_also_disqualifies_an_exact_quote():
