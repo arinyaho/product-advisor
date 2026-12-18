@@ -1339,7 +1339,7 @@ def test_a_line_a_crash_cut_off_in_the_journal_loses_no_later_source(tmp_path, p
 
 
 def test_storing_each_finished_source_writes_about_its_entry_not_the_whole_store(tmp_path):
-    held = {"stage": "earlier", "documents": ["doc-held"], "names": ["P"], "status": "read",
+    held = {"stage": "earlier", "documents": ["doc-held"], "names": ["P"], "unreadable_windows": 0,
             "claims": [{"source_id": "held", "chunk_id": "c", "project": "P", "attribute": "alias", "value": "가" * 20,
                         "quote": "가" * 200}] * 3}
     store, names = tmp_path / graph.CLAIM_STORE, [f"source-{number}" for number in range(50)]
@@ -1367,12 +1367,58 @@ def test_storing_each_finished_source_writes_about_its_entry_not_the_whole_store
     assert written() - before <= store.stat().st_size + len(names) * 2 * entry
 
 
-def test_an_unreadable_reply_is_recorded_and_not_asked_again(tmp_path, profile):
-    models, sent = chat(lambda window, system_prompt: "사업기간은 문서에 없습니다.")
+@pytest.mark.parametrize("fence", ["", "```", "```json"])
+def test_array_reply_keeps_claims(tmp_path, profile, fence):
+    def reply(window, system):
+        rows = "[\n" + ",\n".join(JOINED(window, system).splitlines()) + "\n]"
+        return f"{fence}\n{rows}\n```" if fence else rows
+
+    models, sent = chat(reply)
+    root, _ = build(tmp_path, "generation", [DOCUMENT], models, profile)
+    [project] = listed(root, models, profile)["projects"]
+    assert project["period"] == shown(DOCUMENT, **WHOLE, quote=PERIOD)
+    assert len(sent["claims"]) == 1
+
+
+@pytest.mark.parametrize("invalid", ["I'll read the chunks.", '{}\nWait—that line is invalid. Correcting:\n{}', '[{}, 1]'])
+def test_invalid_window_discards_only_its_rows(invalid):
+    corpus = SimpleNamespace(source_chunks={"doc": ["a", "b"]}, chunks={"a": {"text": NAMED}, "b": {"text": PERIOD}},
+                             records={"doc": DOCUMENT}, people={})
+    good = stating(FUNDED)("[chunk 1]\n" + NAMED, FORMAL)
+    replies = [{"window": [1], "reply": good}, {"window": [2], "reply": invalid}]
+    checked, dropped = claims.claims_of(corpus, "doc", [FORMAL], replies)
+    assert [row["attribute"] for row in checked["claims"]] == ["participant_org"]
+    assert (checked["unreadable_windows"], dropped) == (1, 0)
+    assert claims.parse(invalid) is None
+
+
+def test_projects_counts_a_partly_readable_source(tmp_path, profile, monkeypatch):
+    monkeypatch.setattr(claims, "WINDOW_CHARACTERS", 1)
+    document = DOCUMENT | {"text": NAMED.ljust(graph.context.CHUNK_CHARACTERS) + PERIOD}
+    models, _ = chat(lambda window, system: JOINED(window, system) if NAMED in window else "I'll read the chunks.")
+    root, _ = build(tmp_path, "generation", [document], models, profile)
+    reply = listed(root, models, profile)
+    assert (reply["unreadable_sources"], len(reply["projects"])) == (1, 1)
+    assert listed(root, models, profile, exclude=[document["source_id"]])["unreadable_sources"] == 0
+
+
+def test_an_unreadable_reply_is_retried_and_replaced(tmp_path, profile):
+    models, sent = chat(lambda window, system: "I'll read the chunks." if len(sent["claims"]) == 1 else JOINED(window, system))
+    root, _ = build(tmp_path, "generation", [DOCUMENT], models, profile)
+    assert len(sent["claims"]) == 2 and sent["claims"][0] == sent["claims"][1]
+    reply = listed(root, models, profile)
+    assert reply["unreadable_sources"] == 0
+    assert reply["projects"][0]["period"] == shown(DOCUMENT, **WHOLE, quote=PERIOD)
+
+
+def test_a_second_unreadable_reply_is_stored_without_another_retry(tmp_path, profile):
+    models, sent = chat(lambda window, system: f"사업기간은 문서에 없습니다. {len(sent['claims'])}")
     first, _ = build(tmp_path, "generation-1", [THREAD], models, profile)
-    assert (listed(first, models, profile)["unreadable_sources"], len(sent["claims"])) == (1, 1)
+    assert (listed(first, models, profile)["unreadable_sources"], len(sent["claims"])) == (1, 2)
+    entry = claims.load(tmp_path / graph.CLAIM_STORE)["entries"][THREAD["source_id"]]
+    assert entry["replies"][0]["reply"].endswith(" 2")
     second, _ = build(tmp_path, "generation-2", [THREAD], models, profile, previous=first)
-    assert (listed(second, models, profile)["unreadable_sources"], len(sent["claims"])) == (1, 1)
+    assert (listed(second, models, profile)["unreadable_sources"], len(sent["claims"])) == (1, 2)
 
 
 def test_two_projects_whose_claims_state_the_same_formal_name_are_one_project(tmp_path, profile):
@@ -3898,6 +3944,48 @@ def test_claim_priority_uses_type_binding_title_and_listed_names(tmp_path, monke
     monkeypatch.setattr(claims, "BATCH_CHUNKS", 5)
     claim_queue(tmp_path, records, models)
     assert [prompt.splitlines()[1] for prompt in sent["claims"]] == ["plan", "upload", "many", "plain", "page"]
+
+
+def test_canary_lists_an_unreadable_sample(tmp_path, monkeypatch):
+    records = {"doc": DOCUMENT, "page": DOCUMENT}
+    claim_queue(tmp_path, records, chat(JOINED)[0])
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    models, _ = chat(lambda window, system: "I'll read the chunks." if "doc" in window else "NONE")
+    report = claim_queue(tmp_path, records, models)["claims_canary"]
+    assert (report["unreadable_sources"], report["failed_sources"]) == (["doc"], [])
+
+
+def test_old_pending_sample_is_replaced(tmp_path, monkeypatch):
+    records = {"first": DOCUMENT, "second": DOCUMENT}
+    models, sent = chat(JOINED)
+    claim_queue(tmp_path, records, models)
+    monkeypatch.setattr(claims, "CANARY_SOURCES", 1)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    report = claim_queue(tmp_path, records, models)["claims_canary"]
+    store = tmp_path / graph.CLAIM_STORE
+    held = claims.load(store)
+    held["canary"] = {key: report[key] for key in ("reading", "previous", "sampled_sources", "failed_sources")}
+    claims.rewrite(store, held)
+    sent["claims"].clear()
+    fresh = claim_queue(tmp_path, records, models)["claims_canary"]
+    assert len(sent["claims"]) == 1 and "second" in sent["claims"][0]
+    assert fresh["unreadable_sources"] == []
+
+
+def test_pending_sample_rechecks_counts_without_calls(tmp_path, monkeypatch):
+    records = {"doc": DOCUMENT}
+    models, sent = chat(JOINED)
+    claim_queue(tmp_path, records, models)
+    old = claims.read_stage(models.config)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    claim_queue(tmp_path, records, models)
+    monkeypatch.setattr(claims, "CODE", "changed")
+    monkeypatch.setattr(claims, "parse", lambda reply: None)
+    report = claim_queue(tmp_path, records, models)["claims_canary"]
+    assert len(sent["claims"]) == 2
+    assert report["previous"][old]["participant_org"] == {"before": 1, "after": 0, "lost_sources": ["doc"]}
+    assert report["unreadable_sources"] == ["doc"]
+    assert claims.load(tmp_path / graph.CLAIM_STORE)["canary"] == report
 
 
 def test_canary_compares_only_top_200_by_previous_reading_and_rechecks_the_rest(tmp_path, monkeypatch):
