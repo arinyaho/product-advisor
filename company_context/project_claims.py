@@ -99,7 +99,6 @@ ORGANIZATION_ROLES, RESEARCHER_ROLES = (*LEAD_ROLES, "공동", "위탁", "수요
 DOCUMENTS = ("change_approval", "agreement_plan", "proposal", "other")
 DOCUMENT_TYPES = ("docs", "upload", "notion")
 MESSAGE_TYPES = ("slack", "user_update")
-FENCE = re.compile(r"```[A-Za-z]*")
 MARKS = re.compile(r"[「」『』《》]|\(주\)|주식회사")  # NFKC has already folded ㈜ and （주） to (주).
 LIABILITY = (r"\)?(?:\([^()]*\))?(?:법|보험|\s+(?:법|보험료?)(?:에서|에|으로|로|상|부터|까지)?"
              r"(?:은|는|이|가|을|를|의|과|와|도)?(?![가-힣]))")
@@ -199,7 +198,7 @@ class Checked(TypedDict):
     read: str
     documents: list[str]
     names: list[str]  # The names the replies answer for, which differ from the source's while it waits to be read again.
-    status: Literal["read", "unreadable"]
+    unreadable_windows: int
     claims: list[dict]
 
 
@@ -393,6 +392,8 @@ def load(store) -> Store:
                 "canary": held.get("canary"), "accepted": held.get("accepted"), "folded": list(held.get("folded", []))}
     except (FileNotFoundError, ValueError, TypeError, KeyError):
         held = {"entries": {}, "failures": {}, "canary": None, "accepted": None, "folded": []}
+    if held["canary"] and not {"before", "stage", "unreadable_sources"} <= held["canary"].keys():
+        held["canary"] = None
     try:
         lines = journal(store).read_bytes().splitlines()
     except FileNotFoundError:
@@ -455,21 +456,24 @@ def priority(row, names):
     return tier, not binding, -len(names)
 
 
-def canary_report(reading, sources, entries, read):
-    previous = {}
-    for source in sources:
-        entry = entries[source]
-        if entry["read"] not in previous:
-            previous[entry["read"]] = {attribute: {"before": 0, "after": 0, "lost_sources": []}
-                                       for attribute in (*EVIDENCE, "total_period", "manager")}
-        before = Counter(claim["attribute"] for claim in entry["claims"])
+def canary_report(reading, before, read, failed):
+    previous, unreadable = {}, []
+    for source, sample in before.items():
+        digest = sample["read"]
+        if digest not in previous:
+            previous[digest] = {attribute: {"before": 0, "after": 0, "lost_sources": []}
+                                for attribute in (*EVIDENCE, "total_period", "manager")}
+        if read[source]["unreadable_windows"]:
+            unreadable.append(source)
         after = Counter(claim["attribute"] for claim in read[source]["claims"])
-        for attribute, counts in previous[entry["read"]].items():
-            counts["before"] += before[attribute]
+        for attribute, counts in previous[digest].items():
+            count = sample["counts"].get(attribute, 0)
+            counts["before"] += count
             counts["after"] += after[attribute]
-            if before[attribute] and not after[attribute]:
+            if count and not after[attribute]:
                 counts["lost_sources"].append(source)
-    return {"reading": reading, "sampled_sources": len(sources), "previous": previous}
+    return {"reading": reading, "stage": stage_for_read(reading), "sampled_sources": len(before), "before": before,
+            "failed_sources": list(failed), "unreadable_sources": unreadable, "previous": previous}
 
 
 class InvalidCanary(ValueError):
@@ -515,7 +519,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         nonlocal dropped
         found, rows_dropped = claims_of(corpus, source, entry["names"], entry["replies"])
         dropped += rows_dropped
-        return entry | {"stage": current} | found
+        return {field: value for field, value in entry.items() if field != "status"} | {"stage": current} | found
 
     def try_write(write, *args):
         try:
@@ -545,6 +549,10 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             try_write(record, store, {source: entry}, {source: kept[source]} if source in kept else {}, run)
 
     baseline = entries | read
+    if pending and pending["stage"] != current:
+        before = {source: sample for source, sample in pending["before"].items()
+                  if baseline.get(source, {}).get("read") == reading}
+        pending = canary_report(reading, before, baseline, pending["failed_sources"]) if before else None
 
     def order(source):
         return (failures.get(source, {}).get("failed_at", ""), priority(corpus.records[source], named[source]),
@@ -567,7 +575,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     limit = asyncio.Semaphore(parallelism)
     replied = False
 
-    async def ask(source, window):
+    async def ask(source, window, retry=True):
         nonlocal replied
         chunk_ids = corpus.source_chunks[source]
         async with limit:
@@ -588,6 +596,8 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             if not context.utf8_encodable(reply):  # Half an emoji, which no store can write, fails the source as a refusal.
                 return SOURCE_FAILURES[context.ReplyRefused]
             replied = True
+            if retry and parse(reply) is None:
+                return await ask(source, window, retry=False)
             return [reply]
         if len(window) == 1:
             return SOURCE_FAILURES[context.ReplyCutOff]
@@ -659,8 +669,10 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     if older:
         sampled = [source for source in chosen if read.get(source, {}).get("read") == reading]
         if sampled:
-            pending = canary_report(reading, sampled, baseline, read)
-            pending["failed_sources"] = list(failed)
+            before = {source: {"read": baseline[source]["read"],
+                               "counts": Counter(claim["attribute"] for claim in baseline[source]["claims"])}
+                      for source in sampled}
+            pending = canary_report(reading, before, read, failed)
     save(store, read, kept | failed, requested, canary=pending, accepted=accept_canary)
     entries |= read
     failing = failures | failed
@@ -703,31 +715,40 @@ def windows(corpus, chunk_ids):
 
 def claims_of(corpus, source, names, replies):
     chunk_ids, listed, found, dropped = corpus.source_chunks[source], {key(name): name for name in names}, [], 0
-    rows = [(answered["window"], parse(answered["reply"])) for answered in replies]
-    if any(parsed is None for _, parsed in rows):
-        return {"status": "unreadable", "claims": []}, 0
-    for window, parsed in rows:
+    unreadable = 0
+    for answered in replies:
+        parsed = parse(answered["reply"])
+        if parsed is None:
+            unreadable += 1
+            continue
+        window = {number: chunk_ids[number - 1] for number in answered["window"]}
         for row in parsed:
-            if claim := checked(row, source, {number: chunk_ids[number - 1] for number in window}, corpus, listed):
+            if claim := checked(row, source, window, corpus, listed):
                 found.append(claim._asdict())
             else:
                 dropped += 1
-    return {"status": "read", "claims": found}, dropped
+    return {"unreadable_windows": unreadable, "claims": found}, dropped
 
 
 def parse(reply):
-    rows = []
-    for line in filter(None, map(str.strip, reply.split("\n"))):  # A quote can hold U+2028, which splitlines() splits at.
-        if line == "NONE" or FENCE.fullmatch(line):
-            continue
-        try:
-            row = json.loads(line)
-        except (ValueError, RecursionError):
+    text = reply.strip()
+    opening, _, body = text.partition("\n")
+    if opening.strip().lower() in ("```", "```json"):
+        body, separator, closing = body.rpartition("\n")
+        if not separator or closing.strip() != "```":
             return None
-        if not isinstance(row, dict):
-            return None
-        rows.append(row)
-    return rows
+        text = body.strip()
+    if text == "NONE":
+        return []
+    try:
+        if text.startswith("["):
+            rows = json.loads(text)
+        else:
+            # A quote can hold U+2028, which splitlines() splits at.
+            rows = [json.loads(line) for line in text.split("\n") if line.strip()]
+    except (ValueError, RecursionError):
+        return None
+    return rows if all(isinstance(row, dict) for row in rows) else None
 
 
 def past_row(chunk, quote):
@@ -1312,7 +1333,7 @@ def filled(row, claim):
 
 # The shape of project-evidence.json and the code of the values it stores for each claim; a change to either takes a new
 # number, and a list answers a file of another number as missing until the graph's next build writes it.
-EVIDENCE_FORMAT = 4
+EVIDENCE_FORMAT = 5
 RECORD_FIELDS = ("source_id", "source_type", "record_kind", "url", "title", "updated_at", "provider_scope")
 
 
@@ -1380,7 +1401,8 @@ async def evidence(corpus, rag, claimed: Claims) -> Evidence:
     return Evidence(corpus.principal,
                     {source: {field: row[field] for field in RECORD_FIELDS if field in row} for source, row in corpus.records.items()},
                     claimed["stage"],
-                    {source: {"stage": entry["stage"], "status": entry["status"], "claimed": bool(entry["claims"]),
+                    {source: {"stage": entry["stage"], "unreadable_windows": entry["unreadable_windows"],
+                              "claimed": bool(entry["claims"]),
                               "waiting": entry["names"] != named.get(source)} for source, entry in held.items()},
                     {source: failure for source, failure in claimed["failures"].items() if source in corpus.records},
                     {name: {chunk["source_id"] for chunk in held} for name, held in chunks.items()},
@@ -1561,7 +1583,7 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=(),
     return {"claim_stage": evidence.claim_stage,
             "stage_current": all(entry["stage"] == current for entry in entries.values() if entry["claimed"]),
             "pending_sources": len(pending),
-            "unreadable_sources": sum(entry["status"] == "unreadable" and entry["stage"] == current for entry in entries.values()),
+            "unreadable_sources": sum(entry["unreadable_windows"] > 0 and entry["stage"] == current for entry in entries.values()),
             "failed_sources": failed,
             "evidence_attributes": list(EVIDENCE),
             "projects": listed, "ocr_only": ocr_only}
