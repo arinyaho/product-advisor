@@ -4410,3 +4410,27 @@ def test_canary_alternates_documents_and_slack_in_priority_order(tmp_path, monke
     models, sent = chat(stating())
     claim_queue(tmp_path, records, models)
     assert [prompt.splitlines()[1] for prompt in sent["claims"]] == ["plan", "first", "0", "second", "1"]
+
+
+def test_a_quote_cannot_join_an_amount_to_the_next_rows_organization():
+    text = "| 가온소프트 | 100만원 |\n| 나래소프트 | 200만원 |"
+    assert claim_in([text], "org_budget", {"name": "나래소프트", "amount": 1_000_000}, "100만원 나래소프트") is None
+
+
+def test_an_exact_budget_row_takes_its_own_unit():
+    quote = "총사업비 | 1,500 | 1,500"
+    text = f"(단위: 천원)\n| 총사업비 | 1,500 |\n(단위: 만원)\n| {quote} |"
+    assert kept_in([text], "total_budget", 15_000_000, quote, "(단위: 만원)") == 15_000_000
+
+
+def test_a_relaxed_budget_quote_must_identify_one_row():
+    text = "(단위: 천원)\n| 총사업비 | | 1,500 |\n| 총사업비 | | 1,500 | 1,500 |"
+    assert claim_in([text], "total_budget", 1_500_000, "총사업비 | 1,500", "(단위: 천원)") is None
+
+
+def test_an_exact_formal_name_keeps_the_pipe_in_prose():
+    name = "가온 Alpha|Beta 플랫폼"
+    quote = f"사업명: {name}"
+    claim = claim_in([quote], "formal_name", name, quote)
+    assert claim is not None
+    assert (claim.value, claim.quote) == (name, quote)

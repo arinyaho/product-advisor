@@ -275,14 +275,21 @@ def normal(text):
     return " ".join(unicodedata.normalize("NFKC", text).split())
 
 
+def table_cells(line):
+    cells = (cell.strip() for cell in normal(line).split("|"))
+    return " | ".join(cell for cell, _ in groupby(filter(None, cells)))
+
+
 def quote_text(text):
     if "|" not in text:
         return normal(text)
-    rows = []
-    for line in text.splitlines():
-        cells = (cell.strip() for cell in normal(line).split("|"))
-        rows.append(" | ".join(cell for cell, _ in groupby(filter(None, cells))))
+    rows = (f"| {table_cells(line)} |" if line.lstrip().startswith("|") else normal(line)
+            for line in text.splitlines())
     return " ".join(filter(None, rows))
+
+
+def table_quote(text):
+    return " ".join(filter(None, map(table_cells, text.splitlines())))
 
 
 def key(name):
@@ -783,7 +790,7 @@ def parse(reply):
     return rows if all(isinstance(row, dict) for row in rows) else None
 
 
-def past_row(chunk, quote):
+def past_row(chunk, quote, normalize):
     if not HISTORY.search(chunk):
         return False
     history = False
@@ -793,7 +800,7 @@ def past_row(chunk, quote):
         if heading:
             history = True
         if "|" in line or "\t" in line or LIST_ITEM.match(stripped):
-            if history and quote in quote_text(line):
+            if history and quote in normalize(line):
                 return True
         elif not heading and stripped and not stripped.startswith("(단위"):
             history = False
@@ -809,30 +816,40 @@ def checked(row, source, window, corpus, names) -> Claim | None:
     if (type(chunk) is not int or chunk not in window or project is None or check is None or not isinstance(quote, str)
             or not isinstance(unit_quote, str | None)):
         return None
-    quote, unit_quote = quote_text(quote), quote_text(unit_quote or "") or None
+
+    def content(number):
+        return rendered(corpus, corpus.chunks[window[number]]["text"])
+
+    for normalize, copied in ((normal, normal), (quote_text, table_quote)):
+        candidate = copied(quote)
+        held = normalize(content(chunk))
+        if candidate in held:
+            break
+        others = [number for number in window if number != chunk and candidate in normalize(content(number))]
+        if len(others) > 1:
+            return None
+        if others:
+            chunk = others[0]
+            held = normalize(content(chunk))
+            break
+    else:
+        return None
+
+    quote, unit_quote = candidate, copied(unit_quote or "") or None
     minimum = {"manager": 7, "kind": 4}.get(attribute, MIN_QUOTE)
     if len(quote) < minimum or "..." in quote or "..." in (unit_quote or "") or EXCLUDED.search(quote):
         return None
-    content = rendered(corpus, corpus.chunks[window[chunk]]["text"])
-    held = quote_text(content)
-    if quote not in held:
-        others = [number for number in window if number != chunk
-                  and quote in quote_text(rendered(corpus, corpus.chunks[window[number]]["text"]))]
-        if len(others) != 1:
-            return None
-        chunk = others[0]
-        content = rendered(corpus, corpus.chunks[window[chunk]]["text"])
-        held = quote_text(content)
-    texts = ({number: quote_text(rendered(corpus, corpus.chunks[chunk_id]["text"])) for number, chunk_id in window.items()}
-             if attribute in AMOUNTS else {})
-    if (past_row(content, quote)
+    if attribute in AMOUNTS and normalize is quote_text and held.find(quote) != held.rfind(quote):
+        return None
+    texts = ({number: normalize(content(number)) for number in window} if attribute in AMOUNTS else {})
+    if (past_row(content(chunk), quote, normalize)
             or unit_quote is not None and all(unit_quote not in text for text in texts.values())
             or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}")):
         return None
     try:
         before = [held[:held.index(quote)], *(texts[number] for number in sorted(texts, reverse=True) if number < chunk)]
         scale = unitless_scale(quote, unit_quote, before, texts.values()) if attribute in AMOUNTS else 1
-        value = check(value, Quote(quote, scale, written_on(corpus, source, window[chunk], quote)))
+        value = check(value, Quote(quote, scale, written_on(corpus, source, window[chunk], quote, normalize)))
     except Unstated:
         return None
     return Claim(source, window[chunk], project, attribute, value, quote, unit_quote)
@@ -893,18 +910,18 @@ def recorded(row):
     return [context.timestamp(stamp)] if stamp else []
 
 
-def written(corpus, source, chunk_id, quote):
+def written(corpus, source, chunk_id, quote, normalize):
     row, chunk = corpus.records[source], corpus.chunks[chunk_id]
     if "messages" not in chunk:
         return recorded(row)
     return [context.timestamp(message["occurred_at"]) for message in chunk["messages"]
-            if message["occurred_at"] and quote in quote_text(rendered(corpus, row["text"][message["start"]:message["end"]]))]
+            if message["occurred_at"] and quote in normalize(rendered(corpus, row["text"][message["start"]:message["end"]]))]
 
 
-def written_on(corpus, source, chunk_id, quote):
+def written_on(corpus, source, chunk_id, quote, normalize):
     if corpus.records[source]["source_type"] not in MESSAGE_TYPES:
         return None
-    times = written(corpus, source, chunk_id, quote)
+    times = written(corpus, source, chunk_id, quote, normalize)
     return min(times).date() if times else None
 
 
@@ -1416,9 +1433,11 @@ class Evidence(NamedTuple):
 
 
 def place(corpus, claim):
-    times = written(corpus, claim.source_id, claim.chunk_id, claim.quote) or recorded(corpus.records[claim.source_id])
+    content = rendered(corpus, corpus.chunks[claim.chunk_id]["text"])
+    normalize = normal if claim.quote in normal(content) else quote_text
+    times = written(corpus, claim.source_id, claim.chunk_id, claim.quote, normalize) or recorded(corpus.records[claim.source_id])
     return (max(times).isoformat() if times else None, corpus.source_chunks[claim.source_id].index(claim.chunk_id),
-            quote_text(rendered(corpus, corpus.chunks[claim.chunk_id]["text"])).rfind(claim.quote))
+            normalize(content).rfind(claim.quote))
 
 
 async def evidence(corpus, rag, claimed: Claims) -> Evidence:
