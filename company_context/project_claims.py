@@ -747,6 +747,8 @@ def parse(reply):
         if not separator or closing.strip() != "```":
             return None
         text = body.strip()
+    if not text:
+        return None
     if text == "NONE":
         return []
     try:

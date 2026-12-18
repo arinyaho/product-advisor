@@ -1407,6 +1407,31 @@ def test_projects_counts_a_partly_readable_source(tmp_path, profile, monkeypatch
     assert listed(root, models, profile, exclude=[document["source_id"]])["unreadable_sources"] == 0
 
 
+BLANK_REPLIES = ["", " \t\n", "```\n\n```", "```json\n \t\n```"]
+
+
+@pytest.mark.parametrize("reply", BLANK_REPLIES)
+def test_parse_blank_reply_as_unreadable(reply):
+    assert claims.parse(reply) is None
+
+
+@pytest.mark.parametrize("reply", BLANK_REPLIES)
+def test_blank_reply_is_unreadable_after_one_retry(tmp_path, profile, reply):
+    models, sent = chat(lambda window, system: reply)
+    root, _ = build(tmp_path, "generation", [DOCUMENT], models, profile)
+    assert len(sent["claims"]) == 2 and sent["claims"][0] == sent["claims"][1]
+    assert listed(root, models, profile)["unreadable_sources"] == 1
+
+
+@pytest.mark.parametrize("reply", ["NONE", "```\nNONE\n```", "[]"])
+def test_explicit_empty_reply_needs_no_retry(tmp_path, profile, reply):
+    assert claims.parse(reply) == []
+    models, sent = chat(lambda window, system: reply)
+    root, _ = build(tmp_path, "generation", [DOCUMENT], models, profile)
+    assert len(sent["claims"]) == 1
+    assert listed(root, models, profile)["unreadable_sources"] == 0
+
+
 def test_an_unreadable_reply_is_retried_and_replaced(tmp_path, profile):
     models, sent = chat(lambda window, system: "I'll read the chunks." if len(sent["claims"]) == 1 else JOINED(window, system))
     root, _ = build(tmp_path, "generation", [DOCUMENT], models, profile)
