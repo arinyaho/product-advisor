@@ -1397,6 +1397,11 @@ def test_projects_counts_a_partly_readable_source(tmp_path, profile, monkeypatch
     document = DOCUMENT | {"text": NAMED.ljust(graph.context.CHUNK_CHARACTERS) + PERIOD}
     models, _ = chat(lambda window, system: JOINED(window, system) if NAMED in window else "I'll read the chunks.")
     root, _ = build(tmp_path, "generation", [document], models, profile)
+    evidence = json.loads((root / "project-evidence.json").read_text())
+    assert evidence["format"] == 4
+    entry = evidence["entries"][document["source_id"]]
+    assert entry["status"] == "unreadable"
+    assert "unreadable_windows" not in entry
     reply = listed(root, models, profile)
     assert (reply["unreadable_sources"], len(reply["projects"])) == (1, 1)
     assert listed(root, models, profile, exclude=[document["source_id"]])["unreadable_sources"] == 0
@@ -4007,6 +4012,7 @@ def test_canary_compares_only_top_200_by_previous_reading_and_rechecks_the_rest(
     report = reply["claims_canary"]
     assert (report["reading"], report["sampled_sources"]) == (claims.read_stage(models.config), 200)
     assert set(report["previous"]) == {old, other}
+    assert report["sampled_sources_by_reading"] == {old: 199, other: 1}
     for digest, sources in [(other, ["0"]), (old, [str(i) for i in range(1, 200)])]:
         rows = report["previous"][digest]
         assert set(rows) == {*claims.EVIDENCE, "total_period", "manager"}

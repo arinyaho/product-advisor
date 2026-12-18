@@ -458,8 +458,10 @@ def priority(row, names):
 
 def canary_report(reading, before, read, failed):
     previous, unreadable = {}, []
+    sampled = Counter()
     for source, sample in before.items():
         digest = sample["read"]
+        sampled[digest] += 1
         if digest not in previous:
             previous[digest] = {attribute: {"before": 0, "after": 0, "lost_sources": []}
                                 for attribute in (*EVIDENCE, "total_period", "manager")}
@@ -473,6 +475,7 @@ def canary_report(reading, before, read, failed):
             if count and not after[attribute]:
                 counts["lost_sources"].append(source)
     return {"reading": reading, "stage": stage_for_read(reading), "sampled_sources": len(before), "before": before,
+            "sampled_sources_by_reading": dict(sampled),
             "failed_sources": list(failed), "unreadable_sources": unreadable, "previous": previous}
 
 
@@ -1333,7 +1336,7 @@ def filled(row, claim):
 
 # The shape of project-evidence.json and the code of the values it stores for each claim; a change to either takes a new
 # number, and a list answers a file of another number as missing until the graph's next build writes it.
-EVIDENCE_FORMAT = 5
+EVIDENCE_FORMAT = 4
 RECORD_FIELDS = ("source_id", "source_type", "record_kind", "url", "title", "updated_at", "provider_scope")
 
 
@@ -1401,7 +1404,8 @@ async def evidence(corpus, rag, claimed: Claims) -> Evidence:
     return Evidence(corpus.principal,
                     {source: {field: row[field] for field in RECORD_FIELDS if field in row} for source, row in corpus.records.items()},
                     claimed["stage"],
-                    {source: {"stage": entry["stage"], "unreadable_windows": entry["unreadable_windows"],
+                    {source: {"stage": entry["stage"],
+                              "status": "unreadable" if entry["unreadable_windows"] else "read",
                               "claimed": bool(entry["claims"]),
                               "waiting": entry["names"] != named.get(source)} for source, entry in held.items()},
                     {source: failure for source, failure in claimed["failures"].items() if source in corpus.records},
@@ -1583,7 +1587,7 @@ def projects(config, evidence: Evidence, exclude, declared, approved, chosen=(),
     return {"claim_stage": evidence.claim_stage,
             "stage_current": all(entry["stage"] == current for entry in entries.values() if entry["claimed"]),
             "pending_sources": len(pending),
-            "unreadable_sources": sum(entry["unreadable_windows"] > 0 and entry["stage"] == current for entry in entries.values()),
+            "unreadable_sources": sum(entry["status"] == "unreadable" and entry["stage"] == current for entry in entries.values()),
             "failed_sources": failed,
             "evidence_attributes": list(EVIDENCE),
             "projects": listed, "ocr_only": ocr_only}
