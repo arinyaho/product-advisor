@@ -4055,7 +4055,7 @@ def test_pending_sample_rechecks_counts_without_calls(tmp_path, monkeypatch):
 
 
 def test_canary_compares_only_top_200_by_previous_reading_and_rechecks_the_rest(tmp_path, monkeypatch):
-    records = {"message": THREAD, **{str(i): DOCUMENT for i in range(200)}}
+    records = {str(i): DOCUMENT for i in range(201)}
     models, _ = chat(JOINED)
     claim_queue(tmp_path, records, models)
     store = tmp_path / graph.CLAIM_STORE
@@ -4068,7 +4068,7 @@ def test_canary_compares_only_top_200_by_previous_reading_and_rechecks_the_rest(
     models, sent = chat(stating((FORMAL, "total_period", WHOLE, PERIOD)))
     reply = claim_queue(tmp_path, records, models)
     assert len(sent["claims"]) == 200
-    assert claims.load(store)["entries"]["message"] == held["entries"]["message"] | {"stage": stage()}
+    assert claims.load(store)["entries"]["200"] == held["entries"]["200"] | {"stage": stage()}
     assert (reply["claims_status"], reply["claims_error"], reply["claims_remaining"]) == ("canary", None, 1)
     report = reply["claims_canary"]
     assert (report["reading"], report["sampled_sources"]) == (claims.read_stage(models.config), 200)
@@ -4334,3 +4334,227 @@ def test_build_serve_resumes_from_published_generation_after_canary(tmp_path, pr
     assert (tmp_path / "sample/ready.json").exists()
     assert accepted["claims_remaining"] == 0 and len(sent["claims"]) == 4
     assert (tmp_path / "accepted/ready.json").exists()
+
+
+PARTICIPANT_ROW = "| 12)공동연구기관 | 12)공동연구기관 | 12)공동연구기관 | 가온소프트 | 가온소프트 | 홍가온 | 팀장 | 팀장 | 팀장 |"
+PARTICIPANT_QUOTE = "12)공동연구기관 | 가온소프트 | 홍가온 | 팀장"
+JOINT = {"name": "가온소프트", "role": "공동"}
+
+
+@pytest.mark.parametrize("chunk", [1, 2])
+def test_a_participant_row_can_quote_each_merged_cell_once(chunk):
+    assert kept_in([PARTICIPANT_ROW, FORMAL], "participant_org", JOINT, PARTICIPANT_QUOTE, chunk=chunk) == JOINT
+
+
+@pytest.mark.parametrize("dots", ["...", "…"])
+def test_an_ellipsis_is_never_evidence_even_when_the_row_contains_it(dots):
+    quote = PARTICIPANT_QUOTE.replace("홍가온", dots)
+    assert kept_in([quote], "participant_org", JOINT, quote) is None
+    assert kept_in([PARTICIPANT_ROW], "participant_org", JOINT, quote) is None
+
+
+def test_a_table_quote_can_skip_only_empty_or_repeated_cells():
+    quote = "12)공동연구기관 | 가온소프트 | 팀장"
+    assert kept_in([PARTICIPANT_ROW], "participant_org", JOINT, quote) is None
+    assert kept_in([PARTICIPANT_ROW.replace("홍가온", " |  | ")], "participant_org", JOINT, quote) == JOINT
+
+
+def test_a_merged_budget_row_takes_the_unit_of_its_merged_header():
+    text = "| 예산 | 예산 |  | (단위: 천원) |\n| 총사업비 | 총사업비 |  | 1,500 | 1,500 |"
+    assert kept_in([text], "total_budget", 1500000, "총사업비 | 1,500", "예산 | (단위: 천원)") == 1500000
+
+
+def test_rechecking_a_stored_reply_recovers_a_merged_row_without_a_call(tmp_path):
+    records = {"doc": DOCUMENT | {"text": f"{FORMAL}\n{PARTICIPANT_ROW}"}}
+    reply = json.dumps({"chunk": 1, "project": FORMAL, "attribute": "participant_org", "value": JOINT,
+                        "quote": PARTICIPANT_QUOTE})
+    models, sent = chat(lambda window, system: reply)
+    store = tmp_path / graph.CLAIM_STORE
+    claim_queue(tmp_path, records, models)
+    held = claims.load(store)
+    held["entries"]["doc"].update(stage="old", claims=[])
+    claims.rewrite(store, held)
+    sent["claims"].clear()
+    claim_queue(tmp_path, records, models)
+    assert sent["claims"] == []
+    assert [row["value"] for row in claims.load(store)["entries"]["doc"]["claims"]] == [JOINT]
+
+
+def test_canary_keeps_each_sources_previous_values(tmp_path, monkeypatch):
+    records = {"doc": DOCUMENT, "page": DOCUMENT | {"text": f"{FORMAL} {PERIOD}"}}
+    claim_queue(tmp_path, records, chat(stating(FUNDED, (FORMAL, "total_period", WHOLE, PERIOD)))[0])
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    models, _ = chat(stating())
+    before = claim_queue(tmp_path, records, models)["claims_canary"]["before"]
+    period = {"attribute": "total_period", "value": WHOLE, "quote": PERIOD}
+    assert before["doc"]["claims"] == [{"attribute": "participant_org", "value": FUNDED[2], "quote": NAMED}, period]
+    assert before["page"]["claims"] == [period]
+    assert claim_queue(tmp_path, {"page": records["page"]}, models)["claims_canary"]["before"] == {"page": before["page"]}
+
+
+def test_load_drops_a_canary_missing_one_sources_previous_claims(tmp_path):
+    store = tmp_path / graph.CLAIM_STORE
+    held = claims.load(store)
+    sample = {"read": "old", "counts": {}}
+    held["canary"] = {"before": {"doc": sample | {"claims": []}, "page": sample}, "unreadable_sources": []}
+    claims.rewrite(store, held)
+    assert claims.load(store)["canary"] is None
+
+
+def test_canary_alternates_documents_and_slack_in_priority_order(tmp_path, monkeypatch):
+    records = {**{str(i): DOCUMENT for i in range(10)}, "first": THREAD, "second": THREAD,
+               "plan": DOCUMENT | {"title": "협약 사업계획서"}}
+    claim_queue(tmp_path, records, chat(JOINED)[0])
+    monkeypatch.setattr(claims, "CANARY_SOURCES", 5)
+    monkeypatch.setattr(claims, "PROMPT", claims.PROMPT + "\n")
+    models, sent = chat(stating())
+    claim_queue(tmp_path, records, models)
+    assert [prompt.splitlines()[1] for prompt in sent["claims"]] == ["plan", "first", "0", "second", "1"]
+
+
+def test_a_quote_cannot_join_an_amount_to_the_next_rows_organization():
+    text = "| 가온소프트 | 100만원 |\n| 나래소프트 | 200만원 |"
+    assert claim_in([text], "org_budget", {"name": "나래소프트", "amount": 1_000_000}, "100만원 나래소프트") is None
+
+
+def test_an_exact_budget_row_takes_its_own_unit():
+    quote = "총사업비 | 1,500 | 1,500"
+    text = f"(단위: 천원)\n| 총사업비 | 1,500 |\n(단위: 만원)\n| {quote} |"
+    assert kept_in([text], "total_budget", 15_000_000, quote, "(단위: 만원)") == 15_000_000
+
+
+def test_a_relaxed_budget_quote_must_identify_one_row():
+    text = "(단위: 천원)\n| 총사업비 | | 1,500 |\n| 총사업비 | | 1,500 | 1,500 |"
+    assert claim_in([text], "total_budget", 1_500_000, "총사업비 | 1,500", "(단위: 천원)") is None
+
+
+def test_an_exact_formal_name_keeps_the_pipe_in_prose():
+    name = "가온 Alpha|Beta 플랫폼"
+    quote = f"사업명: {name}"
+    claim = claim_in([quote], "formal_name", name, quote)
+    assert claim is not None
+    assert (claim.value, claim.quote) == (name, quote)
+
+
+@pytest.mark.parametrize("source,quote", [
+    ("| 총사업비 | | 15000 |", "| 총사업비 | 1500 |"),
+    ("| 총사업비 | | 1,500만원 |", "| 총사업비 | 1,500 |"),
+    ("| 총사업비 | | 1,500,000 |", "| 총사업비 | 1,500 |"),
+])
+def test_a_relaxed_total_requires_the_whole_number_cell(source, quote):
+    assert kept_in([source], "total_budget", 1500, quote) is None
+
+
+@pytest.mark.parametrize("source,quote,amount", [
+    ("| 나래랩 |  | 100만원 |", "| 나래랩 | 100 |", 100),
+    ("| 1,100만원 | | 나래랩 |", "|100만원 | 나래랩|", 1_000_000),
+    ("| 가온소프트 | 100만원 | |\n나래랩 | 200만원 |", "100만원 | 나래랩", 1_000_000),
+    ("| 가온소프트 | 100만원 |\n나래랩 | 200만원 |", "|100만원 | 나래랩|", 1_000_000),
+])
+def test_a_relaxed_org_budget_requires_whole_cells_in_one_row(source, quote, amount):
+    assert kept_in([source], "org_budget", {"name": "나래랩", "amount": amount}, quote) is None
+
+
+def test_a_relaxed_total_is_unique_despite_a_longer_number():
+    source = "| 총사업비 | | 1500 |\n| 총사업비 | | 15000 |"
+    assert kept_in([source], "total_budget", 1500, "| 총사업비 | 1500 |") == 1500
+
+
+def test_a_relaxed_quote_counts_outer_pipes_toward_the_minimum():
+    claim = claim_in(["| 갑 | | 나래랩 |"], "client", "나래랩", "| 갑 | 나래랩 |")
+    assert claim is not None
+    assert claim.quote == "갑 | 나래랩"
+
+
+@pytest.mark.parametrize(("before", "after", "expected"), (
+    ("PM | 홍가온 | 나래랩", "| PM | PM | | 홍가온 | 나래랩 |", "나래랩"),
+    ("| PM | | 홍가온 | 나래랩 |", "PM | 홍가온 | 나래랩(예정)", "가온소프트"),
+), ids=["later-merged-row", "longer-cell"])
+def test_manager_order_uses_the_last_whole_match(before, after, expected):
+    text = f"{before}\n| PM | 홍가온 | 가온소프트 |\n{after}"
+    corpus = SimpleNamespace(people={}, source_chunks={"source": ["chunk-1"]}, chunks={"chunk-1": {"text": text}},
+                             records={"source": {"occurred_at": None, "updated_at": None}})
+    managers = [claim_in([text], "manager", {"name": "홍가온", "org": org}, f"PM | 홍가온 | {org}")
+                for org in ("가온소프트", "나래랩")]
+    assert max(managers, key=lambda claim: claims.place(corpus, claim)).value["org"] == expected
+
+
+def test_a_relaxed_manager_follows_an_exact_manager_in_the_same_chunk():
+    first = "| PM | 홍가온 | 가온소프트 |"
+    last = "| PM | | 홍가온 | 나래랩 |"
+    text = "| 사업 담당자 |" + " 사업 담당자 |" * 5 + f"\n{first}\n{last}"
+    corpus = SimpleNamespace(people={}, source_chunks={"source": ["chunk-1"]}, chunks={"chunk-1": {"text": text}},
+                             records={"source": {"occurred_at": None, "updated_at": None}})
+    managers = [claim_in([text], "manager", {"name": "홍가온", "org": org}, f"PM | 홍가온 | {org}")
+                for org in ("가온소프트", "나래랩")]
+    assert max(managers, key=lambda claim: claims.place(corpus, claim)).value["org"] == "나래랩"
+    assert claims.place(corpus, managers[1])[2] == claims.normal(text).index(last)
+
+
+@pytest.mark.parametrize("quote", ["| PM | 홍가온 |", "PM | 홍가온"])
+def test_a_relaxed_manager_message_dates_both_forms_of_the_quote(quote):
+    first = "PM | 홍가온"
+    text = first + "\n| PM | PM | | 홍가온 |"
+    messages = [{"start": 0, "end": len(first), "occurred_at": "2026-12-01T00:00:00+00:00"},
+                {"start": len(first) + 1, "end": len(text), "occurred_at": "2026-12-10T00:00:00+00:00"}]
+    corpus = SimpleNamespace(people={}, source_chunks={"source": ["chunk-1"]},
+                             chunks={"chunk-1": {"text": text, "messages": messages}},
+                             records={"source": {"source_type": "slack", "text": text}})
+    claim = claim_in([text], "manager", {"name": "홍가온", "org": None}, quote)
+    assert claims.place(corpus, claim)[0] == messages[-1]["occurred_at"]
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_a_midline_ellipsis_invalidates_the_quote(merged):
+    quote = PARTICIPANT_QUOTE.replace("홍가온", "⋯")
+    source = "| " + (quote.replace(" | ", " | | ") if merged else quote) + " |"
+    assert kept_in([source], "participant_org", JOINT, quote) is None
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_a_midline_ellipsis_invalidates_the_unit_quote(merged):
+    header = "예산 ⋯ (단위: 천원)"
+    source = header + ("\n| 총사업비 | | 1500 |" if merged else "\n| 총사업비 | 1500 |")
+    assert kept_in([source], "total_budget", 1_500_000, "총사업비 | 1500", header) is None
+
+
+def test_an_exact_amount_can_quote_a_merged_unit_header():
+    source = "| 예산 | | (단위: 천원) |\n| 총사업비 | 1500 |"
+    assert kept_in([source], "total_budget", 1_500_000, "총사업비 | 1500", "예산 | (단위: 천원)") == 1_500_000
+
+
+@pytest.mark.parametrize(("unit", "amount", "expected"), (
+    ("(단위: 만원)", 15_000_000, 15_000_000),
+    ("(단위: 천원)", 1_500_000, None),
+), ids=["row-unit", "superseded-header"])
+def test_a_relaxed_amount_uses_the_nearest_unit_before_its_first_cell(unit, amount, expected):
+    source = "(단위: 천원)\n| (단위: 만원) | 총사업비 | | 1500 |"
+    assert kept_in([source], "total_budget", amount, "총사업비 | 1500", unit) == expected
+
+
+def test_a_merged_past_row_also_disqualifies_an_exact_quote():
+    quote = "발주처 | 가온진흥원"
+    source = f"{quote}\n수행 실적\n| 발주처 | | 가온진흥원 |"
+    assert kept_in([source], "client", "가온진흥원", quote) is None
+
+
+def test_a_multiline_quote_cannot_collapse_into_a_row():
+    assert kept_in(["| 발주처 | | 가온진흥원 안내 |"], "client", "가온진흥원", "발주처 | 가온진흥원\n| 안내") is None
+
+
+def test_a_row_without_outer_pipes_can_have_empty_cells():
+    assert kept_in(["발주처 | | 가온진흥원"], "client", "가온진흥원", "발주처 | 가온진흥원") == "가온진흥원"
+
+
+def test_one_cell_cannot_match_a_relaxed_quote():
+    assert kept_in(["| 발주처 가온진흥원 안내 |"], "client", "가온진흥원", "| 발주처 가온진흥원 |") is None
+
+
+def test_two_matches_on_one_line_identify_one_budget_row():
+    source = "| 총사업비 | | 1500 | 총사업비 | | 1500 |"
+    assert kept_in([source], "total_budget", 1500, "| 총사업비 | 1500 |") == 1500
+
+
+def test_an_ellipsis_in_an_unused_unit_quote_also_invalidates_the_claim():
+    quote = "발주처 | 가온진흥원"
+    assert kept_in([quote], "client", "가온진흥원", quote, "⋯") is None

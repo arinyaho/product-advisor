@@ -8,7 +8,7 @@ from decimal import Decimal
 from enum import IntEnum
 import fcntl
 import inspect
-from itertools import combinations
+from itertools import combinations, groupby, islice, zip_longest
 import json
 import os
 from pathlib import Path
@@ -275,6 +275,34 @@ def normal(text):
     return " ".join(unicodedata.normalize("NFKC", text).split())
 
 
+def cells(line):
+    parts = (cell.strip() for cell in normal(line).split("|"))
+    return [cell for cell, _ in groupby(filter(None, parts))]
+
+
+def matching_lines(text, quote):
+    if len(quote.splitlines()) != 1:
+        return
+    wanted = cells(quote)
+    size = len(wanted)
+    if size < 2:
+        return
+    for index, line in enumerate(text.splitlines()):
+        row = cells(line)
+        for i in range(len(row) - size + 1):
+            if row[i:i + size] == wanted:
+                yield index, " | ".join(row[:i])
+                break
+
+
+def states(text, quote):
+    return normal(quote) in normal(text) or next(matching_lines(text, quote), None) is not None
+
+
+def before_line(text, index):
+    return normal(" ".join(text.splitlines()[:index]))
+
+
 def key(name):
     return "".join(MARKS.sub("", unicodedata.normalize("NFKC", name)).split())
 
@@ -392,7 +420,9 @@ def load(store) -> Store:
                 "canary": held.get("canary"), "accepted": held.get("accepted"), "folded": list(held.get("folded", []))}
     except (FileNotFoundError, ValueError, TypeError, KeyError):
         held = {"entries": {}, "failures": {}, "canary": None, "accepted": None, "folded": []}
-    if held["canary"] and not {"before", "unreadable_sources"} <= held["canary"].keys():
+    canary = held["canary"]
+    if canary and (not {"before", "unreadable_sources"} <= canary.keys()
+                   or any("claims" not in sample for sample in canary["before"].values())):
         held["canary"] = None
     try:
         lines = journal(store).read_bytes().splitlines()
@@ -574,7 +604,11 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     chosen, chunks = [], 0
     ordered = sorted(older or queue, key=order)
     if older:
-        ordered = ordered[:CANARY_SOURCES]
+        by_type = {}
+        for source in ordered:
+            by_type.setdefault(corpus.records[source]["source_type"], []).append(source)
+        rounds = zip_longest(*by_type.values())
+        ordered = islice((source for group in rounds for source in group if source is not None), CANARY_SOURCES)
     for source in ordered:
         chunks += len(corpus.source_chunks[source])
         if chosen and chunks > BATCH_CHUNKS:
@@ -679,7 +713,9 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         sampled = [source for source in chosen if read.get(source, {}).get("read") == reading]
         if sampled:
             before = {source: {"read": baseline[source]["read"],
-                               "counts": Counter(claim["attribute"] for claim in baseline[source]["claims"])}
+                               "counts": Counter(claim["attribute"] for claim in baseline[source]["claims"]),
+                               "claims": [{field: claim[field] for field in ("attribute", "value", "quote")}
+                                          for claim in baseline[source]["claims"]]}
                       for source in sampled}
             pending = canary_report(reading, before, read, failed)
     save(store, read, kept | failed, requested, canary=pending, accepted=accept_canary, discarded=discarded)
@@ -775,7 +811,7 @@ def past_row(chunk, quote):
         if heading:
             history = True
         if "|" in line or "\t" in line or LIST_ITEM.match(stripped):
-            if history and quote in normal(line):
+            if history and states(line, quote):
                 return True
         elif not heading and stripped and not stripped.startswith("(단위"):
             history = False
@@ -787,32 +823,55 @@ def checked(row, source, window, corpus, names) -> Claim | None:
         row.get(field) for field in ("chunk", "project", "attribute", "value", "quote", "unit_quote"))
     project = names.get(key(project)) if isinstance(project, str) else None
     check = CHECKS.get(attribute) if isinstance(attribute, str) else None
-    unit_quote = unit_quote if attribute in AMOUNTS else None
     if (type(chunk) is not int or chunk not in window or project is None or check is None or not isinstance(quote, str)
-            or not isinstance(unit_quote, str | None)):
+            or attribute in AMOUNTS and not isinstance(unit_quote, str | None)):
         return None
-    quote, unit_quote = normal(quote), normal(unit_quote or "") or None
+
+    original, unit = quote, unit_quote
+    quote = normal(original)
+    unit_quote = normal(unit) if isinstance(unit, str) else ""
     minimum = {"manager": 7, "kind": 4}.get(attribute, MIN_QUOTE)
-    if len(quote) < minimum or EXCLUDED.search(quote):
+    if (len(quote) < minimum or EXCLUDED.search(quote)
+            or any(mark in text for text in (quote, unit_quote) for mark in ("...", "⋯"))):
         return None
-    content = rendered(corpus, corpus.chunks[window[chunk]]["text"])
-    if quote not in normal(content):
-        others = [number for number in window if number != chunk
-                  and quote in normal(rendered(corpus, corpus.chunks[window[number]]["text"]))]
-        if len(others) != 1:
+    if attribute not in AMOUNTS or not unit_quote:
+        unit_quote = None
+
+    def content(number):
+        return rendered(corpus, corpus.chunks[window[number]]["text"])
+
+    def matching_chunks(matches):
+        if matches(content(chunk)):
+            return [chunk]
+        return [number for number in window if number != chunk and matches(content(number))]
+
+    exact = matching_chunks(lambda text: quote in normal(text))
+    if exact:
+        if len(exact) != 1:
             return None
-        chunk = others[0]
-        content = rendered(corpus, corpus.chunks[window[chunk]]["text"])
-    held = normal(content)
-    texts = ({number: normal(rendered(corpus, corpus.chunks[chunk_id]["text"])) for number, chunk_id in window.items()}
-             if attribute in AMOUNTS else {})
-    if (past_row(content, quote)
-            or unit_quote is not None and all(unit_quote not in text for text in texts.values())
+        chunk = exact[0]
+        prefix = normal(content(chunk)).partition(quote)[0]
+    else:
+        relaxed = matching_chunks(lambda text: next(matching_lines(text, original), None) is not None)
+        if len(relaxed) != 1:
+            return None
+        chunk = relaxed[0]
+        lines = list(matching_lines(content(chunk), original))
+        if attribute in AMOUNTS and len(lines) > 1:
+            return None
+        quote = " | ".join(cells(original))
+        line, earlier = lines[0]
+        prefix = normal(f"{before_line(content(chunk), line)} {earlier}")
+    if (past_row(content(chunk), quote)
+            or unit_quote is not None and not any(states(content(number), unit) for number in window)
             or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}")):
         return None
     try:
-        before = [held[:held.index(quote)], *(texts[number] for number in sorted(texts, reverse=True) if number < chunk)]
-        scale = unitless_scale(quote, unit_quote, before, texts.values()) if attribute in AMOUNTS else 1
+        scale = 1
+        if attribute in AMOUNTS:
+            texts = {number: normal(content(number)) for number in window}
+            before = [prefix, *(texts[number] for number in sorted(texts, reverse=True) if number < chunk)]
+            scale = unitless_scale(quote, unit_quote, before, texts.values())
         value = check(value, Quote(quote, scale, written_on(corpus, source, window[chunk], quote)))
     except Unstated:
         return None
@@ -879,7 +938,7 @@ def written(corpus, source, chunk_id, quote):
     if "messages" not in chunk:
         return recorded(row)
     return [context.timestamp(message["occurred_at"]) for message in chunk["messages"]
-            if message["occurred_at"] and quote in normal(rendered(corpus, row["text"][message["start"]:message["end"]]))]
+            if message["occurred_at"] and states(rendered(corpus, row["text"][message["start"]:message["end"]]), quote)]
 
 
 def written_on(corpus, source, chunk_id, quote):
@@ -1397,9 +1456,15 @@ class Evidence(NamedTuple):
 
 
 def place(corpus, claim):
+    content = rendered(corpus, corpus.chunks[claim.chunk_id]["text"])
+    exact = re.finditer(rf"(?={re.escape(claim.quote)}(?:$|[\s|]))", normal(content))
+    offset = max((match.start() for match in exact), default=-1)
+    last = max((line for line, _ in matching_lines(content, claim.quote)), default=None)
+    if last is not None:
+        prefix = before_line(content, last)
+        offset = max(offset, len(prefix) + 1 if prefix else 0)
     times = written(corpus, claim.source_id, claim.chunk_id, claim.quote) or recorded(corpus.records[claim.source_id])
-    return (max(times).isoformat() if times else None, corpus.source_chunks[claim.source_id].index(claim.chunk_id),
-            normal(rendered(corpus, corpus.chunks[claim.chunk_id]["text"])).rfind(claim.quote))
+    return (max(times).isoformat() if times else None, corpus.source_chunks[claim.source_id].index(claim.chunk_id), offset)
 
 
 async def evidence(corpus, rag, claimed: Claims) -> Evidence:
