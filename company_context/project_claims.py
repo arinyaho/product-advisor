@@ -275,21 +275,30 @@ def normal(text):
     return " ".join(unicodedata.normalize("NFKC", text).split())
 
 
-def table_cells(line):
-    cells = (cell.strip() for cell in normal(line).split("|"))
-    return " | ".join(cell for cell, _ in groupby(filter(None, cells)))
+def cells(line):
+    parts = (cell.strip() for cell in normal(line).split("|"))
+    return [cell for cell, _ in groupby(filter(None, parts))]
 
 
-def quote_text(text):
-    if "|" not in text:
-        return normal(text)
-    rows = (f"| {table_cells(line)} |" if line.lstrip().startswith("|") else normal(line)
-            for line in text.splitlines())
-    return " ".join(filter(None, rows))
+def matching_lines(text, quote):
+    if len(quote.splitlines()) != 1:
+        return
+    wanted = cells(quote)
+    size = len(wanted)
+    if size < 2:
+        return
+    for index, line in enumerate(text.splitlines()):
+        row = cells(line)
+        if any(row[i:i + size] == wanted for i in range(len(row) - size + 1)):
+            yield index
 
 
-def table_quote(text):
-    return " ".join(filter(None, map(table_cells, text.splitlines())))
+def states(text, quote):
+    return normal(quote) in normal(text) or next(matching_lines(text, quote), None) is not None
+
+
+def before_line(text, index):
+    return normal(" ".join(text.splitlines()[:index]))
 
 
 def key(name):
@@ -790,7 +799,7 @@ def parse(reply):
     return rows if all(isinstance(row, dict) for row in rows) else None
 
 
-def past_row(chunk, quote, normalize):
+def past_row(chunk, quote):
     if not HISTORY.search(chunk):
         return False
     history = False
@@ -800,7 +809,7 @@ def past_row(chunk, quote, normalize):
         if heading:
             history = True
         if "|" in line or "\t" in line or LIST_ITEM.match(stripped):
-            if history and quote in normalize(line):
+            if history and states(line, quote):
                 return True
         elif not heading and stripped and not stripped.startswith("(단위"):
             history = False
@@ -812,44 +821,55 @@ def checked(row, source, window, corpus, names) -> Claim | None:
         row.get(field) for field in ("chunk", "project", "attribute", "value", "quote", "unit_quote"))
     project = names.get(key(project)) if isinstance(project, str) else None
     check = CHECKS.get(attribute) if isinstance(attribute, str) else None
-    unit_quote = unit_quote if attribute in AMOUNTS else None
     if (type(chunk) is not int or chunk not in window or project is None or check is None or not isinstance(quote, str)
-            or not isinstance(unit_quote, str | None)):
+            or attribute in AMOUNTS and not isinstance(unit_quote, str | None)):
         return None
+
+    original, unit = quote, unit_quote
+    quote = normal(original)
+    unit_quote = normal(unit) if isinstance(unit, str) else ""
+    minimum = {"manager": 7, "kind": 4}.get(attribute, MIN_QUOTE)
+    if (len(quote) < minimum or EXCLUDED.search(quote)
+            or any(mark in text for text in (quote, unit_quote) for mark in ("...", "⋯"))):
+        return None
+    if attribute not in AMOUNTS or not unit_quote:
+        unit_quote = None
 
     def content(number):
         return rendered(corpus, corpus.chunks[window[number]]["text"])
 
-    for normalize, copied in ((normal, normal), (quote_text, table_quote)):
-        candidate = copied(quote)
-        held = normalize(content(chunk))
-        if candidate in held:
-            break
-        others = [number for number in window if number != chunk and candidate in normalize(content(number))]
-        if len(others) > 1:
-            return None
-        if others:
-            chunk = others[0]
-            held = normalize(content(chunk))
-            break
-    else:
-        return None
+    def matching_chunks(matches):
+        if matches(content(chunk)):
+            return [chunk]
+        return [number for number in window if number != chunk and matches(content(number))]
 
-    quote, unit_quote = candidate, copied(unit_quote or "") or None
-    minimum = {"manager": 7, "kind": 4}.get(attribute, MIN_QUOTE)
-    if len(quote) < minimum or "..." in quote or "..." in (unit_quote or "") or EXCLUDED.search(quote):
-        return None
-    if attribute in AMOUNTS and normalize is quote_text and held.find(quote) != held.rfind(quote):
-        return None
-    texts = ({number: normalize(content(number)) for number in window} if attribute in AMOUNTS else {})
-    if (past_row(content(chunk), quote, normalize)
-            or unit_quote is not None and all(unit_quote not in text for text in texts.values())
+    exact = matching_chunks(lambda text: quote in normal(text))
+    if exact:
+        if len(exact) != 1:
+            return None
+        chunk = exact[0]
+        prefix = normal(content(chunk)).partition(quote)[0]
+    else:
+        relaxed = matching_chunks(lambda text: next(matching_lines(text, original), None) is not None)
+        if len(relaxed) != 1:
+            return None
+        chunk = relaxed[0]
+        lines = list(matching_lines(content(chunk), original))
+        if attribute in AMOUNTS and len(lines) > 1:
+            return None
+        quote = " | ".join(cells(original))
+        prefix = before_line(content(chunk), lines[0])
+    if (past_row(content(chunk), quote)
+            or unit_quote is not None and not any(states(content(number), unit) for number in window)
             or attribute in AMOUNTS and BID.search(f"{quote} {unit_quote or ''}")):
         return None
     try:
-        before = [held[:held.index(quote)], *(texts[number] for number in sorted(texts, reverse=True) if number < chunk)]
-        scale = unitless_scale(quote, unit_quote, before, texts.values()) if attribute in AMOUNTS else 1
-        value = check(value, Quote(quote, scale, written_on(corpus, source, window[chunk], quote, normalize)))
+        scale = 1
+        if attribute in AMOUNTS:
+            texts = {number: normal(content(number)) for number in window}
+            before = [prefix, *(texts[number] for number in sorted(texts, reverse=True) if number < chunk)]
+            scale = unitless_scale(quote, unit_quote, before, texts.values())
+        value = check(value, Quote(quote, scale, written_on(corpus, source, window[chunk], quote)))
     except Unstated:
         return None
     return Claim(source, window[chunk], project, attribute, value, quote, unit_quote)
@@ -910,18 +930,18 @@ def recorded(row):
     return [context.timestamp(stamp)] if stamp else []
 
 
-def written(corpus, source, chunk_id, quote, normalize):
+def written(corpus, source, chunk_id, quote):
     row, chunk = corpus.records[source], corpus.chunks[chunk_id]
     if "messages" not in chunk:
         return recorded(row)
     return [context.timestamp(message["occurred_at"]) for message in chunk["messages"]
-            if message["occurred_at"] and quote in normalize(rendered(corpus, row["text"][message["start"]:message["end"]]))]
+            if message["occurred_at"] and states(rendered(corpus, row["text"][message["start"]:message["end"]]), quote)]
 
 
-def written_on(corpus, source, chunk_id, quote, normalize):
+def written_on(corpus, source, chunk_id, quote):
     if corpus.records[source]["source_type"] not in MESSAGE_TYPES:
         return None
-    times = written(corpus, source, chunk_id, quote, normalize)
+    times = written(corpus, source, chunk_id, quote)
     return min(times).date() if times else None
 
 
@@ -1434,10 +1454,14 @@ class Evidence(NamedTuple):
 
 def place(corpus, claim):
     content = rendered(corpus, corpus.chunks[claim.chunk_id]["text"])
-    normalize = normal if claim.quote in normal(content) else quote_text
-    times = written(corpus, claim.source_id, claim.chunk_id, claim.quote, normalize) or recorded(corpus.records[claim.source_id])
-    return (max(times).isoformat() if times else None, corpus.source_chunks[claim.source_id].index(claim.chunk_id),
-            normalize(content).rfind(claim.quote))
+    offset = normal(content).rfind(claim.quote)
+    if offset < 0:
+        last = max(matching_lines(content, claim.quote), default=None)
+        if last is not None:
+            prefix = before_line(content, last)
+            offset = len(prefix) + 1 if prefix else 0
+    times = written(corpus, claim.source_id, claim.chunk_id, claim.quote) or recorded(corpus.records[claim.source_id])
+    return (max(times).isoformat() if times else None, corpus.source_chunks[claim.source_id].index(claim.chunk_id), offset)
 
 
 async def evidence(corpus, rag, claimed: Claims) -> Evidence:

@@ -4434,3 +4434,110 @@ def test_an_exact_formal_name_keeps_the_pipe_in_prose():
     claim = claim_in([quote], "formal_name", name, quote)
     assert claim is not None
     assert (claim.value, claim.quote) == (name, quote)
+
+
+@pytest.mark.parametrize("source,quote", [
+    ("| 총사업비 | | 15000 |", "| 총사업비 | 1500 |"),
+    ("| 총사업비 | | 1,500만원 |", "| 총사업비 | 1,500 |"),
+    ("| 총사업비 | | 1,500,000 |", "| 총사업비 | 1,500 |"),
+])
+def test_a_relaxed_total_requires_the_whole_number_cell(source, quote):
+    assert kept_in([source], "total_budget", 1500, quote) is None
+
+
+@pytest.mark.parametrize("source,quote,amount", [
+    ("| 나래랩 |  | 100만원 |", "| 나래랩 | 100 |", 100),
+    ("| 1,100만원 | | 나래랩 |", "|100만원 | 나래랩|", 1_000_000),
+    ("| 가온소프트 | 100만원 | |\n나래랩 | 200만원 |", "100만원 | 나래랩", 1_000_000),
+    ("| 가온소프트 | 100만원 |\n나래랩 | 200만원 |", "|100만원 | 나래랩|", 1_000_000),
+])
+def test_a_relaxed_org_budget_requires_whole_cells_in_one_row(source, quote, amount):
+    assert kept_in([source], "org_budget", {"name": "나래랩", "amount": amount}, quote) is None
+
+
+def test_a_relaxed_total_is_unique_despite_a_longer_number():
+    source = "| 총사업비 | | 1500 |\n| 총사업비 | | 15000 |"
+    assert kept_in([source], "total_budget", 1500, "| 총사업비 | 1500 |") == 1500
+
+
+def test_a_relaxed_quote_counts_outer_pipes_toward_the_minimum():
+    claim = claim_in(["| 갑 | | 나래랩 |"], "client", "나래랩", "| 갑 | 나래랩 |")
+    assert claim is not None
+    assert claim.quote == "갑 | 나래랩"
+
+
+def test_a_relaxed_manager_follows_an_exact_manager_in_the_same_chunk():
+    first = "| PM | 홍가온 | 가온소프트 |"
+    last = "| PM | | 홍가온 | 나래랩 |"
+    text = "| 사업 담당자 |" + " 사업 담당자 |" * 5 + f"\n{first}\n{last}"
+    corpus = SimpleNamespace(people={}, source_chunks={"source": ["chunk-1"]}, chunks={"chunk-1": {"text": text}},
+                             records={"source": {"occurred_at": None, "updated_at": None}})
+    managers = [claim_in([text], "manager", {"name": "홍가온", "org": org}, f"PM | 홍가온 | {org}")
+                for org in ("가온소프트", "나래랩")]
+    assert max(managers, key=lambda claim: claims.place(corpus, claim)).value["org"] == "나래랩"
+    assert claims.place(corpus, managers[1])[2] == claims.normal(text).index(last)
+
+
+@pytest.mark.parametrize("quote", ["| PM | 홍가온 |", "PM | 홍가온"])
+def test_a_relaxed_manager_message_dates_both_forms_of_the_quote(quote):
+    first = "PM | 홍가온"
+    text = first + "\n| PM | PM | | 홍가온 |"
+    messages = [{"start": 0, "end": len(first), "occurred_at": "2026-12-01T00:00:00+00:00"},
+                {"start": len(first) + 1, "end": len(text), "occurred_at": "2026-12-10T00:00:00+00:00"}]
+    corpus = SimpleNamespace(people={}, source_chunks={"source": ["chunk-1"]},
+                             chunks={"chunk-1": {"text": text, "messages": messages}},
+                             records={"source": {"source_type": "slack", "text": text}})
+    claim = claim_in([text], "manager", {"name": "홍가온", "org": None}, quote)
+    assert claims.place(corpus, claim)[0] == messages[-1]["occurred_at"]
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_a_midline_ellipsis_invalidates_the_quote(merged):
+    quote = PARTICIPANT_QUOTE.replace("홍가온", "⋯")
+    source = "| " + (quote.replace(" | ", " | | ") if merged else quote) + " |"
+    assert kept_in([source], "participant_org", JOINT, quote) is None
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_a_midline_ellipsis_invalidates_the_unit_quote(merged):
+    header = "예산 ⋯ (단위: 천원)"
+    source = header + ("\n| 총사업비 | | 1500 |" if merged else "\n| 총사업비 | 1500 |")
+    assert kept_in([source], "total_budget", 1_500_000, "총사업비 | 1500", header) is None
+
+
+def test_an_exact_amount_can_quote_a_merged_unit_header():
+    source = "| 예산 | | (단위: 천원) |\n| 총사업비 | 1500 |"
+    assert kept_in([source], "total_budget", 1_500_000, "총사업비 | 1500", "예산 | (단위: 천원)") == 1_500_000
+
+
+def test_a_relaxed_amount_looks_for_units_above_its_row():
+    source = "(단위: 천원)\n| (단위: 만원) | 총사업비 | | 1500 |"
+    assert kept_in([source], "total_budget", 1_500_000, "총사업비 | 1500", "(단위: 천원)") == 1_500_000
+
+
+def test_a_merged_past_row_also_disqualifies_an_exact_quote():
+    quote = "발주처 | 가온진흥원"
+    source = f"{quote}\n수행 실적\n| 발주처 | | 가온진흥원 |"
+    assert kept_in([source], "client", "가온진흥원", quote) is None
+
+
+def test_a_multiline_quote_cannot_collapse_into_a_row():
+    assert kept_in(["| 발주처 | | 가온진흥원 안내 |"], "client", "가온진흥원", "발주처 | 가온진흥원\n| 안내") is None
+
+
+def test_a_row_without_outer_pipes_can_have_empty_cells():
+    assert kept_in(["발주처 | | 가온진흥원"], "client", "가온진흥원", "발주처 | 가온진흥원") == "가온진흥원"
+
+
+def test_one_cell_cannot_match_a_relaxed_quote():
+    assert kept_in(["| 발주처 가온진흥원 안내 |"], "client", "가온진흥원", "| 발주처 가온진흥원 |") is None
+
+
+def test_two_matches_on_one_line_identify_one_budget_row():
+    source = "| 총사업비 | | 1500 | 총사업비 | | 1500 |"
+    assert kept_in([source], "total_budget", 1500, "| 총사업비 | 1500 |") == 1500
+
+
+def test_an_ellipsis_in_an_unused_unit_quote_also_invalidates_the_claim():
+    quote = "발주처 | 가온진흥원"
+    assert kept_in([quote], "client", "가온진흥원", quote, "⋯") is None
