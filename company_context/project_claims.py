@@ -58,6 +58,15 @@ MONTH_END = re.compile(r"(?<![0-9])(?:" + WRITTEN_YEAR + r"\s*(?:년도?|[./-])\
 ORDINAL = re.compile(r"(?<![0-9])([0-9]{1,2})\s*(?:차\s*[연년]도|년차|년\s+차" + WORD_END + r")"
                      r"|(?<![0-9])[0-9]{4}\s*(?:년도?)?\s*\(\s*([0-9]{1,2})\s*차"
                      r"|(?<![0-9])([0-9]{1,2})\s*차\s*\(\s*[0-9]{4}\s*(?:년도?)?\s*\)")
+# Only complete project years can be ignored when deciding whether a unit header is needed.
+UNIT_HEADER_YEAR = re.compile(
+    r"(?<![0-9])(?:"
+    r"[0-9]{1,2}\s*(?:차\s*[연년]도|년차|년\s+차" + WORD_END + r")"
+    r"|(?:19|20)[0-9]{2}\s*(?:년도\s*)?\(\s*[0-9]{1,2}\s*차\s*\)"
+    r"|(?:19|20)[0-9]{2}\s*년도\s*\(\s*[0-9]{1,2}\s*차\s*년도\s*\)"
+    r"|[0-9]{1,2}\s*차\s*\(\s*(?:19|20)[0-9]{2}\s*(?:년도\s*)?\)"
+    r")"
+)
 # A quote about one year: one that states a 연차, or 당해연도 or 연차, but not 연차별 협약, 연차평가, 연차보고서, 연차점검 or
 # 연차 실적, which recur each year of a whole period.
 ANNUAL = re.compile(ORDINAL.pattern + r"|당해\s*[연년]도|연차(?!\s*(?:별|평가|보고|점검|실적))")
@@ -281,12 +290,19 @@ def normal(text):
 
 def exact_text(text):
     lines = [line for line in fold_breaks(text).splitlines() if line.strip()]
+    inner_pipes = [
+        None if "\t" in line or line.strip().startswith("|") or line.strip().endswith("|") else line.count("|")
+        for line in lines
+    ]
     parts = []
     previous_table = False
     for index, line in enumerate(lines):
         folded = " ".join(line.split())
-        adjacent_pipe = (index > 0 and "|" in lines[index - 1]) or (index + 1 < len(lines) and "|" in lines[index + 1])
-        table = "\t" in line or folded.startswith("|") or folded.endswith("|") or ("|" in line and adjacent_pipe)
+        count = inner_pipes[index]
+        table = count is None or (count > 0 and (
+            (index > 0 and inner_pipes[index - 1] == count)
+            or (index + 1 < len(lines) and inner_pipes[index + 1] == count)
+        ))
         if parts:
             # Keep offsets aligned with normal(text), including across blank lines.
             parts.append("\n" if table or previous_table else " ")
@@ -894,7 +910,7 @@ def checked(row, source, window, corpus, names) -> Claim | None:
         return None
     if unit_quote:
         number = value.get("amount") if isinstance(value, dict) else value
-        said = attached(undated(ORDINAL.sub(" ", quote)))
+        said = attached(undated(UNIT_HEADER_YEAR.sub(" ", quote)))
         if type(number) is int and number in written_amounts(said) and not unitless_numbers(said):
             unit_quote = None
         elif not any(states(content(number), unit) for number in window):

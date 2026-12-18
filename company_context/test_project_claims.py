@@ -4592,8 +4592,11 @@ def test_exact_budget_cannot_cross_extracted_rows(text, quote):
     assert claim_in([text], "org_budget", {"name": "나래소프트", "amount": 1_000_000}, quote) is None
 
 
-def test_an_internal_pipe_allows_multiline_prose():
-    source = "사업명: 가온 Alpha|Beta\n플랫폼 개발"
+@pytest.mark.parametrize("prefix", [
+    "", "| 기관 | 예산 |\n", "| 기관 | 예산 |\n\n", "기관 | 예산 | 기간\n", "기관\t예산 | 기간\n", "| 기관\n",
+])
+def test_an_internal_pipe_allows_multiline_prose(prefix):
+    source = prefix + "사업명: 가온 Alpha|Beta\n플랫폼 개발"
     name = "가온 Alpha|Beta 플랫폼 개발"
     assert kept_in([source], "formal_name", name, f"사업명: {name}") == name
 
@@ -4618,8 +4621,9 @@ def test_explicit_amount_still_rejects_a_bid_header():
     assert claim_in([f"{header}\n| {quote} |"], "org_budget", {"name": "가온소프트", "amount": 1_350_000}, quote, header) is None
 
 
-def test_another_explicit_amount_cannot_excuse_an_unstated_header():
-    quote = "나래랩 | 100 | 가온소프트 | 100만원"
+@pytest.mark.parametrize("bare", ["100", "1500 (1차 지급)", "1500 (1차)", "2026 (1차 지급)", "2100 (1차)", "2026 (1차"])
+def test_another_explicit_amount_cannot_excuse_an_unstated_header(bare):
+    quote = f"나래랩 | {bare} | 가온소프트 | 100만원"
     source = f"(단위: 천원)\n| {quote} |"
     assert claim_in([source], "org_budget", {"name": "나래랩", "amount": 1_000_000}, quote, "(단위: 만원)") is None
 
@@ -4663,7 +4667,10 @@ def test_inner_pipe_rows_keep_offsets_across_blank_lines(gap):
     assert len(claims.exact_text(source)) == len(claims.normal(source))
 
 
-@pytest.mark.parametrize("marker", ["1차년도", "1년차", "2026년도(1차)", "1차(2026)"])
+@pytest.mark.parametrize("marker", [
+    "1차년도", "1 차 연도", "1년차", "1 년 차", "2026년도(1차)", "1900(1차)", "2099년도 (1차년도)",
+    "1차(2026)", "1 차 (2026년도)",
+])
 def test_year_marker_leaves_an_explicit_amount_independent_of_the_header(marker):
     quote = f"{marker} 연구개발비: 5억원"
     value = {"year": 1, "start": None, "end": None, "amount": 500_000_000}
