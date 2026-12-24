@@ -1460,6 +1460,20 @@ def test_two_reads_fail_the_source_if_either_fails(tmp_path, profile, failed):
     assert len(sent["claims"]) == 2
 
 
+@pytest.mark.parametrize("refused", [1, 2])
+def test_two_reads_keep_the_source_refusal_and_report_the_endpoint_failure(tmp_path, profile, refused):
+    def fail(prompt, system):
+        if len(sent["claims"]) == refused:
+            raise graph.context.ReplyRefused()
+        return unreachable(prompt, system)
+
+    models, sent = chat(fail)
+    _, reply = build(tmp_path, "generation", [DOCUMENT], models, profile)
+    held = claims.load(tmp_path / graph.CLAIM_STORE)
+    assert held["failures"][DOCUMENT["source_id"]]["error"] == "claim_reply_refused"
+    assert reply["claims_error"] == "local_extraction_failed"
+
+
 def test_two_reads_change_the_read_stage(monkeypatch):
     before = claims.read_stage(SyntheticModels.config)
     monkeypatch.setattr(claims, "READS", 1)

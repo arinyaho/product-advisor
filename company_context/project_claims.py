@@ -689,9 +689,11 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         if len(window) == 1:
             return SOURCE_FAILURES[context.ReplyCutOff]
         answers = await asyncio.gather(*(ask(source, half) for half in halves(window)))
-        return combine(answers)
+        return combine(source, answers)
 
-    def combine(answers):
+    def combine(source, answers):
+        if any(answer is ENDPOINT_FAILED or answer is UNASKED for answer in answers):
+            stopped.add(source)
         for answer in answers:
             if isinstance(answer, str):
                 return answer
@@ -715,8 +717,6 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     def finish(source):
         answered = [replies[source][number] for number in range(len(asks[source]))]
         errors = [outcome for outcome in answered if isinstance(outcome, str)]
-        if any(outcome is ENDPOINT_FAILED or outcome is UNASKED for outcome in answered):
-            stopped.add(source)
         if errors:
             in_source[source] = errors[0]
         if errors or ENDPOINT_FAILED in answered:
@@ -735,7 +735,7 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     async def answer(source, number):
         window = asks[source][number]
         async with active_windows:
-            replies[source][number] = combine([await ask(source, window) for _ in range(READS)])
+            replies[source][number] = combine(source, [await ask(source, window) for _ in range(READS)])
         # Nothing between the reply and here yields, so a batch stopped at any call has stored every source read before it.
         if len(replies[source]) == len(asks[source]):
             finish(source)
