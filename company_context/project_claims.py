@@ -657,15 +657,14 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             break
         chosen.append(source)
 
-    # Keep both reads together in queue order while allowing split halves to share the call limit.
-    limit = asyncio.Semaphore(parallelism)
+    active_calls = asyncio.Semaphore(parallelism)
     active_windows = asyncio.Semaphore(parallelism)
     replied = False
 
     async def ask(source, window, retry=True):
         nonlocal replied
         chunk_ids = corpus.source_chunks[source]
-        async with limit:
+        async with active_calls:
             if models.failed:
                 return UNASKED
             text, system_prompt = request(corpus, chunk_ids, named[source], window)
