@@ -240,6 +240,7 @@ class Claims(TypedDict):
     failures: dict[str, Failure]
 
 
+READS = 2
 ENDPOINT_FAILED = object()
 UNASKED = object()
 SOURCE_FAILURES = {context.ReplyCutOff: "claim_reply_cut_off", context.ReplyRefused: "claim_reply_refused",
@@ -258,7 +259,7 @@ CODE = context.digest(Path(__file__).read_text(encoding="utf-8"))
 def read_stage(config):
     """What a claim call's reply depends on, the code that writes the request included; a change reads every source again."""
     return context.digest({"prompt": PROMPT, "request": [parsed(part) for part in (request, windows, halves, rendered)],
-                           "window": WINDOW_CHARACTERS, "names": MAX_NAMES, "chunk": context.CHUNK_CHARACTERS,
+                           "reads": READS, "window": WINDOW_CHARACTERS, "names": MAX_NAMES, "chunk": context.CHUNK_CHARACTERS,
                            "model": context.chat_identity(config)})
 
 
@@ -656,13 +657,14 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             break
         chosen.append(source)
 
-    limit = asyncio.Semaphore(parallelism)
+    active_calls = asyncio.Semaphore(parallelism)
+    active_windows = asyncio.Semaphore(parallelism)
     replied = False
 
     async def ask(source, window, retry=True):
         nonlocal replied
         chunk_ids = corpus.source_chunks[source]
-        async with limit:
+        async with active_calls:
             if models.failed:
                 return UNASKED
             text, system_prompt = request(corpus, chunk_ids, named[source], window)
@@ -686,13 +688,18 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
         if len(window) == 1:
             return SOURCE_FAILURES[context.ReplyCutOff]
         answers = await asyncio.gather(*(ask(source, half) for half in halves(window)))
-        for half in answers:
-            if isinstance(half, str):
-                return half
+        return combine(source, answers)
+
+    def combine(source, answers):
+        if any(answer is ENDPOINT_FAILED or answer is UNASKED for answer in answers):
+            stopped.add(source)
+        for answer in answers:
+            if isinstance(answer, str):
+                return answer
         for outcome in (ENDPOINT_FAILED, UNASKED):
             if outcome in answers:
                 return outcome
-        return answers[0] + answers[1]
+        return [reply for answer in answers for reply in answer]
 
     asks = {source: list(windows(corpus, corpus.source_chunks[source])) for source in chosen}
     replies, failed = {source: {} for source in chosen}, {}
@@ -709,8 +716,6 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
     def finish(source):
         answered = [replies[source][number] for number in range(len(asks[source]))]
         errors = [outcome for outcome in answered if isinstance(outcome, str)]
-        if any(outcome is ENDPOINT_FAILED or outcome is UNASKED for outcome in answered):
-            stopped.add(source)
         if errors:
             in_source[source] = errors[0]
         if errors or ENDPOINT_FAILED in answered:
@@ -727,7 +732,9 @@ async def extract(corpus, rag, models, nodes, store, requested, parallelism, rep
             try_write(record, store, {source: read[source]}, {}, run)
 
     async def answer(source, number):
-        replies[source][number] = await ask(source, asks[source][number])
+        window = asks[source][number]
+        async with active_windows:
+            replies[source][number] = combine(source, [await ask(source, window) for _ in range(READS)])
         # Nothing between the reply and here yields, so a batch stopped at any call has stored every source read before it.
         if len(replies[source]) == len(asks[source]):
             finish(source)
@@ -801,19 +808,24 @@ def windows(corpus, chunk_ids):
 
 def claims_of(corpus, source, names, replies):
     chunk_ids, listed, found, dropped = corpus.source_chunks[source], {key(name): name for name in names}, [], 0
-    unreadable = 0
+    seen, readable = set(), {}
     for answered in replies:
+        numbers = tuple(answered["window"])
         parsed = parse(answered["reply"])
         if parsed is None:
-            unreadable += 1
+            readable.setdefault(numbers, False)
             continue
-        window = {number: chunk_ids[number - 1] for number in answered["window"]}
+        readable[numbers] = True
+        window = {number: chunk_ids[number - 1] for number in numbers}
         for row in parsed:
             if claim := checked(row, source, window, corpus, listed):
-                found.append(claim._asdict())
+                identity = json.dumps(claim, sort_keys=True)
+                if identity not in seen:
+                    seen.add(identity)
+                    found.append(claim._asdict())
             else:
                 dropped += 1
-    return {"unreadable_windows": unreadable, "claims": found}, dropped
+    return {"unreadable_windows": sum(not parsed for parsed in readable.values()), "claims": found}, dropped
 
 
 def parse(reply):
